@@ -7,6 +7,8 @@
 </p>
 
 <p align="center">
+  <a href="https://pypi.org/project/behavior-benchX/"><img src="https://img.shields.io/pypi/v/behavior-benchX" alt="PyPI" /></a>
+  <img src="https://img.shields.io/badge/python-3.11+-important" alt="Python version" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-red.svg" alt="License: AGPL-3.0-only" /></a>
   <a href="https://arxiv.org/pdf/2605.10034"><img src="https://img.shields.io/badge/arXiv-2605.10034-b31b1b.svg" alt="BehaviorBench Paper" /></a>
 </p>
