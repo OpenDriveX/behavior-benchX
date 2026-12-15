@@ -1,10 +1,10 @@
 #!/bin/bash
 # Single source of truth for all planner / traffic weight paths.
 # Keep weights here only — evaluation.ini's weights_path entries are blank.
-PPO_WEIGHTS="/work/dlclarge1/distelza-data/experiments/puffer_drive_m9crl211/model_puffer_drive_020000.pt"
-SMART_WEIGHTS="/work/dlclarge1/distelza-data/experiments/SMART_epoch_030.pt"
+PPO_WEIGHTS="${EXPERIMENTS_DIR:-./experiments}/puffer_drive_<RUN_ID>/model_puffer_drive_020000.pt"
+SMART_WEIGHTS="${EXPERIMENTS_DIR:-./experiments}/SMART_epoch_030.pt"
 SMART_TRAFFIC_WEIGHTS="$SMART_WEIGHTS"
-CONDITIONED_WEIGHTS="/work/dlclarge1/distelza-data/experiments/puffer_drive_ukkwspio/model_puffer_drive_024000.pt"
+CONDITIONED_WEIGHTS="${EXPERIMENTS_DIR:-./experiments}/puffer_drive_<RUN_ID>/model_puffer_drive_024000.pt"
 
 SPLITS=(pufferinter pufferrandom)
 # SPLITS=(pufferinter)

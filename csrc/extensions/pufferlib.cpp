@@ -1,0 +1,1991 @@
+/*
+ * Copyright (c) 2026 Copyright holder of the paper "Scaling RL for Autonomous Driving Is Not Enough: A Behavior Benchmark for True Generalization" submitted to NeurIPS2026 for review.
+ * SPDX-License-Identifier: AGPL-3.0
+ *
+ * This source code is derived from PufferDrive V2.0
+ * (https://github.com/Emerge-Lab/PufferDrive/)
+ * Copyright (c) 2026 PufferDrive, licensed under the MIT license.
+ */
+
+#include <Python.h>
+#include <ATen/Operators.h>
+#include <torch/all.h>
+#include <torch/library.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define BBX_HAVE_X86_SIMD 1
+#else
+#define BBX_HAVE_X86_SIMD 0
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__)
+#define BBX_NO_FMA __attribute__((optimize("fp-contract=off")))
+#define BBX_TARGET_AVX512 __attribute__((target("avx512f"), optimize("fp-contract=off")))
+#define BBX_TARGET_AVX2 __attribute__((target("avx2"), optimize("fp-contract=off")))
+#elif defined(__clang__)
+#define BBX_NO_FMA
+#define BBX_TARGET_AVX512 __attribute__((target("avx512f")))
+#define BBX_TARGET_AVX2 __attribute__((target("avx2")))
+#else
+#define BBX_NO_FMA
+#define BBX_TARGET_AVX512
+#define BBX_TARGET_AVX2
+#endif
+
+extern "C" {
+  /* Creates a dummy empty _C module that can be imported from Python.
+     The import from Python will load the .so consisting of this file
+     in this extension, so that the TORCH_LIBRARY static initializers
+     below are run. */
+  PyObject* PyInit__C(void)
+  {
+      static struct PyModuleDef module_def = {
+          PyModuleDef_HEAD_INIT,
+          "_C",   /* name of module */
+          NULL,   /* module documentation, may be NULL */
+          -1,     /* size of per-interpreter state of the module,
+                     or -1 if the module keeps state in global variables. */
+          NULL,   /* methods */
+      };
+      return PyModule_Create(&module_def);
+  }
+}
+
+namespace pufferlib {
+
+void puff_advantage_row(float* values, float* rewards, float* terminations, float* truncations,
+        float* importance, float* advantages, float gamma, float lambda,
+        float rho_clip, float c_clip, int horizon) {
+    float lastpufferlam = 0;
+    // values are extended, so we can start at horizon-1!
+    for (int t = horizon-1; t >= 0; t--) {
+        int t_next = t + 1;
+        // return 0.0 if truncation timestep -> invalid advantage! (next state is after the reset)
+        if (truncations[t] == 1.0){ 
+            advantages[t] = 0.0;
+            lastpufferlam = 0.0; // for sequence until then we need to reset lastpufferlam
+        } else {
+        float nextnonterminal = 1.0 - terminations[t_next];
+        float rho_t = fminf(importance[t], rho_clip);
+        float c_t = fminf(importance[t], c_clip);
+        float delta = rho_t*(rewards[t_next] + gamma*values[t_next]*nextnonterminal - values[t]);
+        lastpufferlam = delta + gamma*lambda*c_t*lastpufferlam*nextnonterminal;
+        // if (lastpufferlam == 0.0){
+        //     printf("There was a 0 by coincidence.\n");
+        // }
+        advantages[t] = lastpufferlam;
+        }
+    }
+
+    // printf("Maximum t processed: %d\n", horizon - 2);
+}
+
+void vtrace_check(torch::Tensor values, torch::Tensor rewards,
+        torch::Tensor terminations, torch::Tensor truncations, torch::Tensor importance, torch::Tensor advantages,
+        int num_steps, int horizon) {
+
+    // Validate input tensors
+    torch::Device device = values.device();
+    for (const torch::Tensor& t : {values, rewards, terminations, truncations, importance, advantages}) {
+        TORCH_CHECK(t.dim() == 2, "Tensor must be 2D");
+        TORCH_CHECK(t.device() == device, "All tensors must be on same device");
+        TORCH_CHECK(t.size(0) == num_steps, "First dimension must match num_steps");
+        TORCH_CHECK(t.size(1) >= horizon, "Second dimension must at least be horizon length (it can be +1 for values, rewards and dones)");
+        TORCH_CHECK(t.dtype() == torch::kFloat32, "All tensors must be float32");
+        if (!t.is_contiguous()) {
+            t.contiguous();
+        }
+    }
+}
+
+
+// [num_steps, horizon]
+void puff_advantage(float* values, float* rewards, float* terminations, float* truncations, float* importance,
+        float* advantages, float gamma, float lambda, float rho_clip, float c_clip,
+        int num_steps, const int horizon){
+    int extended_offset;
+    int offset;
+    for (int step= 0; step < num_steps; step+=1) {
+        extended_offset = step*(horizon+1);
+        offset = step*horizon;
+        puff_advantage_row(values + extended_offset, rewards + extended_offset,
+            terminations + extended_offset, truncations + offset, importance + offset, advantages + offset,
+            gamma, lambda, rho_clip, c_clip, horizon
+        );
+    }
+    // for (int offset = 0; offset < num_steps*horizon; offset+=horizon) {
+    //     int extended_offset;
+    //     if (offset != 0) {
+    //         extended_offset = offset + num_steps;
+    //     } else {
+    //         extended_offset = offset;
+    //     }
+    //     // printf("Extended offset: %d\n", extended_offset);
+    //     // printf(" offset: %d\n", offset);
+    //     puff_advantage_row(values + extended_offset, rewards + extended_offset,
+    //         dones + extended_offset, importance + offset, advantages + offset,
+    //         gamma, lambda, rho_clip, c_clip, horizon
+    //     );
+    // }
+}
+
+
+void compute_puff_advantage_cpu(torch::Tensor values, torch::Tensor rewards,
+        torch::Tensor terminations, torch::Tensor truncations, torch::Tensor importance, torch::Tensor advantages,
+        double gamma, double lambda, double rho_clip, double c_clip) {
+    int num_steps = values.size(0); 
+    int horizon = values.size(1)-1; // values has shape[num_agents, horizon+1]
+    vtrace_check(values, rewards, terminations, truncations, importance, advantages, num_steps, horizon);
+    puff_advantage(values.data_ptr<float>(), rewards.data_ptr<float>(),
+        terminations.data_ptr<float>(), truncations.data_ptr<float>(), importance.data_ptr<float>(), advantages.data_ptr<float>(),
+        gamma, lambda, rho_clip, c_clip, num_steps, horizon
+    );
+}
+
+std::tuple<torch::Tensor, torch::Tensor> interpolate_polylines_batch_cpu(
+        torch::Tensor px_cat,
+        torch::Tensor py_cat,
+        torch::Tensor offsets,
+        double distance,
+        double split_distance) {
+    TORCH_CHECK(px_cat.device().is_cpu() && py_cat.device().is_cpu() && offsets.device().is_cpu(),
+                "interpolate_polylines_batch_cpu expects CPU tensors");
+    TORCH_CHECK(std::isfinite(distance) && distance > 0.0,
+                "distance must be finite and > 0, got ", distance);
+    TORCH_CHECK(std::isfinite(split_distance) && split_distance > 0.0,
+                "split_distance must be finite and > 0, got ", split_distance);
+    const double ratio = split_distance / distance;
+    TORCH_CHECK(std::isfinite(ratio) && ratio >= 2.0 &&
+                ratio < static_cast<double>(std::numeric_limits<int64_t>::max()),
+                "split_distance / distance must be finite and >= 2, got ", ratio);
+    const int64_t polyline_size = static_cast<int64_t>(ratio);
+    TORCH_CHECK(polyline_size >= 2,
+                "polyline_size (int(split_distance / distance)) must be >= 2, got ", polyline_size);
+
+    auto px_c = px_cat.contiguous();
+    auto py_c = py_cat.contiguous();
+    auto off_c = offsets.contiguous();
+    TORCH_CHECK(px_c.scalar_type() == torch::kFloat32 && py_c.scalar_type() == torch::kFloat32,
+                "px_cat and py_cat must be float32");
+    TORCH_CHECK(px_c.dim() == 1 && py_c.dim() == 1 && px_c.numel() == py_c.numel(),
+                "px_cat and py_cat must be 1D tensors of equal length");
+    TORCH_CHECK(off_c.scalar_type() == torch::kInt64 && off_c.dim() == 1 && off_c.size(0) >= 1,
+                "offsets must be 1D int64 with length >= 1");
+
+    const int64_t n_total = px_c.numel();
+    const int64_t num_roads = off_c.size(0) - 1;
+    const int64_t* off_ptr = off_c.data_ptr<int64_t>();
+    TORCH_CHECK(off_ptr[0] >= 0 && off_ptr[0] <= n_total,
+                "offsets[0] out of bounds: ", off_ptr[0], " (numel=", n_total, ")");
+    for (int64_t r = 0; r < num_roads; ++r) {
+        const int64_t r0 = off_ptr[r];
+        const int64_t r1 = off_ptr[r + 1];
+        TORCH_CHECK(r0 >= 0 && r0 <= r1 && r1 <= n_total,
+                    "Invalid offsets slice [", r0, ", ", r1, ") for road ", r,
+                    " (numel=", n_total, ")");
+    }
+
+    auto chunk_counts = torch::zeros({num_roads}, torch::TensorOptions().dtype(torch::kInt64));
+    if (num_roads == 0) {
+        return {torch::empty({0, 3, 3}, torch::TensorOptions().dtype(torch::kFloat32)), chunk_counts};
+    }
+
+    const float* px_all = px_c.data_ptr<float>();
+    const float* py_all = py_c.data_ptr<float>();
+    int64_t* counts_ptr = chunk_counts.data_ptr<int64_t>();
+
+    const double two_pi = 2.0 * M_PI;
+
+    struct SegMeta {
+        int64_t road_idx;
+        int64_t pt_base;
+        int64_t h_base;
+        int64_t m;
+    };
+
+    std::vector<float> all_nx;
+    std::vector<float> all_ny;
+    std::vector<float> all_dy;
+    std::vector<float> all_dx;
+    std::vector<SegMeta> seg_metas;
+    const int64_t est_pts = std::max<int64_t>(px_c.numel() * 2, 1024);
+    all_nx.reserve(est_pts);
+    all_ny.reserve(est_pts);
+    all_dy.reserve(est_pts);
+    all_dx.reserve(est_pts);
+    seg_metas.reserve(num_roads * 2);
+
+    std::vector<float> seglen;
+    std::vector<float> headings;
+    std::vector<int64_t> split_indices;
+    std::vector<std::pair<int64_t, int64_t>> seg_ranges;
+    std::vector<double> dist_along;
+    std::vector<double> new_dist;
+
+    int64_t total_chunks = 0;
+
+    for (int64_t r = 0; r < num_roads; ++r) {
+        const int64_t r0 = off_ptr[r];
+        const int64_t r1 = off_ptr[r + 1];
+        const int64_t n_pts = r1 - r0;
+        if (n_pts < 2) {
+            continue;
+        }
+        const float* px = px_all + r0;
+        const float* py = py_all + r0;
+        const int64_t n_seg = n_pts - 1;
+
+        seglen.resize(n_seg);
+        headings.resize(n_seg);
+        split_indices.clear();
+        for (int64_t j = 0; j < n_seg; ++j) {
+            const float dx = px[j + 1] - px[j];
+            const float dy = py[j + 1] - py[j];
+            const float sl = std::sqrt(dx * dx + dy * dy);
+            const float hd = std::atan2(dy, dx);
+            seglen[j] = sl;
+            headings[j] = hd;
+            bool split = (sl > 10.0f);
+            if (!split && j > 0 && sl > 3.0f) {
+                const float dh_f = std::fabs(hd - headings[j - 1]);
+                const double dh = std::min(static_cast<double>(dh_f), two_pi - static_cast<double>(dh_f));
+                if (dh > 0.1) {
+                    split = true;
+                }
+            }
+            if (split) {
+                split_indices.push_back(j);
+            }
+        }
+
+        seg_ranges.clear();
+        if (split_indices.empty()) {
+            seg_ranges.emplace_back(0, n_pts);
+        } else {
+            int64_t start = 0;
+            for (int64_t si : split_indices) {
+                if (si + 1 - start >= 2) {
+                    seg_ranges.emplace_back(start, si + 1);
+                }
+                start = si + 1;
+            }
+            if (n_pts - start >= 2) {
+                seg_ranges.emplace_back(start, n_pts);
+            }
+            if (seg_ranges.empty()) {
+                continue;
+            }
+        }
+
+        int64_t road_chunks = 0;
+        for (const auto& sr : seg_ranges) {
+            const int64_t s0 = sr.first;
+            const int64_t s1 = sr.second;
+            const int64_t len = s1 - s0;
+
+            bool seg_finite = true;
+            for (int64_t k = s0; k < s1; ++k) {
+                if (!std::isfinite(px[k]) || !std::isfinite(py[k])) {
+                    seg_finite = false;
+                    break;
+                }
+            }
+            if (!seg_finite) {
+                continue;
+            }
+
+            dist_along.resize(len);
+            dist_along[0] = 0.0;
+            for (int64_t k = 1; k < len; ++k) {
+                dist_along[k] = dist_along[k - 1] + static_cast<double>(seglen[s0 + k - 1]);
+            }
+            const double total_d = dist_along[len - 1];
+            if (!std::isfinite(total_d) || total_d < 0.01) {
+                continue;
+            }
+
+            const double n_ar_d = std::ceil(total_d / distance);
+            TORCH_CHECK(std::isfinite(n_ar_d) && n_ar_d >= 0.0 &&
+                        n_ar_d < static_cast<double>(std::numeric_limits<int64_t>::max() - 1),
+                        "Interpolated polyline point count overflow: total_d=", total_d,
+                        ", distance=", distance);
+            new_dist.clear();
+            const int64_t n_ar = static_cast<int64_t>(n_ar_d);
+            new_dist.reserve(static_cast<size_t>(n_ar + 1));
+            for (int64_t k = 0; k < n_ar; ++k) {
+                const double v = static_cast<double>(k) * distance;
+                if (v < total_d) {
+                    new_dist.push_back(v);
+                }
+            }
+            new_dist.push_back(total_d);
+
+            const int64_t m = static_cast<int64_t>(new_dist.size());
+            if (m < 2) {
+                continue;
+            }
+
+            const int64_t pt_base = static_cast<int64_t>(all_nx.size());
+            const int64_t h_base = static_cast<int64_t>(all_dy.size());
+            all_nx.resize(pt_base + m);
+            all_ny.resize(pt_base + m);
+
+            int64_t j = 0;
+            for (int64_t t = 0; t < m; ++t) {
+                const double x = new_dist[t];
+                while (j + 1 < len && dist_along[j + 1] <= x) {
+                    ++j;
+                }
+                double rx, ry;
+                if (j >= len - 1 || x == dist_along[len - 1]) {
+                    rx = static_cast<double>(px[s0 + len - 1]);
+                    ry = static_cast<double>(py[s0 + len - 1]);
+                } else if (x == dist_along[j]) {
+                    rx = static_cast<double>(px[s0 + j]);
+                    ry = static_cast<double>(py[s0 + j]);
+                } else {
+                    const double x0 = dist_along[j];
+                    const double x1 = dist_along[j + 1];
+                    const double d_x = x1 - x0;
+                    const double fx0 = static_cast<double>(px[s0 + j]);
+                    const double fx1 = static_cast<double>(px[s0 + j + 1]);
+                    const double fy0 = static_cast<double>(py[s0 + j]);
+                    const double fy1 = static_cast<double>(py[s0 + j + 1]);
+                    const double sx = (fx1 - fx0) / d_x;
+                    rx = sx * (x - x0) + fx0;
+                    if (std::isnan(rx)) {
+                        rx = sx * (x - x1) + fx1;
+                    }
+                    const double sy = (fy1 - fy0) / d_x;
+                    ry = sy * (x - x0) + fy0;
+                    if (std::isnan(ry)) {
+                        ry = sy * (x - x1) + fy1;
+                    }
+                }
+                all_nx[pt_base + t] = static_cast<float>(rx);
+                all_ny[pt_base + t] = static_cast<float>(ry);
+            }
+
+            all_dy.resize(h_base + m - 1);
+            all_dx.resize(h_base + m - 1);
+            for (int64_t t = 0; t < m - 1; ++t) {
+                all_dy[h_base + t] = all_ny[pt_base + t + 1] - all_ny[pt_base + t];
+                all_dx[h_base + t] = all_nx[pt_base + t + 1] - all_nx[pt_base + t];
+            }
+
+            int64_t num_full = 0;
+            int64_t rem_start = 0;
+            if (m >= polyline_size + 1) {
+                num_full = (m - (polyline_size + 1)) / polyline_size + 1;
+                rem_start = num_full * polyline_size;
+            }
+            const int64_t rem_len = m - rem_start;
+            const int64_t seg_chunks = num_full + (rem_len >= 3 ? 1 : 0);
+            if (seg_chunks > 0) {
+                seg_metas.push_back({r, pt_base, h_base, m});
+                road_chunks += seg_chunks;
+                total_chunks += seg_chunks;
+            }
+        }
+        counts_ptr[r] = road_chunks;
+    }
+
+    if (total_chunks == 0) {
+        return {torch::empty({0, 3, 3}, torch::TensorOptions().dtype(torch::kFloat32)), chunk_counts};
+    }
+
+    // Compute ALL headings in ONE vectorized at::atan2 call for bit-exact parity with torch.atan2
+    auto dy_t = torch::from_blob(all_dy.data(), {static_cast<int64_t>(all_dy.size())}, torch::kFloat32);
+    auto dx_t = torch::from_blob(all_dx.data(), {static_cast<int64_t>(all_dx.size())}, torch::kFloat32);
+    auto h_t = at::atan2(dy_t, dx_t);
+    const float* h_ptr = h_t.data_ptr<float>();
+
+    auto out = torch::empty({total_chunks, 3, 3}, torch::TensorOptions().dtype(torch::kFloat32));
+    float* out_ptr = out.data_ptr<float>();
+    int64_t out_c = 0;
+
+    auto write_pt = [&](int64_t dst_slot, int64_t pt_base, int64_t h_base, int64_t m, int64_t idx) {
+        float* dst = out_ptr + dst_slot * 3;
+        dst[0] = all_nx[pt_base + idx];
+        dst[1] = all_ny[pt_base + idx];
+        dst[2] = h_ptr[h_base + (idx < m - 1 ? idx : m - 2)];
+    };
+
+    for (const auto& sm : seg_metas) {
+        const int64_t m = sm.m;
+        int64_t rem_start = 0;
+        if (m >= polyline_size + 1) {
+            const int64_t num_full = (m - (polyline_size + 1)) / polyline_size + 1;
+            const int64_t mid_off = polyline_size / 2;
+            const int64_t end_off = polyline_size;
+            for (int64_t k = 0; k < num_full; ++k) {
+                const int64_t b = k * polyline_size;
+                write_pt(out_c * 3 + 0, sm.pt_base, sm.h_base, m, b);
+                write_pt(out_c * 3 + 1, sm.pt_base, sm.h_base, m, b + mid_off);
+                write_pt(out_c * 3 + 2, sm.pt_base, sm.h_base, m, b + end_off);
+                ++out_c;
+            }
+            rem_start = num_full * polyline_size;
+        }
+        const int64_t rem_len = m - rem_start;
+        if (rem_len >= 3) {
+            const int64_t i0 = rem_start;
+            const int64_t i1 = rem_start + (rem_len - 1) / 2;
+            const int64_t i2 = rem_start + rem_len - 1;
+            write_pt(out_c * 3 + 0, sm.pt_base, sm.h_base, m, i0);
+            write_pt(out_c * 3 + 1, sm.pt_base, sm.h_base, m, i1);
+            write_pt(out_c * 3 + 2, sm.pt_base, sm.h_base, m, i2);
+            ++out_c;
+        }
+    }
+
+    return {out, chunk_counts};
+}
+
+struct Hash128 {
+    uint64_t lo;
+    uint64_t hi;
+    bool operator==(const Hash128& o) const { return lo == o.lo && hi == o.hi; }
+};
+
+static inline uint64_t bbx_fmix64(uint64_t k) {
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    k *= 0xc4ceb9fe1a85ec53ULL;
+    k ^= k >> 33;
+    return k;
+}
+
+static inline Hash128 bbx_hash128_bytes(const void* data, size_t nbytes, Hash128 seed = {14695981039346656037ULL, 0x9e3779b97f4a7c15ULL}) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h0 = seed.lo ^ 0x9e3779b97f4a7c15ULL;
+    uint64_t h1 = seed.hi ^ 0xbf58476d1ce4e5b9ULL;
+    uint64_t h2 = seed.lo ^ 0x94d049bb133111ebULL;
+    uint64_t h3 = seed.hi ^ 0x517cc1b727220a95ULL;
+    size_t i = 0;
+    for (; i + 32 <= nbytes; i += 32) {
+        uint64_t w0, w1, w2, w3;
+        std::memcpy(&w0, p + i + 0, 8);
+        std::memcpy(&w1, p + i + 8, 8);
+        std::memcpy(&w2, p + i + 16, 8);
+        std::memcpy(&w3, p + i + 24, 8);
+        h0 = (h0 ^ w0) * 1099511628211ULL;
+        h1 = (h1 ^ w1) * 1099511628211ULL;
+        h2 = (h2 ^ w2) * 1099511628211ULL;
+        h3 = (h3 ^ w3) * 1099511628211ULL;
+    }
+    uint64_t lo = h0 ^ (h2 * 0x9e3779b97f4a7c15ULL);
+    uint64_t hi = h1 ^ (h3 * 0xbf58476d1ce4e5b9ULL);
+    for (; i + 8 <= nbytes; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        lo = (lo ^ w) * 1099511628211ULL;
+        hi = (hi ^ (w * 0x94d049bb133111ebULL)) * 1099511628211ULL;
+    }
+    for (; i < nbytes; ++i) {
+        const uint64_t b = static_cast<uint64_t>(p[i]);
+        lo = (lo ^ b) * 1099511628211ULL;
+        hi = (hi ^ (b + 131ULL)) * 1099511628211ULL;
+    }
+    return {bbx_fmix64(lo ^ static_cast<uint64_t>(nbytes)), bbx_fmix64(hi ^ (static_cast<uint64_t>(nbytes) * 0x9e3779b97f4a7c15ULL))};
+}
+
+// ============================================================================
+// Exact 6D KD-Tree Cache for Map Token Codebook Matching (K ~ 1024)
+// ============================================================================
+struct MapKdNode {
+    double bmin[6];
+    double bmax[6];
+    int32_t left;   // >= 0: left child node index; -1: leaf
+    int32_t right;  // >= 0: right child node index; for leaf: start in leaf arrays
+    int32_t count;  // for leaf: number of points in leaf
+    int32_t axis;   // split axis (0..5) for internal node
+};
+
+struct MapKdTree {
+    int64_t K = 0;
+    Hash128 hash = {0, 0};
+    std::vector<MapKdNode> nodes;
+    std::vector<double> pts;    // [K * 6] ordered by leaf
+    std::vector<double> sq;     // [K]
+    std::vector<int64_t> orig;  // [K] original codebook index
+};
+
+static std::mutex g_map_kd_mutex;
+static std::vector<std::shared_ptr<const MapKdTree>> g_map_kd_cache;
+
+static std::shared_ptr<const MapKdTree> get_or_build_map_kd(
+        const double* s_ptr, const double* sq_ptr, int64_t K) {
+    Hash128 h = bbx_hash128_bytes(s_ptr, static_cast<size_t>(K) * 6 * sizeof(double));
+    h = bbx_hash128_bytes(sq_ptr, static_cast<size_t>(K) * sizeof(double), h);
+    {
+        std::lock_guard<std::mutex> lk(g_map_kd_mutex);
+        for (const auto& entry : g_map_kd_cache) {
+            if (entry->K == K && entry->hash == h) {
+                return entry;
+            }
+        }
+    }
+
+    auto tree = std::make_shared<MapKdTree>();
+    tree->K = K;
+    tree->hash = h;
+    std::vector<int64_t> perm(static_cast<size_t>(K));
+    std::iota(perm.begin(), perm.end(), 0);
+    tree->nodes.reserve(static_cast<size_t>(K) / 4 + 16);
+    tree->pts.resize(static_cast<size_t>(K) * 6);
+    tree->sq.resize(static_cast<size_t>(K));
+    tree->orig.resize(static_cast<size_t>(K));
+
+    constexpr int64_t LEAF_MAX = 8;
+    auto build = [&](auto& self, int64_t lo, int64_t hi) -> int32_t {
+        const int32_t nid = static_cast<int32_t>(tree->nodes.size());
+        tree->nodes.emplace_back();
+        double bmin[6], bmax[6];
+        const double* p0 = s_ptr + perm[lo] * 6;
+        for (int d = 0; d < 6; ++d) bmin[d] = bmax[d] = p0[d];
+        for (int64_t i = lo + 1; i < hi; ++i) {
+            const double* pi = s_ptr + perm[i] * 6;
+            for (int d = 0; d < 6; ++d) {
+                if (pi[d] < bmin[d]) bmin[d] = pi[d];
+                if (pi[d] > bmax[d]) bmax[d] = pi[d];
+            }
+        }
+        int best_axis = 0;
+        double best_span = bmax[0] - bmin[0];
+        for (int d = 1; d < 6; ++d) {
+            double sp = bmax[d] - bmin[d];
+            if (sp > best_span) {
+                best_span = sp;
+                best_axis = d;
+            }
+        }
+        if (hi - lo <= LEAF_MAX || best_span == 0.0) {
+            MapKdNode& nd = tree->nodes[nid];
+            for (int d = 0; d < 6; ++d) { nd.bmin[d] = bmin[d]; nd.bmax[d] = bmax[d]; }
+            nd.left = -1;
+            nd.right = static_cast<int32_t>(lo);
+            nd.count = static_cast<int32_t>(hi - lo);
+            nd.axis = best_axis;
+            return nid;
+        }
+        const int64_t mid = lo + (hi - lo) / 2;
+        std::nth_element(perm.begin() + lo, perm.begin() + mid, perm.begin() + hi,
+            [&](int64_t a, int64_t b) { return s_ptr[a * 6 + best_axis] < s_ptr[b * 6 + best_axis]; });
+        const int32_t lc = self(self, lo, mid);
+        const int32_t rc = self(self, mid, hi);
+        MapKdNode& nd = tree->nodes[nid];
+        for (int d = 0; d < 6; ++d) { nd.bmin[d] = bmin[d]; nd.bmax[d] = bmax[d]; }
+        nd.left = lc;
+        nd.right = rc;
+        nd.count = 0;
+        nd.axis = best_axis;
+        return nid;
+    };
+    build(build, 0, K);
+
+    for (int64_t i = 0; i < K; ++i) {
+        const int64_t ok = perm[i];
+        tree->orig[i] = ok;
+        tree->sq[i] = sq_ptr[ok];
+        std::memcpy(tree->pts.data() + i * 6, s_ptr + ok * 6, 6 * sizeof(double));
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_map_kd_mutex);
+        if (g_map_kd_cache.size() >= 8) {
+            g_map_kd_cache.erase(g_map_kd_cache.begin());
+        }
+        g_map_kd_cache.push_back(tree);
+    }
+    return tree;
+}
+
+static inline double map_box_dist_sq(const double t[6], const MapKdNode& nd) {
+    double d2 = 0.0;
+    for (int d = 0; d < 6; ++d) {
+        double v = 0.0;
+        if (t[d] < nd.bmin[d]) v = nd.bmin[d] - t[d];
+        else if (t[d] > nd.bmax[d]) v = t[d] - nd.bmax[d];
+        d2 += v * v;
+    }
+    return d2;
+}
+
+BBX_NO_FMA void match_map_tokens_kd_kernel(
+        const double* __restrict__ t_ptr,
+        int64_t M,
+        const MapKdTree& tree,
+        int64_t* __restrict__ out_ptr) {
+    const MapKdNode* nodes = tree.nodes.data();
+    const double* pts = tree.pts.data();
+    const double* sq = tree.sq.data();
+    const int64_t* orig = tree.orig.data();
+
+    struct StackItem { int32_t nid; double dist_sq; };
+    StackItem stack[64];
+
+    for (int64_t m = 0; m < M; ++m) {
+        const double* tr = t_ptr + m * 6;
+        const double t0 = tr[0], t1 = tr[1], t2 = tr[2], t3 = tr[3], t4 = tr[4], t5 = tr[5];
+        const double t_norm_sq = t0 * t0 + t1 * t1 + t2 * t2 + t3 * t3 + t4 * t4 + t5 * t5;
+        const double margin = 1e-10 * (1.0 + t_norm_sq);
+
+        double best_score = std::numeric_limits<double>::infinity();
+        double best_d2 = std::numeric_limits<double>::infinity();
+        int64_t best_k = 0;
+
+        int sp = 0;
+        stack[sp++] = {0, 0.0};
+        while (sp > 0) {
+            const StackItem cur = stack[--sp];
+            if (cur.dist_sq > best_d2 + margin) {
+                continue;
+            }
+            const MapKdNode& nd = nodes[cur.nid];
+            if (nd.left < 0) {
+                const int32_t start = nd.right;
+                const int32_t end = start + nd.count;
+                for (int32_t i = start; i < end; ++i) {
+                    const double* sr = pts + i * 6;
+                    const double dot = t0 * sr[0] + t1 * sr[1] + t2 * sr[2] + t3 * sr[3] + t4 * sr[4] + t5 * sr[5];
+                    const double score = sq[i] - 2.0 * dot;
+                    const int64_t ok = orig[i];
+                    if (score < best_score || (score == best_score && ok < best_k)) {
+                        best_score = score;
+                        best_k = ok;
+                        best_d2 = t_norm_sq + score;
+                    }
+                }
+            } else {
+                const double dl = map_box_dist_sq(tr, nodes[nd.left]);
+                const double dr = map_box_dist_sq(tr, nodes[nd.right]);
+                // Visit closer child first so best_d2 shrinks immediately
+                if (dl <= dr) {
+                    if (dr <= best_d2 + margin) stack[sp++] = {nd.right, dr};
+                    if (dl <= best_d2 + margin) stack[sp++] = {nd.left, dl};
+                } else {
+                    if (dl <= best_d2 + margin) stack[sp++] = {nd.left, dl};
+                    if (dr <= best_d2 + margin) stack[sp++] = {nd.right, dr};
+                }
+            }
+        }
+        out_ptr[m] = best_k;
+    }
+}
+
+torch::Tensor match_map_tokens_cpu(
+        torch::Tensor traj_flat_f64,
+        torch::Tensor sample_flat_f64,
+        torch::Tensor sample_sq_f64) {
+    TORCH_CHECK(traj_flat_f64.device().is_cpu() && sample_flat_f64.device().is_cpu() &&
+                sample_sq_f64.device().is_cpu(),
+                "match_map_tokens_cpu expects CPU tensors");
+    auto tf = traj_flat_f64.contiguous();
+    auto sf = sample_flat_f64.contiguous();
+    auto ssq = sample_sq_f64.contiguous();
+    TORCH_CHECK(tf.scalar_type() == torch::kFloat64 && sf.scalar_type() == torch::kFloat64 &&
+                ssq.scalar_type() == torch::kFloat64,
+                "match_map_tokens_cpu expects float64 tensors");
+    TORCH_CHECK(tf.dim() == 2 && tf.size(1) == 6,
+                "traj_flat_f64 must have shape (M, 6), got ", tf.sizes());
+    TORCH_CHECK(sf.dim() == 2 && sf.size(1) == 6,
+                "sample_flat_f64 must have shape (K, 6), got ", sf.sizes());
+    const int64_t M = tf.size(0);
+    const int64_t K = sf.size(0);
+    TORCH_CHECK(ssq.dim() == 1 && ssq.size(0) == K,
+                "sample_sq_f64 must have shape (K,) matching sample_flat_f64.size(0)=", K,
+                ", got ", ssq.sizes());
+    TORCH_CHECK(K > 0 || M == 0,
+                "sample_flat_f64 must be non-empty when traj_flat_f64 is non-empty");
+    auto out = torch::empty({M}, torch::TensorOptions().dtype(torch::kInt64));
+    if (M == 0) {
+        return out;
+    }
+
+    const double* t_ptr = tf.data_ptr<double>();
+    const double* s_ptr = sf.data_ptr<double>();
+    const double* sq_ptr = ssq.data_ptr<double>();
+    int64_t* out_ptr = out.data_ptr<int64_t>();
+
+    if (K <= 32) {
+        for (int64_t m = 0; m < M; ++m) {
+            const double* tr = t_ptr + m * 6;
+            const double t0 = tr[0], t1 = tr[1], t2 = tr[2], t3 = tr[3], t4 = tr[4], t5 = tr[5];
+            double best_score = std::numeric_limits<double>::infinity();
+            int64_t best_k = 0;
+            for (int64_t k = 0; k < K; ++k) {
+                const double* sr = s_ptr + k * 6;
+                const double dot = t0 * sr[0] + t1 * sr[1] + t2 * sr[2] + t3 * sr[3] + t4 * sr[4] + t5 * sr[5];
+                const double score = sq_ptr[k] - 2.0 * dot;
+                if (score < best_score) {
+                    best_score = score;
+                    best_k = k;
+                }
+            }
+            out_ptr[m] = best_k;
+        }
+        return out;
+    }
+
+    auto tree = get_or_build_map_kd(s_ptr, sq_ptr, K);
+    match_map_tokens_kd_kernel(t_ptr, M, *tree, out_ptr);
+    return out;
+}
+
+// ============================================================================
+// Exact 2D KD-Tree + Adaptive SIMD SoA Scan for Motion Token Matching (K ~ 2048)
+// - Tight queries (e.g. vehicles): 2D KD-tree on S = c0+c1+c2+c3 prunes >99%
+//   using exact triangle inequality ||qS - cS||_2 <= sum_c ||q_c - c_c||_2.
+// - Dense/size-mismatched queries (e.g. pedestrians/cyclists where query box
+//   differs from codebook box): after 12 leaves without termination, seamlessly
+//   bails out to an exact runtime-dispatched AVX-512F / AVX2 / scalar SoA scan.
+// ============================================================================
+struct MotionKdNode {
+    double min_x, max_x, min_y, max_y;
+    int32_t left;   // >= 0: left child; -1: leaf
+    int32_t right;  // >= 0: right child; for leaf: start index
+    int32_t count;  // for leaf: number of points
+};
+
+struct MotionKdTree {
+    int64_t K = 0;
+    int64_t K_pad = 0;
+    int64_t handle = 0;
+    Hash128 hash = {0, 0};
+    std::vector<MotionKdNode> nodes;
+    std::vector<double> cb_raw;   // [K * 8] immutable original-order snapshot
+    std::vector<double> cb_ord;   // [K * 8] leaf-ordered
+    std::vector<double> csx;      // [K]
+    std::vector<double> csy;      // [K]
+    std::vector<int64_t> orig;    // [K]
+    // Original-order SoA padded to multiple of 8 for SIMD bailout scan
+    std::vector<double> soa_x0, soa_y0, soa_x1, soa_y1;
+    std::vector<double> soa_x2, soa_y2, soa_x3, soa_y3;
+};
+
+static std::mutex g_motion_kd_mutex;
+static std::vector<std::shared_ptr<const MotionKdTree>> g_motion_kd_cache;
+static int64_t g_motion_kd_next_handle = 1;
+
+static std::shared_ptr<const MotionKdTree> get_motion_kd_by_handle(int64_t handle, int64_t K) {
+    if (handle <= 0) return nullptr;
+    std::lock_guard<std::mutex> lk(g_motion_kd_mutex);
+    for (const auto& entry : g_motion_kd_cache) {
+        if (entry->handle == handle && entry->K == K) {
+            return entry;
+        }
+    }
+    return nullptr;
+}
+
+static std::shared_ptr<const MotionKdTree> get_or_build_motion_kd(
+        const double* cb_ptr, const double* cbs_ptr, int64_t K) {
+    Hash128 h = bbx_hash128_bytes(cb_ptr, static_cast<size_t>(K) * 8 * sizeof(double));
+    h = bbx_hash128_bytes(cbs_ptr, static_cast<size_t>(K) * 2 * sizeof(double), h);
+    {
+        std::lock_guard<std::mutex> lk(g_motion_kd_mutex);
+        for (const auto& entry : g_motion_kd_cache) {
+            if (entry->K == K && entry->hash == h) {
+                return entry;
+            }
+        }
+    }
+
+    auto tree = std::make_shared<MotionKdTree>();
+    tree->K = K;
+    const int64_t K_pad = (K + 7) & ~static_cast<int64_t>(7);
+    tree->K_pad = K_pad;
+    tree->hash = h;
+    tree->cb_raw.assign(cb_ptr, cb_ptr + static_cast<size_t>(K) * 8);
+
+    // Populate original-order SoA arrays (padding lanes set to 1e100 so never selected)
+    constexpr double kPadCoord = 1e100;
+    tree->soa_x0.assign(static_cast<size_t>(K_pad), kPadCoord);
+    tree->soa_y0.assign(static_cast<size_t>(K_pad), kPadCoord);
+    tree->soa_x1.assign(static_cast<size_t>(K_pad), kPadCoord);
+    tree->soa_y1.assign(static_cast<size_t>(K_pad), kPadCoord);
+    tree->soa_x2.assign(static_cast<size_t>(K_pad), kPadCoord);
+    tree->soa_y2.assign(static_cast<size_t>(K_pad), kPadCoord);
+    tree->soa_x3.assign(static_cast<size_t>(K_pad), kPadCoord);
+    tree->soa_y3.assign(static_cast<size_t>(K_pad), kPadCoord);
+    for (int64_t k = 0; k < K; ++k) {
+        const double* c = cb_ptr + k * 8;
+        tree->soa_x0[k] = c[0]; tree->soa_y0[k] = c[1];
+        tree->soa_x1[k] = c[2]; tree->soa_y1[k] = c[3];
+        tree->soa_x2[k] = c[4]; tree->soa_y2[k] = c[5];
+        tree->soa_x3[k] = c[6]; tree->soa_y3[k] = c[7];
+    }
+
+    std::vector<int64_t> perm(static_cast<size_t>(K));
+    std::iota(perm.begin(), perm.end(), 0);
+    tree->nodes.reserve(static_cast<size_t>(K) / 4 + 16);
+    tree->cb_ord.resize(static_cast<size_t>(K) * 8);
+    tree->csx.resize(static_cast<size_t>(K));
+    tree->csy.resize(static_cast<size_t>(K));
+    tree->orig.resize(static_cast<size_t>(K));
+
+    constexpr int64_t LEAF_MAX = 8;
+    auto build = [&](auto& self, int64_t lo, int64_t hi) -> int32_t {
+        const int32_t nid = static_cast<int32_t>(tree->nodes.size());
+        tree->nodes.emplace_back();
+        double minx = cbs_ptr[perm[lo] * 2], maxx = minx;
+        double miny = cbs_ptr[perm[lo] * 2 + 1], maxy = miny;
+        for (int64_t i = lo + 1; i < hi; ++i) {
+            const double x = cbs_ptr[perm[i] * 2];
+            const double y = cbs_ptr[perm[i] * 2 + 1];
+            if (x < minx) minx = x;
+            if (x > maxx) maxx = x;
+            if (y < miny) miny = y;
+            if (y > maxy) maxy = y;
+        }
+        const double sx = maxx - minx;
+        const double sy = maxy - miny;
+        const int axis = (sy > sx) ? 1 : 0;
+        if (hi - lo <= LEAF_MAX || (sx == 0.0 && sy == 0.0)) {
+            MotionKdNode& nd = tree->nodes[nid];
+            nd.min_x = minx; nd.max_x = maxx; nd.min_y = miny; nd.max_y = maxy;
+            nd.left = -1;
+            nd.right = static_cast<int32_t>(lo);
+            nd.count = static_cast<int32_t>(hi - lo);
+            return nid;
+        }
+        const int64_t mid = lo + (hi - lo) / 2;
+        std::nth_element(perm.begin() + lo, perm.begin() + mid, perm.begin() + hi,
+            [&](int64_t a, int64_t b) { return cbs_ptr[a * 2 + axis] < cbs_ptr[b * 2 + axis]; });
+        const int32_t lc = self(self, lo, mid);
+        const int32_t rc = self(self, mid, hi);
+        MotionKdNode& nd = tree->nodes[nid];
+        nd.min_x = minx; nd.max_x = maxx; nd.min_y = miny; nd.max_y = maxy;
+        nd.left = lc;
+        nd.right = rc;
+        nd.count = 0;
+        return nid;
+    };
+    build(build, 0, K);
+
+    for (int64_t i = 0; i < K; ++i) {
+        const int64_t ok = perm[i];
+        tree->orig[i] = ok;
+        tree->csx[i] = cbs_ptr[ok * 2];
+        tree->csy[i] = cbs_ptr[ok * 2 + 1];
+        std::memcpy(tree->cb_ord.data() + i * 8, cb_ptr + ok * 8, 8 * sizeof(double));
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_motion_kd_mutex);
+        for (const auto& entry : g_motion_kd_cache) {
+            if (entry->K == K && entry->hash == h) {
+                return entry;
+            }
+        }
+        tree->handle = g_motion_kd_next_handle++;
+        if (g_motion_kd_cache.size() >= 16) {
+            g_motion_kd_cache.erase(g_motion_kd_cache.begin());
+        }
+        g_motion_kd_cache.push_back(tree);
+    }
+    return tree;
+}
+
+int64_t prepare_motion_codebook_cpu(torch::Tensor cb, torch::Tensor cb_sum) {
+    TORCH_CHECK(cb.device().is_cpu() && cb_sum.device().is_cpu(),
+                "prepare_motion_codebook_cpu expects CPU tensors");
+    auto cbc = cb.contiguous();
+    auto cbs = cb_sum.contiguous();
+    TORCH_CHECK(cbc.scalar_type() == torch::kFloat64 && cbs.scalar_type() == torch::kFloat64,
+                "prepare_motion_codebook_cpu expects float64 tensors");
+    const bool cb_ok = (cbc.dim() == 3 && cbc.size(1) == 4 && cbc.size(2) == 2) ||
+                       (cbc.dim() == 2 && cbc.size(1) == 8);
+    TORCH_CHECK(cb_ok, "cb must have shape (K, 4, 2) or (K, 8), got ", cbc.sizes());
+    const int64_t K = cbc.size(0);
+    TORCH_CHECK(K > 0, "cb must be non-empty");
+    TORCH_CHECK(cbs.dim() == 2 && cbs.size(0) == K && cbs.size(1) == 2,
+                "cb_sum must have shape (K, 2), got ", cbs.sizes());
+    auto tree = get_or_build_motion_kd(cbc.data_ptr<double>(), cbs.data_ptr<double>(), K);
+    return tree->handle;
+}
+
+static inline double motion_box_dist_sq(double qx, double qy, const MotionKdNode& nd) {
+    double dx = 0.0, dy = 0.0;
+    if (qx < nd.min_x) dx = nd.min_x - qx;
+    else if (qx > nd.max_x) dx = qx - nd.max_x;
+    if (qy < nd.min_y) dy = nd.min_y - qy;
+    else if (qy > nd.max_y) dy = qy - nd.max_y;
+    return dx * dx + dy * dy;
+}
+
+BBX_NO_FMA static int64_t motion_scan_scalar(
+        double qx0, double qy0, double qx1, double qy1,
+        double qx2, double qy2, double qx3, double qy3,
+        const MotionKdTree& tree) {
+    const int64_t K = tree.K;
+    const double* x0 = tree.soa_x0.data(); const double* y0 = tree.soa_y0.data();
+    const double* x1 = tree.soa_x1.data(); const double* y1 = tree.soa_y1.data();
+    const double* x2 = tree.soa_x2.data(); const double* y2 = tree.soa_y2.data();
+    const double* x3 = tree.soa_x3.data(); const double* y3 = tree.soa_y3.data();
+    double best_d = std::numeric_limits<double>::infinity();
+    int64_t best_k = 0;
+    for (int64_t k = 0; k < K; ++k) {
+        const double dx0 = qx0 - x0[k], dy0 = qy0 - y0[k];
+        const double dx1 = qx1 - x1[k], dy1 = qy1 - y1[k];
+        const double dx2 = qx2 - x2[k], dy2 = qy2 - y2[k];
+        const double dx3 = qx3 - x3[k], dy3 = qy3 - y3[k];
+        const double d = ((std::sqrt(dx0 * dx0 + dy0 * dy0)
+                         + std::sqrt(dx1 * dx1 + dy1 * dy1))
+                         + std::sqrt(dx2 * dx2 + dy2 * dy2))
+                         + std::sqrt(dx3 * dx3 + dy3 * dy3);
+        if (d < best_d) {
+            best_d = d;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
+#if BBX_HAVE_X86_SIMD
+BBX_TARGET_AVX512 static int64_t motion_scan_avx512(
+        double qx0, double qy0, double qx1, double qy1,
+        double qx2, double qy2, double qx3, double qy3,
+        const MotionKdTree& tree) {
+    const int64_t K = tree.K;
+    const double* x0 = tree.soa_x0.data(); const double* y0 = tree.soa_y0.data();
+    const double* x1 = tree.soa_x1.data(); const double* y1 = tree.soa_y1.data();
+    const double* x2 = tree.soa_x2.data(); const double* y2 = tree.soa_y2.data();
+    const double* x3 = tree.soa_x3.data(); const double* y3 = tree.soa_y3.data();
+
+    const __m512d vqx0 = _mm512_set1_pd(qx0), vqy0 = _mm512_set1_pd(qy0);
+    const __m512d vqx1 = _mm512_set1_pd(qx1), vqy1 = _mm512_set1_pd(qy1);
+    const __m512d vqx2 = _mm512_set1_pd(qx2), vqy2 = _mm512_set1_pd(qy2);
+    const __m512d vqx3 = _mm512_set1_pd(qx3), vqy3 = _mm512_set1_pd(qy3);
+
+    double best_d = std::numeric_limits<double>::infinity();
+    int64_t best_k = 0;
+    __m512d vbest = _mm512_set1_pd(best_d);
+
+    for (int64_t k = 0; k < K; k += 8) {
+        const __m512d dx0 = _mm512_sub_pd(vqx0, _mm512_loadu_pd(x0 + k));
+        const __m512d dy0 = _mm512_sub_pd(vqy0, _mm512_loadu_pd(y0 + k));
+        const __m512d dx1 = _mm512_sub_pd(vqx1, _mm512_loadu_pd(x1 + k));
+        const __m512d dy1 = _mm512_sub_pd(vqy1, _mm512_loadu_pd(y1 + k));
+        const __m512d dx2 = _mm512_sub_pd(vqx2, _mm512_loadu_pd(x2 + k));
+        const __m512d dy2 = _mm512_sub_pd(vqy2, _mm512_loadu_pd(y2 + k));
+        const __m512d dx3 = _mm512_sub_pd(vqx3, _mm512_loadu_pd(x3 + k));
+        const __m512d dy3 = _mm512_sub_pd(vqy3, _mm512_loadu_pd(y3 + k));
+
+        const __m512d d0 = _mm512_sqrt_pd(_mm512_add_pd(_mm512_mul_pd(dx0, dx0), _mm512_mul_pd(dy0, dy0)));
+        const __m512d d1 = _mm512_sqrt_pd(_mm512_add_pd(_mm512_mul_pd(dx1, dx1), _mm512_mul_pd(dy1, dy1)));
+        const __m512d d2 = _mm512_sqrt_pd(_mm512_add_pd(_mm512_mul_pd(dx2, dx2), _mm512_mul_pd(dy2, dy2)));
+        const __m512d d3 = _mm512_sqrt_pd(_mm512_add_pd(_mm512_mul_pd(dx3, dx3), _mm512_mul_pd(dy3, dy3)));
+
+        // Left-to-right associativity ((d0 + d1) + d2) + d3 matches scalar exactly
+        const __m512d d = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(d0, d1), d2), d3);
+        const __mmask8 m = _mm512_cmp_pd_mask(d, vbest, _CMP_LT_OQ);
+        if (m != 0) {
+            alignas(64) double vals[8];
+            _mm512_store_pd(vals, d);
+            const int lim = (k + 8 <= K) ? 8 : static_cast<int>(K - k);
+            for (int j = 0; j < lim; ++j) {
+                if (vals[j] < best_d) {
+                    best_d = vals[j];
+                    best_k = k + j;
+                }
+            }
+            vbest = _mm512_set1_pd(best_d);
+        }
+    }
+    return best_k;
+}
+
+BBX_TARGET_AVX2 static int64_t motion_scan_avx2(
+        double qx0, double qy0, double qx1, double qy1,
+        double qx2, double qy2, double qx3, double qy3,
+        const MotionKdTree& tree) {
+    const int64_t K = tree.K;
+    const double* x0 = tree.soa_x0.data(); const double* y0 = tree.soa_y0.data();
+    const double* x1 = tree.soa_x1.data(); const double* y1 = tree.soa_y1.data();
+    const double* x2 = tree.soa_x2.data(); const double* y2 = tree.soa_y2.data();
+    const double* x3 = tree.soa_x3.data(); const double* y3 = tree.soa_y3.data();
+
+    const __m256d vqx0 = _mm256_set1_pd(qx0), vqy0 = _mm256_set1_pd(qy0);
+    const __m256d vqx1 = _mm256_set1_pd(qx1), vqy1 = _mm256_set1_pd(qy1);
+    const __m256d vqx2 = _mm256_set1_pd(qx2), vqy2 = _mm256_set1_pd(qy2);
+    const __m256d vqx3 = _mm256_set1_pd(qx3), vqy3 = _mm256_set1_pd(qy3);
+
+    double best_d = std::numeric_limits<double>::infinity();
+    int64_t best_k = 0;
+    __m256d vbest = _mm256_set1_pd(best_d);
+
+    for (int64_t k = 0; k < K; k += 4) {
+        const __m256d dx0 = _mm256_sub_pd(vqx0, _mm256_loadu_pd(x0 + k));
+        const __m256d dy0 = _mm256_sub_pd(vqy0, _mm256_loadu_pd(y0 + k));
+        const __m256d dx1 = _mm256_sub_pd(vqx1, _mm256_loadu_pd(x1 + k));
+        const __m256d dy1 = _mm256_sub_pd(vqy1, _mm256_loadu_pd(y1 + k));
+        const __m256d dx2 = _mm256_sub_pd(vqx2, _mm256_loadu_pd(x2 + k));
+        const __m256d dy2 = _mm256_sub_pd(vqy2, _mm256_loadu_pd(y2 + k));
+        const __m256d dx3 = _mm256_sub_pd(vqx3, _mm256_loadu_pd(x3 + k));
+        const __m256d dy3 = _mm256_sub_pd(vqy3, _mm256_loadu_pd(y3 + k));
+
+        const __m256d d0 = _mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(dx0, dx0), _mm256_mul_pd(dy0, dy0)));
+        const __m256d d1 = _mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(dx1, dx1), _mm256_mul_pd(dy1, dy1)));
+        const __m256d d2 = _mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(dx2, dx2), _mm256_mul_pd(dy2, dy2)));
+        const __m256d d3 = _mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(dx3, dx3), _mm256_mul_pd(dy3, dy3)));
+
+        const __m256d d = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(d0, d1), d2), d3);
+        const int mask = _mm256_movemask_pd(_mm256_cmp_pd(d, vbest, _CMP_LT_OQ));
+        if (mask != 0) {
+            alignas(32) double vals[4];
+            _mm256_store_pd(vals, d);
+            const int lim = (k + 4 <= K) ? 4 : static_cast<int>(K - k);
+            for (int j = 0; j < lim; ++j) {
+                if (vals[j] < best_d) {
+                    best_d = vals[j];
+                    best_k = k + j;
+                }
+            }
+            vbest = _mm256_set1_pd(best_d);
+        }
+    }
+    return best_k;
+}
+#endif
+
+static int64_t motion_scan_dispatch(
+        double qx0, double qy0, double qx1, double qy1,
+        double qx2, double qy2, double qx3, double qy3,
+        const MotionKdTree& tree) {
+#if BBX_HAVE_X86_SIMD
+    static const int simd_level = []() -> int {
+        if (__builtin_cpu_supports("avx512f")) return 2;
+        if (__builtin_cpu_supports("avx2")) return 1;
+        return 0;
+    }();
+    if (simd_level == 2) {
+        return motion_scan_avx512(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree);
+    }
+    if (simd_level == 1) {
+        return motion_scan_avx2(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree);
+    }
+#endif
+    return motion_scan_scalar(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree);
+}
+
+BBX_NO_FMA static inline int64_t match_single_motion_query(
+        double qx0, double qy0, double qx1, double qy1,
+        double qx2, double qy2, double qx3, double qy3,
+        const MotionKdTree& tree) {
+    if (tree.K <= 32) {
+        return motion_scan_dispatch(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree);
+    }
+    const MotionKdNode* nodes = tree.nodes.data();
+    const double* cb_ord = tree.cb_ord.data();
+    const double* csx = tree.csx.data();
+    const double* csy = tree.csy.data();
+    const int64_t* orig = tree.orig.data();
+
+    const double qsx = qx0 + qx1 + qx2 + qx3;
+    const double qsy = qy0 + qy1 + qy2 + qy3;
+
+    double best_d = std::numeric_limits<double>::infinity();
+    double thresh_sq = std::numeric_limits<double>::infinity();
+    int64_t best_k = 0;
+
+    struct StackItem { int32_t nid; double dist_sq; };
+    StackItem stack[64];
+    int sp = 0;
+    int leaves_visited = 0;
+    stack[sp++] = {0, 0.0};
+    while (sp > 0) {
+        const StackItem cur = stack[--sp];
+        if (cur.dist_sq > thresh_sq) {
+            continue;
+        }
+        const MotionKdNode& nd = nodes[cur.nid];
+        if (nd.left < 0) {
+            ++leaves_visited;
+            if (leaves_visited > 12) {
+                // Dense/size-mismatched shell (e.g. ped/cyc): bail out to exact SIMD SoA scan
+                return motion_scan_dispatch(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree);
+            }
+            const int32_t start = nd.right;
+            const int32_t end = start + nd.count;
+            for (int32_t i = start; i < end; ++i) {
+                const double ldx = qsx - csx[i];
+                const double ldy = qsy - csy[i];
+                if (ldx * ldx + ldy * ldy <= thresh_sq) {
+                    const double* ck = cb_ord + i * 8;
+                    const double dx0 = qx0 - ck[0], dy0 = qy0 - ck[1];
+                    const double dx1 = qx1 - ck[2], dy1 = qy1 - ck[3];
+                    const double dx2 = qx2 - ck[4], dy2 = qy2 - ck[5];
+                    const double dx3 = qx3 - ck[6], dy3 = qy3 - ck[7];
+                    const double s0 = dx0 * dx0 + dy0 * dy0;
+                    const double s1 = dx1 * dx1 + dy1 * dy1;
+                    const double s2 = dx2 * dx2 + dy2 * dy2;
+                    const double s3 = dx3 * dx3 + dy3 * dy3;
+                    if (s0 + s1 + s2 + s3 <= thresh_sq) {
+                        const double d = ((std::sqrt(s0) + std::sqrt(s1)) + std::sqrt(s2)) + std::sqrt(s3);
+                        const int64_t ok = orig[i];
+                        if (d < best_d || (d == best_d && ok < best_k)) {
+                            best_d = d;
+                            best_k = ok;
+                            const double th = best_d + 1e-6;
+                            thresh_sq = th * th;
+                        }
+                    }
+                }
+            }
+        } else {
+            const double dl = motion_box_dist_sq(qsx, qsy, nodes[nd.left]);
+            const double dr = motion_box_dist_sq(qsx, qsy, nodes[nd.right]);
+            if (dl <= dr) {
+                if (dr <= thresh_sq) stack[sp++] = {nd.right, dr};
+                if (dl <= thresh_sq) stack[sp++] = {nd.left, dl};
+            } else {
+                if (dl <= thresh_sq) stack[sp++] = {nd.left, dl};
+                if (dr <= thresh_sq) stack[sp++] = {nd.right, dr};
+            }
+        }
+    }
+    return best_k;
+}
+
+BBX_NO_FMA void match_tokens_step_kd_kernel(
+        const double* __restrict__ q_ptr,
+        int64_t N,
+        const MotionKdTree& tree,
+        int64_t* __restrict__ out_ptr) {
+    for (int64_t n = 0; n < N; ++n) {
+        const double* q = q_ptr + n * 8;
+        out_ptr[n] = match_single_motion_query(
+            q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], tree);
+    }
+}
+
+torch::Tensor match_tokens_step_cpu(
+        torch::Tensor cur_local,
+        torch::Tensor cb,
+        torch::Tensor cb_sum) {
+    TORCH_CHECK(cur_local.device().is_cpu() && cb.device().is_cpu() && cb_sum.device().is_cpu(),
+                "match_tokens_step_cpu expects CPU tensors");
+    auto ql = cur_local.contiguous();
+    auto cbc = cb.contiguous();
+    auto cbs = cb_sum.contiguous();
+    TORCH_CHECK(ql.scalar_type() == torch::kFloat64 && cbc.scalar_type() == torch::kFloat64 &&
+                cbs.scalar_type() == torch::kFloat64,
+                "match_tokens_step_cpu expects float64 tensors");
+    const bool ql_ok = (ql.dim() == 3 && ql.size(1) == 4 && ql.size(2) == 2) ||
+                       (ql.dim() == 2 && ql.size(1) == 8);
+    TORCH_CHECK(ql_ok, "cur_local must have shape (N, 4, 2) or (N, 8), got ", ql.sizes());
+    const bool cb_ok = (cbc.dim() == 3 && cbc.size(1) == 4 && cbc.size(2) == 2) ||
+                       (cbc.dim() == 2 && cbc.size(1) == 8);
+    TORCH_CHECK(cb_ok, "cb must have shape (K, 4, 2) or (K, 8), got ", cbc.sizes());
+
+    const int64_t N = ql.size(0);
+    const int64_t K = cbc.size(0);
+    TORCH_CHECK(cbs.dim() == 2 && cbs.size(0) == K && cbs.size(1) == 2,
+                "cb_sum must have shape (K, 2) matching cb.size(0)=", K, ", got ", cbs.sizes());
+    TORCH_CHECK(K > 0 || N == 0,
+                "cb must be non-empty when cur_local is non-empty");
+    auto out = torch::empty({N}, torch::TensorOptions().dtype(torch::kInt64));
+    if (N == 0) {
+        return out;
+    }
+
+    const double* q_ptr = ql.data_ptr<double>();
+    const double* cb_ptr = cbc.data_ptr<double>();
+    const double* cbs_ptr = cbs.data_ptr<double>();
+    int64_t* out_ptr = out.data_ptr<int64_t>();
+
+    auto tree = get_or_build_motion_kd(cb_ptr, cbs_ptr, K);
+    match_tokens_step_kd_kernel(q_ptr, N, *tree, out_ptr);
+    return out;
+}
+
+BBX_NO_FMA void match_tokens_step_update_cpu(
+        torch::Tensor cc_x,
+        torch::Tensor cc_y,
+        torch::Tensor prev_pos,
+        torch::Tensor prev_heading,
+        torch::Tensor cos_f32,
+        torch::Tensor sin_f32,
+        torch::Tensor valid_prev,
+        torch::Tensor cb,
+        torch::Tensor cb_sum,
+        torch::Tensor token_indices,
+        torch::Tensor token_contours,
+        int64_t step_idx,
+        int64_t cb_handle) {
+    TORCH_CHECK(cc_x.device().is_cpu() && cc_y.device().is_cpu() &&
+                prev_pos.device().is_cpu() && prev_heading.device().is_cpu() &&
+                cos_f32.device().is_cpu() && sin_f32.device().is_cpu() &&
+                valid_prev.device().is_cpu() && cb.device().is_cpu() &&
+                cb_sum.device().is_cpu() && token_indices.device().is_cpu() &&
+                token_contours.device().is_cpu(),
+                "match_tokens_step_update_cpu expects CPU tensors");
+    TORCH_CHECK(cc_x.is_contiguous() && cc_y.is_contiguous() &&
+                prev_pos.is_contiguous() && prev_heading.is_contiguous() &&
+                cos_f32.is_contiguous() && sin_f32.is_contiguous() &&
+                valid_prev.is_contiguous() && token_indices.is_contiguous() &&
+                token_contours.is_contiguous(),
+                "match_tokens_step_update_cpu expects contiguous state/output tensors");
+    auto cbc = cb.contiguous();
+    auto cbs = cb_sum.contiguous();
+
+    TORCH_CHECK(cc_x.scalar_type() == torch::kFloat64 && cc_y.scalar_type() == torch::kFloat64,
+                "cc_x and cc_y must be float64");
+    TORCH_CHECK(prev_pos.scalar_type() == torch::kFloat32 && prev_heading.scalar_type() == torch::kFloat32 &&
+                cos_f32.scalar_type() == torch::kFloat32 && sin_f32.scalar_type() == torch::kFloat32,
+                "prev_pos, prev_heading, cos_f32, sin_f32 must be float32");
+    TORCH_CHECK(valid_prev.scalar_type() == torch::kBool, "valid_prev must be bool");
+    TORCH_CHECK(cbc.scalar_type() == torch::kFloat64 && cbs.scalar_type() == torch::kFloat64,
+                "cb and cb_sum must be float64");
+    TORCH_CHECK(token_indices.scalar_type() == torch::kInt64 &&
+                token_contours.scalar_type() == torch::kFloat32,
+                "token_indices must be int64 and token_contours must be float32");
+
+    TORCH_CHECK(cc_x.dim() == 2 && cc_x.size(1) == 4 && cc_y.dim() == 2 &&
+                cc_y.size(0) == cc_x.size(0) && cc_y.size(1) == 4,
+                "cc_x and cc_y must have shape (N, 4)");
+    const int64_t N = cc_x.size(0);
+    TORCH_CHECK(prev_pos.dim() == 2 && prev_pos.size(0) == N && prev_pos.size(1) == 2,
+                "prev_pos must have shape (N, 2)");
+    TORCH_CHECK(prev_heading.dim() == 1 && prev_heading.size(0) == N,
+                "prev_heading must have shape (N,)");
+    TORCH_CHECK(cos_f32.dim() == 1 && cos_f32.size(0) == N &&
+                sin_f32.dim() == 1 && sin_f32.size(0) == N,
+                "cos_f32 and sin_f32 must have shape (N,)");
+    TORCH_CHECK(valid_prev.dim() == 1 && valid_prev.size(0) == N,
+                "valid_prev must have shape (N,)");
+    const bool cb_ok = (cbc.dim() == 3 && cbc.size(1) == 4 && cbc.size(2) == 2) ||
+                       (cbc.dim() == 2 && cbc.size(1) == 8);
+    TORCH_CHECK(cb_ok, "cb must have shape (K, 4, 2) or (K, 8)");
+    const int64_t K = cbc.size(0);
+    TORCH_CHECK(cbs.dim() == 2 && cbs.size(0) == K && cbs.size(1) == 2,
+                "cb_sum must have shape (K, 2)");
+    TORCH_CHECK(K > 0 || N == 0, "cb must be non-empty when N > 0");
+    TORCH_CHECK(token_indices.dim() == 2 && token_indices.size(0) == N,
+                "token_indices must have shape (N, num_tokens)");
+    const int64_t num_tokens = token_indices.size(1);
+    TORCH_CHECK(step_idx >= 0 && step_idx < num_tokens,
+                "step_idx out of range: ", step_idx, " vs ", num_tokens);
+    TORCH_CHECK(token_contours.dim() == 4 && token_contours.size(0) == N &&
+                token_contours.size(1) == num_tokens && token_contours.size(2) == 4 &&
+                token_contours.size(3) == 2,
+                "token_contours must have shape (N, num_tokens, 4, 2)");
+
+    if (N == 0) {
+        return;
+    }
+
+    const double* ccx_ptr = cc_x.data_ptr<double>();
+    const double* ccy_ptr = cc_y.data_ptr<double>();
+    float* ppos_ptr = prev_pos.data_ptr<float>();
+    float* phead_ptr = prev_heading.data_ptr<float>();
+    const float* cos_ptr = cos_f32.data_ptr<float>();
+    const float* sin_ptr = sin_f32.data_ptr<float>();
+    const bool* vp_ptr = valid_prev.data_ptr<bool>();
+    const double* cb_ptr = cbc.data_ptr<double>();
+    const double* cbs_ptr = cbs.data_ptr<double>();
+    int64_t* tidx_ptr = token_indices.data_ptr<int64_t>();
+    float* tcon_ptr = token_contours.data_ptr<float>();
+
+    auto tree = get_motion_kd_by_handle(cb_handle, K);
+    if (!tree) {
+        tree = get_or_build_motion_kd(cb_ptr, cbs_ptr, K);
+    }
+    const double* snap_cb_ptr = tree->cb_raw.data();
+
+    for (int64_t n = 0; n < N; ++n) {
+        const double ct = static_cast<double>(cos_ptr[n]);
+        const double st = static_cast<double>(sin_ptr[n]);
+        const double px = static_cast<double>(ppos_ptr[n * 2 + 0]);
+        const double py = static_cast<double>(ppos_ptr[n * 2 + 1]);
+        const double* cx = ccx_ptr + n * 4;
+        const double* cy = ccy_ptr + n * 4;
+
+        const double dx0 = cx[0] - px, dy0 = cy[0] - py;
+        const double dx1 = cx[1] - px, dy1 = cy[1] - py;
+        const double dx2 = cx[2] - px, dy2 = cy[2] - py;
+        const double dx3 = cx[3] - px, dy3 = cy[3] - py;
+
+        const double qx0 = dx0 * ct + dy0 * st, qy0 = -dx0 * st + dy0 * ct;
+        const double qx1 = dx1 * ct + dy1 * st, qy1 = -dx1 * st + dy1 * ct;
+        const double qx2 = dx2 * ct + dy2 * st, qy2 = -dx2 * st + dy2 * ct;
+        const double qx3 = dx3 * ct + dy3 * st, qy3 = -dx3 * st + dy3 * ct;
+
+        const int64_t k = match_single_motion_query(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, *tree);
+        tidx_ptr[n * num_tokens + step_idx] = k;
+
+        const double* ck = snap_cb_ptr + k * 8;
+        double mw_x[4], mw_y[4];
+        float* dst = tcon_ptr + (n * num_tokens + step_idx) * 8;
+        for (int c = 0; c < 4; ++c) {
+            const double wx = ck[c * 2 + 0];
+            const double wy = ck[c * 2 + 1];
+            mw_x[c] = wx * ct - wy * st + px;
+            mw_y[c] = wx * st + wy * ct + py;
+            dst[c * 2 + 0] = static_cast<float>(mw_x[c]);
+            dst[c * 2 + 1] = static_cast<float>(mw_y[c]);
+        }
+
+        if (vp_ptr[n]) {
+            ppos_ptr[n * 2 + 0] = static_cast<float>(((mw_x[0] + mw_x[1]) + (mw_x[2] + mw_x[3])) / 4.0);
+            ppos_ptr[n * 2 + 1] = static_cast<float>(((mw_y[0] + mw_y[1]) + (mw_y[2] + mw_y[3])) / 4.0);
+            phead_ptr[n] = static_cast<float>(std::atan2(mw_y[0] - mw_y[3], mw_x[0] - mw_x[3]));
+        }
+    }
+}
+
+void clean_agent_trajectories_cpu(
+        torch::Tensor positions,
+        torch::Tensor headings,
+        torch::Tensor velocities,
+        torch::Tensor valid_masks,
+        torch::Tensor center_pos) {
+    TORCH_CHECK(positions.device().is_cpu() && headings.device().is_cpu() &&
+                velocities.device().is_cpu() && valid_masks.device().is_cpu() &&
+                center_pos.device().is_cpu(),
+                "clean_agent_trajectories_cpu expects CPU tensors");
+    TORCH_CHECK(positions.is_contiguous() && headings.is_contiguous() &&
+                velocities.is_contiguous() && valid_masks.is_contiguous() &&
+                center_pos.is_contiguous(),
+                "clean_agent_trajectories_cpu expects contiguous tensors");
+    TORCH_CHECK(positions.scalar_type() == torch::kFloat32 &&
+                headings.scalar_type() == torch::kFloat32 &&
+                velocities.scalar_type() == torch::kFloat32 &&
+                center_pos.scalar_type() == torch::kFloat32 &&
+                valid_masks.scalar_type() == torch::kBool,
+                "clean_agent_trajectories_cpu dtype mismatch");
+    TORCH_CHECK(positions.dim() == 3 && positions.size(2) == 2,
+                "positions must have shape (N, T, 2)");
+    const int64_t N = positions.size(0);
+    const int64_t T = positions.size(1);
+    TORCH_CHECK(headings.dim() == 2 && headings.size(0) == N && headings.size(1) == T,
+                "headings must have shape (N, T)");
+    TORCH_CHECK(velocities.dim() == 3 && velocities.size(0) == N &&
+                velocities.size(1) == T && velocities.size(2) == 2,
+                "velocities must have shape (N, T, 2)");
+    TORCH_CHECK(valid_masks.dim() == 2 && valid_masks.size(0) == N && valid_masks.size(1) == T,
+                "valid_masks must have shape (N, T)");
+    TORCH_CHECK(center_pos.dim() == 1 && center_pos.size(0) == 2,
+                "center_pos must have shape (2,)");
+
+    if (N == 0 || T == 0) {
+        return;
+    }
+
+    float* pos_p = positions.data_ptr<float>();
+    float* head_p = headings.data_ptr<float>();
+    float* vel_p = velocities.data_ptr<float>();
+    const bool* val_p = valid_masks.data_ptr<bool>();
+    const float cpx = center_pos.data_ptr<float>()[0];
+    const float cpy = center_pos.data_ptr<float>()[1];
+    constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+
+    for (int64_t n = 0; n < N; ++n) {
+        float* pn = pos_p + n * T * 2;
+        float* hn = head_p + n * T;
+        float* vn = vel_p + n * T * 2;
+        const bool* mn = val_p + n * T;
+
+        int64_t first_v = -1;
+        for (int64_t t = 0; t < T; ++t) {
+            if (mn[t]) {
+                first_v = t;
+                break;
+            }
+        }
+        if (first_v < 0) {
+            for (int64_t t = 0; t < T; ++t) {
+                pn[t * 2 + 0] = cpx;
+                pn[t * 2 + 1] = cpy;
+            }
+            continue;
+        }
+        // Backfill steps before first valid
+        const float fx = pn[first_v * 2 + 0], fy = pn[first_v * 2 + 1];
+        const float fh = hn[first_v];
+        const float fvx = vn[first_v * 2 + 0], fvy = vn[first_v * 2 + 1];
+        for (int64_t t = 0; t < first_v; ++t) {
+            pn[t * 2 + 0] = fx; pn[t * 2 + 1] = fy;
+            hn[t] = fh;
+            vn[t * 2 + 0] = fvx; vn[t * 2 + 1] = fvy;
+        }
+        // Forward-fill invalid steps + clean >1.0 rad heading jumps on valid steps
+        // Track last_raw_h so invalid steps keep exact parity with fill-then-clean order.
+        int64_t last_v = first_v;
+        float prev_h = fh;
+        float last_raw_h = fh;
+        for (int64_t t = first_v + 1; t < T; ++t) {
+            if (mn[t]) {
+                last_v = t;
+                const float cur_h = hn[t];
+                last_raw_h = cur_h;
+                double hdiff = std::fabs(static_cast<double>(static_cast<float>(cur_h - prev_h)));
+                const double alt = kTwoPi - hdiff;
+                if (alt < hdiff) hdiff = alt;
+                if (hdiff > 1.0) {
+                    hn[t] = prev_h;
+                } else {
+                    prev_h = cur_h;
+                }
+            } else {
+                pn[t * 2 + 0] = pn[last_v * 2 + 0];
+                pn[t * 2 + 1] = pn[last_v * 2 + 1];
+                hn[t] = last_raw_h;
+                vn[t * 2 + 0] = vn[last_v * 2 + 0];
+                vn[t * 2 + 1] = vn[last_v * 2 + 1];
+            }
+        }
+    }
+}
+
+std::vector<torch::Tensor> read_binary_scenario_tensors_cpu(
+        const std::string& filepath,
+        int64_t T) {
+    TORCH_CHECK(T >= 1, "T must be >= 1, got ", T);
+    FILE* f = std::fopen(filepath.c_str(), "rb");
+    TORCH_CHECK(f != nullptr, "Failed to open binary scenario file: ", filepath);
+    if (std::fseek(f, 0, SEEK_END) != 0) {
+        std::fclose(f);
+        TORCH_CHECK(false, "fseek failed on: ", filepath);
+    }
+    const long fsize_l = std::ftell(f);
+    if (fsize_l <= 0) {
+        std::fclose(f);
+        TORCH_CHECK(false, "Empty or unreadable binary scenario file: ", filepath);
+    }
+    std::rewind(f);
+    std::vector<uint8_t> buf(static_cast<size_t>(fsize_l));
+    const size_t nread = std::fread(buf.data(), 1, buf.size(), f);
+    std::fclose(f);
+    TORCH_CHECK(nread == buf.size(), "Short read on binary scenario file: ", filepath);
+
+    const uint8_t* p = buf.data();
+    const uint8_t* end = p + buf.size();
+    auto read_bytes = [&](void* dst, size_t n) {
+        TORCH_CHECK(static_cast<size_t>(end - p) >= n, "Truncated binary scenario file: ", filepath);
+        std::memcpy(dst, p, n);
+        p += n;
+    };
+    auto skip_bytes = [&](size_t n) {
+        TORCH_CHECK(static_cast<size_t>(end - p) >= n, "Truncated binary scenario file: ", filepath);
+        p += n;
+    };
+
+    int32_t sdc_track_index = 0, num_tracks = 0;
+    read_bytes(&sdc_track_index, 4);
+    read_bytes(&num_tracks, 4);
+    TORCH_CHECK(num_tracks >= 0, "Negative num_tracks in ", filepath);
+    skip_bytes(static_cast<size_t>(num_tracks) * 4);
+
+    int32_t num_objects = 0, num_roads = 0;
+    read_bytes(&num_objects, 4);
+    read_bytes(&num_roads, 4);
+    TORCH_CHECK(num_objects >= 0 && num_roads >= 0, "Negative entity counts in ", filepath);
+
+    struct ObjSpan {
+        int32_t type;
+        int32_t array_size;
+        const uint8_t* floats_ptr;
+        const uint8_t* valid_ptr;
+        float width, length, height;
+    };
+    std::vector<ObjSpan> all_objs;
+    all_objs.reserve(static_cast<size_t>(num_objects));
+    std::vector<int32_t> kept_indices;
+    kept_indices.reserve(static_cast<size_t>(num_objects));
+
+    for (int32_t i = 0; i < num_objects; ++i) {
+        int32_t hdr[4];
+        read_bytes(hdr, 16);
+        const int32_t obj_type = hdr[1];
+        const int32_t array_size = hdr[3];
+        TORCH_CHECK(array_size >= 0, "Negative object array_size in ", filepath);
+        const size_t nbytes = static_cast<size_t>(array_size) * 4;
+        const uint8_t* floats_ptr = p;
+        skip_bytes(7 * nbytes);
+        const uint8_t* valid_ptr = p;
+        skip_bytes(nbytes);
+        float dims[6];
+        int32_t flags[2];
+        read_bytes(dims, 24);
+        read_bytes(flags, 8);
+        const int32_t num_exit_lanes = flags[1];
+        TORCH_CHECK(num_exit_lanes >= 0, "Negative num_exit_lanes in ", filepath);
+        skip_bytes(static_cast<size_t>(num_exit_lanes) * 4);
+
+        all_objs.push_back({obj_type, array_size, floats_ptr, valid_ptr, dims[0], dims[1], dims[2]});
+        if (obj_type == 1 || obj_type == 2 || obj_type == 3) {
+            kept_indices.push_back(i);
+        }
+    }
+
+    int64_t new_sdc_idx = 0;
+    if (kept_indices.empty()) {
+        if (num_objects > 0) {
+            const int32_t fb = (sdc_track_index >= 0 && sdc_track_index < num_objects) ? sdc_track_index : 0;
+            kept_indices.push_back(fb);
+        }
+        new_sdc_idx = 0;
+    } else {
+        auto it = std::find(kept_indices.begin(), kept_indices.end(), sdc_track_index);
+        new_sdc_idx = (it != kept_indices.end()) ? static_cast<int64_t>(it - kept_indices.begin()) : 0;
+    }
+
+    const int64_t N = static_cast<int64_t>(kept_indices.size());
+    auto pos_t = torch::zeros({N, T, 2}, torch::TensorOptions().dtype(torch::kFloat32));
+    auto head_t = torch::zeros({N, T}, torch::TensorOptions().dtype(torch::kFloat32));
+    auto vel_t = torch::zeros({N, T, 2}, torch::TensorOptions().dtype(torch::kFloat32));
+    auto valid_t = torch::zeros({N, T}, torch::TensorOptions().dtype(torch::kBool));
+    auto type_t = torch::zeros({N}, torch::TensorOptions().dtype(torch::kInt64));
+    auto shape_t = torch::zeros({N, T, 3}, torch::TensorOptions().dtype(torch::kFloat32));
+    auto sdc_t = torch::full({1}, new_sdc_idx, torch::TensorOptions().dtype(torch::kInt64));
+
+    float* pos_p = pos_t.data_ptr<float>();
+    float* head_p = head_t.data_ptr<float>();
+    float* vel_p = vel_t.data_ptr<float>();
+    bool* valid_p = valid_t.data_ptr<bool>();
+    int64_t* type_p = type_t.data_ptr<int64_t>();
+    float* shape_p = shape_t.data_ptr<float>();
+
+    for (int64_t i = 0; i < N; ++i) {
+        const ObjSpan& o = all_objs[static_cast<size_t>(kept_indices[static_cast<size_t>(i)])];
+        const int64_t asz = static_cast<int64_t>(o.array_size);
+        const int64_t tmax = std::min(asz, T);
+        const float* tx = reinterpret_cast<const float*>(o.floats_ptr);
+        const float* ty = tx + asz;
+        const float* tvx = tx + 3 * asz;
+        const float* tvy = tx + 4 * asz;
+        const float* thd = tx + 6 * asz;
+        const int32_t* tvl = reinterpret_cast<const int32_t*>(o.valid_ptr);
+
+        float* p_dst = pos_p + i * T * 2;
+        float* h_dst = head_p + i * T;
+        float* v_dst = vel_p + i * T * 2;
+        bool* m_dst = valid_p + i * T;
+        for (int64_t t = 0; t < tmax; ++t) {
+            p_dst[t * 2 + 0] = tx[t];
+            p_dst[t * 2 + 1] = ty[t];
+            h_dst[t] = thd[t];
+            v_dst[t * 2 + 0] = tvx[t];
+            v_dst[t * 2 + 1] = tvy[t];
+            m_dst[t] = (tvl[t] != 0);
+        }
+        type_p[i] = static_cast<int64_t>(o.type - 1);
+        float* s_dst = shape_p + i * T * 3;
+        for (int64_t t = 0; t < T; ++t) {
+            s_dst[t * 3 + 0] = o.width;
+            s_dst[t * 3 + 1] = o.length;
+            s_dst[t * 3 + 2] = o.height;
+        }
+    }
+
+    // Parse roads directly into flat concatenated arrays for interpolate_polylines_batch
+    std::vector<float> px_vec;
+    std::vector<float> py_vec;
+    std::vector<int64_t> off_vec;
+    std::vector<int64_t> rtype_vec;
+    std::vector<int64_t> pltype_vec;
+    px_vec.reserve(4096);
+    py_vec.reserve(4096);
+    off_vec.reserve(static_cast<size_t>(num_roads) + 1);
+    rtype_vec.reserve(static_cast<size_t>(num_roads));
+    pltype_vec.reserve(static_cast<size_t>(num_roads));
+    off_vec.push_back(0);
+
+    for (int32_t r = 0; r < num_roads; ++r) {
+        int32_t hdr[4];
+        read_bytes(hdr, 16);
+        const int32_t road_type = hdr[1];
+        const int32_t array_size = hdr[3];
+        TORCH_CHECK(array_size >= 0, "Negative road array_size in ", filepath);
+        const size_t nbytes = static_cast<size_t>(array_size) * 4;
+        const uint8_t* coords_ptr = p;
+        skip_bytes(3 * nbytes);
+        skip_bytes(28);
+        int32_t num_exit_lanes = 0;
+        read_bytes(&num_exit_lanes, 4);
+        TORCH_CHECK(num_exit_lanes >= 0, "Negative road num_exit_lanes in ", filepath);
+        skip_bytes(static_cast<size_t>(num_exit_lanes) * 4);
+
+        int64_t pl_type = -1;
+        if (road_type == 4) pl_type = 0;
+        else if (road_type == 5) pl_type = 1;
+        else if (road_type == 6) pl_type = 2;
+        else if (road_type == 8) pl_type = 3;
+        if (pl_type < 0) continue;
+
+        if (array_size > 0) {
+            const float* rx = reinterpret_cast<const float*>(coords_ptr);
+            const float* ry = rx + array_size;
+            const size_t old_sz = px_vec.size();
+            px_vec.resize(old_sz + static_cast<size_t>(array_size));
+            py_vec.resize(old_sz + static_cast<size_t>(array_size));
+            std::memcpy(px_vec.data() + old_sz, rx, nbytes);
+            std::memcpy(py_vec.data() + old_sz, ry, nbytes);
+        }
+        off_vec.push_back(static_cast<int64_t>(px_vec.size()));
+        rtype_vec.push_back(std::min<int64_t>(road_type, 16));
+        pltype_vec.push_back(pl_type);
+    }
+
+    const int64_t P = static_cast<int64_t>(px_vec.size());
+    const int64_t R = static_cast<int64_t>(rtype_vec.size());
+    auto px_t = torch::empty({P}, torch::TensorOptions().dtype(torch::kFloat32));
+    auto py_t = torch::empty({P}, torch::TensorOptions().dtype(torch::kFloat32));
+    auto off_t = torch::empty({R + 1}, torch::TensorOptions().dtype(torch::kInt64));
+    auto rtype_t = torch::empty({R}, torch::TensorOptions().dtype(torch::kInt64));
+    auto pltype_t = torch::empty({R}, torch::TensorOptions().dtype(torch::kInt64));
+    if (P > 0) {
+        std::memcpy(px_t.data_ptr<float>(), px_vec.data(), static_cast<size_t>(P) * sizeof(float));
+        std::memcpy(py_t.data_ptr<float>(), py_vec.data(), static_cast<size_t>(P) * sizeof(float));
+    }
+    std::memcpy(off_t.data_ptr<int64_t>(), off_vec.data(), static_cast<size_t>(R + 1) * sizeof(int64_t));
+    if (R > 0) {
+        std::memcpy(rtype_t.data_ptr<int64_t>(), rtype_vec.data(), static_cast<size_t>(R) * sizeof(int64_t));
+        std::memcpy(pltype_t.data_ptr<int64_t>(), pltype_vec.data(), static_cast<size_t>(R) * sizeof(int64_t));
+    }
+
+    return {pos_t, head_t, vel_t, valid_t, type_t, shape_t, sdc_t, px_t, py_t, off_t, rtype_t, pltype_t};
+}
+
+// ============================================================================
+// Exact 2D Segment AABB BVH for WOSAC CPU Road-Edge Signed Distance
+// Matches map_metric_features._compute_signed_distance_to_flat_segments bit-for-bit.
+// ============================================================================
+struct SegBvhNode {
+    double min_x, max_x, min_y, max_y;
+    int32_t left;   // >= 0: left child; -1: leaf
+    int32_t right;  // >= 0: right child; for leaf: start index in leaf arrays
+    int32_t count;  // for leaf: segment count
+};
+
+static inline double seg_box_dist_sq_f64(double px, double py, const SegBvhNode& nd) {
+    double dx = 0.0, dy = 0.0;
+    if (px < nd.min_x) dx = nd.min_x - px;
+    else if (px > nd.max_x) dx = px - nd.max_x;
+    if (py < nd.min_y) dy = nd.min_y - py;
+    else if (py > nd.max_y) dy = py - nd.max_y;
+    return dx * dx + dy * dy;
+}
+
+static inline float bbx_sign_f32(float v) {
+    return (v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f);
+}
+
+BBX_NO_FMA torch::Tensor signed_distance_to_segments_cpu(
+        torch::Tensor xys,
+        torch::Tensor xy_starts,
+        torch::Tensor start_to_end,
+        torch::Tensor dot_se_se,
+        torch::Tensor prior_idx,
+        torch::Tensor next_idx,
+        torch::Tensor is_prior_valid,
+        torch::Tensor is_next_valid,
+        torch::Tensor is_convex_before,
+        torch::Tensor is_convex_after) {
+    TORCH_CHECK(xys.device().is_cpu() && xy_starts.device().is_cpu() &&
+                start_to_end.device().is_cpu() && dot_se_se.device().is_cpu() &&
+                prior_idx.device().is_cpu() && next_idx.device().is_cpu() &&
+                is_prior_valid.device().is_cpu() && is_next_valid.device().is_cpu() &&
+                is_convex_before.device().is_cpu() && is_convex_after.device().is_cpu(),
+                "signed_distance_to_segments_cpu expects CPU tensors");
+    auto xys_c = xys.contiguous();
+    auto xys_s = xy_starts.contiguous();
+    auto ste_c = start_to_end.contiguous();
+    auto dot_c = dot_se_se.contiguous();
+    auto p_idx_c = prior_idx.contiguous();
+    auto n_idx_c = next_idx.contiguous();
+    auto pv_c = is_prior_valid.contiguous();
+    auto nv_c = is_next_valid.contiguous();
+    auto cb_c = is_convex_before.contiguous();
+    auto ca_c = is_convex_after.contiguous();
+
+    TORCH_CHECK(xys_c.scalar_type() == torch::kFloat32 && xys_s.scalar_type() == torch::kFloat32 &&
+                ste_c.scalar_type() == torch::kFloat32 && dot_c.scalar_type() == torch::kFloat32,
+                "xys, xy_starts, start_to_end, dot_se_se must be float32");
+    TORCH_CHECK(p_idx_c.scalar_type() == torch::kInt64 && n_idx_c.scalar_type() == torch::kInt64,
+                "prior_idx and next_idx must be int64");
+    TORCH_CHECK(pv_c.scalar_type() == torch::kBool && nv_c.scalar_type() == torch::kBool &&
+                cb_c.scalar_type() == torch::kBool && ca_c.scalar_type() == torch::kBool,
+                "validity and convexity masks must be bool");
+
+    TORCH_CHECK(xys_c.dim() == 2 && xys_c.size(1) == 2, "xys must have shape (P, 2)");
+    TORCH_CHECK(xys_s.dim() == 2 && xys_s.size(1) == 2, "xy_starts must have shape (S, 2)");
+    const int64_t P = xys_c.size(0);
+    const int64_t S = xys_s.size(0);
+    TORCH_CHECK(ste_c.dim() == 2 && ste_c.size(0) == S && ste_c.size(1) == 2,
+                "start_to_end must have shape (S, 2)");
+    TORCH_CHECK(dot_c.dim() == 1 && dot_c.size(0) == S, "dot_se_se must have shape (S,)");
+    TORCH_CHECK(p_idx_c.dim() == 1 && p_idx_c.size(0) == S &&
+                n_idx_c.dim() == 1 && n_idx_c.size(0) == S,
+                "prior_idx and next_idx must have shape (S,)");
+    TORCH_CHECK(pv_c.dim() == 1 && pv_c.size(0) == S &&
+                nv_c.dim() == 1 && nv_c.size(0) == S &&
+                cb_c.dim() == 1 && cb_c.size(0) == S &&
+                ca_c.dim() == 1 && ca_c.size(0) == S,
+                "segment masks must have shape (S,)");
+
+    auto out = torch::empty({P}, torch::TensorOptions().dtype(torch::kFloat32));
+    if (P == 0) {
+        return out;
+    }
+    if (S == 0) {
+        out.fill_(1e10f);
+        return out;
+    }
+
+    const float* pt_p = xys_c.data_ptr<float>();
+    const float* st_p = xys_s.data_ptr<float>();
+    const float* ste_p = ste_c.data_ptr<float>();
+    const float* dot_p = dot_c.data_ptr<float>();
+    const int64_t* pidx_p = p_idx_c.data_ptr<int64_t>();
+    const int64_t* nidx_p = n_idx_c.data_ptr<int64_t>();
+    const bool* pv_p = pv_c.data_ptr<bool>();
+    const bool* nv_p = nv_c.data_ptr<bool>();
+    const bool* cb_p = cb_c.data_ptr<bool>();
+    const bool* ca_p = ca_c.data_ptr<bool>();
+    float* out_p = out.data_ptr<float>();
+
+    // Validate prior/next indices once to guarantee safe indexing
+    for (int64_t s = 0; s < S; ++s) {
+        TORCH_CHECK(pidx_p[s] >= 0 && pidx_p[s] < S && nidx_p[s] >= 0 && nidx_p[s] < S,
+                    "prior_idx / next_idx out of bounds [0, ", S, ")");
+    }
+
+    // Build per-segment AABBs, midpoints, and inv_denom in double precision so
+    // large UTM-scale coordinates (>= 4.2e6) cannot suffer float32 ULP shrinkage.
+    std::vector<double> seg_min_x(static_cast<size_t>(S)), seg_max_x(static_cast<size_t>(S));
+    std::vector<double> seg_min_y(static_cast<size_t>(S)), seg_max_y(static_cast<size_t>(S));
+    std::vector<double> seg_mid_x(static_cast<size_t>(S)), seg_mid_y(static_cast<size_t>(S));
+    std::vector<float> inv_d_all(static_cast<size_t>(S));
+    for (int64_t s = 0; s < S; ++s) {
+        const double sx0 = static_cast<double>(st_p[s * 2 + 0]);
+        const double sy0 = static_cast<double>(st_p[s * 2 + 1]);
+        const double ex = static_cast<double>(ste_p[s * 2 + 0]);
+        const double ey = static_cast<double>(ste_p[s * 2 + 1]);
+        const double sx1 = sx0 + ex;
+        const double sy1 = sy0 + ey;
+        if (std::isfinite(sx0) && std::isfinite(sx1) && std::isfinite(sy0) && std::isfinite(sy1)) {
+            seg_min_x[s] = (sx0 < sx1) ? sx0 : sx1;
+            seg_max_x[s] = (sx0 > sx1) ? sx0 : sx1;
+            seg_min_y[s] = (sy0 < sy1) ? sy0 : sy1;
+            seg_max_y[s] = (sy0 > sy1) ? sy0 : sy1;
+            seg_mid_x[s] = 0.5 * (sx0 + sx1);
+            seg_mid_y[s] = 0.5 * (sy0 + sy1);
+        } else {
+            const double inf = std::numeric_limits<double>::infinity();
+            seg_min_x[s] = -inf;
+            seg_max_x[s] = inf;
+            seg_min_y[s] = -inf;
+            seg_max_y[s] = inf;
+            seg_mid_x[s] = 0.0;
+            seg_mid_y[s] = 0.0;
+        }
+        inv_d_all[s] = (dot_p[s] != 0.0f) ? (1.0f / dot_p[s]) : 0.0f;
+    }
+
+    std::vector<int32_t> perm(static_cast<size_t>(S));
+    std::iota(perm.begin(), perm.end(), 0);
+    std::vector<SegBvhNode> nodes;
+    nodes.reserve(static_cast<size_t>(S) / 4 + 16);
+
+    constexpr int64_t LEAF_MAX = 8;
+    auto build = [&](auto& self, int64_t lo, int64_t hi) -> int32_t {
+        const int32_t nid = static_cast<int32_t>(nodes.size());
+        nodes.emplace_back();
+        double bmin_x = seg_min_x[perm[lo]], bmax_x = seg_max_x[perm[lo]];
+        double bmin_y = seg_min_y[perm[lo]], bmax_y = seg_max_y[perm[lo]];
+        double cmin_x = seg_mid_x[perm[lo]], cmax_x = cmin_x;
+        double cmin_y = seg_mid_y[perm[lo]], cmax_y = cmin_y;
+        for (int64_t i = lo + 1; i < hi; ++i) {
+            const int32_t si = perm[i];
+            if (seg_min_x[si] < bmin_x) bmin_x = seg_min_x[si];
+            if (seg_max_x[si] > bmax_x) bmax_x = seg_max_x[si];
+            if (seg_min_y[si] < bmin_y) bmin_y = seg_min_y[si];
+            if (seg_max_y[si] > bmax_y) bmax_y = seg_max_y[si];
+            if (seg_mid_x[si] < cmin_x) cmin_x = seg_mid_x[si];
+            if (seg_mid_x[si] > cmax_x) cmax_x = seg_mid_x[si];
+            if (seg_mid_y[si] < cmin_y) cmin_y = seg_mid_y[si];
+            if (seg_mid_y[si] > cmax_y) cmax_y = seg_mid_y[si];
+        }
+        const double span_x = cmax_x - cmin_x;
+        const double span_y = cmax_y - cmin_y;
+        if (hi - lo <= LEAF_MAX || (span_x == 0.0 && span_y == 0.0)) {
+            SegBvhNode& nd = nodes[nid];
+            nd.min_x = bmin_x; nd.max_x = bmax_x; nd.min_y = bmin_y; nd.max_y = bmax_y;
+            nd.left = -1;
+            nd.right = static_cast<int32_t>(lo);
+            nd.count = static_cast<int32_t>(hi - lo);
+            return nid;
+        }
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (span_x >= span_y) {
+            std::nth_element(perm.begin() + lo, perm.begin() + mid, perm.begin() + hi,
+                [&](int32_t a, int32_t b) { return seg_mid_x[a] < seg_mid_x[b]; });
+        } else {
+            std::nth_element(perm.begin() + lo, perm.begin() + mid, perm.begin() + hi,
+                [&](int32_t a, int32_t b) { return seg_mid_y[a] < seg_mid_y[b]; });
+        }
+        const int32_t lc = self(self, lo, mid);
+        const int32_t rc = self(self, mid, hi);
+        SegBvhNode& nd = nodes[nid];
+        nd.min_x = bmin_x; nd.max_x = bmax_x; nd.min_y = bmin_y; nd.max_y = bmax_y;
+        nd.left = lc;
+        nd.right = rc;
+        nd.count = 0;
+        return nid;
+    };
+    build(build, 0, S);
+
+    // Pack leaf-ordered arrays for cache-friendly traversal
+    std::vector<float> o_sx(static_cast<size_t>(S)), o_sy(static_cast<size_t>(S));
+    std::vector<float> o_ex(static_cast<size_t>(S)), o_ey(static_cast<size_t>(S));
+    std::vector<float> o_invd(static_cast<size_t>(S));
+    std::vector<int32_t> o_orig(static_cast<size_t>(S));
+    for (int64_t i = 0; i < S; ++i) {
+        const int32_t si = perm[i];
+        o_orig[i] = si;
+        o_sx[i] = st_p[si * 2 + 0];
+        o_sy[i] = st_p[si * 2 + 1];
+        o_ex[i] = ste_p[si * 2 + 0];
+        o_ey[i] = ste_p[si * 2 + 1];
+        o_invd[i] = inv_d_all[si];
+    }
+
+    const SegBvhNode* nd_p = nodes.data();
+    const float* os_x = o_sx.data(); const float* os_y = o_sy.data();
+    const float* oe_x = o_ex.data(); const float* oe_y = o_ey.data();
+    const float* oi_d = o_invd.data();
+    const int32_t* oo_p = o_orig.data();
+
+    struct StackItem { int32_t nid; double dist_sq; };
+    StackItem stack[64];
+
+    for (int64_t p = 0; p < P; ++p) {
+        const float px = pt_p[p * 2 + 0];
+        const float py = pt_p[p * 2 + 1];
+        if (!std::isfinite(px) || !std::isfinite(py)) {
+            out_p[p] = std::numeric_limits<float>::quiet_NaN();
+            continue;
+        }
+        const double px_d = static_cast<double>(px);
+        const double py_d = static_cast<double>(py);
+
+        float best_d2 = std::numeric_limits<float>::infinity();
+        float best_rt = 0.0f;
+        int32_t best_k = 0;
+        double thresh_d2 = std::numeric_limits<double>::infinity();
+
+        int sp = 0;
+        stack[sp++] = {0, 0.0};
+        while (sp > 0) {
+            const StackItem cur = stack[--sp];
+            if (cur.dist_sq > thresh_d2) {
+                continue;
+            }
+            const SegBvhNode& nd = nd_p[cur.nid];
+            if (nd.left < 0) {
+                const int32_t start = nd.right;
+                const int32_t end = start + nd.count;
+                for (int32_t i = start; i < end; ++i) {
+                    const float spx = px - os_x[i];
+                    const float spy = py - os_y[i];
+                    const float ex = oe_x[i];
+                    const float ey = oe_y[i];
+                    const float rt = (spx * ex + spy * ey) * oi_d[i];
+                    const float tc = (rt < 0.0f) ? 0.0f : ((rt > 1.0f) ? 1.0f : rt);
+                    const float dx = spx - ex * tc;
+                    const float dy = spy - ey * tc;
+                    const float d2 = dx * dx + dy * dy;
+                    const int32_t ok = oo_p[i];
+                    if (d2 < best_d2 || (d2 == best_d2 && ok < best_k)) {
+                        best_d2 = d2;
+                        best_rt = rt;
+                        best_k = ok;
+                        const double bd = static_cast<double>(best_d2);
+                        thresh_d2 = bd + 1e-4 * (1.0 + bd);
+                    }
+                }
+            } else {
+                const double dl = seg_box_dist_sq_f64(px_d, py_d, nd_p[nd.left]);
+                const double dr = seg_box_dist_sq_f64(px_d, py_d, nd_p[nd.right]);
+                if (dl <= dr) {
+                    if (dr <= thresh_d2) stack[sp++] = {nd.right, dr};
+                    if (dl <= thresh_d2) stack[sp++] = {nd.left, dl};
+                } else {
+                    if (dl <= thresh_d2) stack[sp++] = {nd.left, dl};
+                    if (dr <= thresh_d2) stack[sp++] = {nd.right, dr};
+                }
+            }
+        }
+
+        const float dist_2d = std::sqrt(best_d2);
+        const float spx_k = px - st_p[best_k * 2 + 0];
+        const float spy_k = py - st_p[best_k * 2 + 1];
+        const float n_k = bbx_sign_f32(spx_k * ste_p[best_k * 2 + 1] - spy_k * ste_p[best_k * 2 + 0]);
+
+        float sign_k = n_k;
+        if (best_rt < 0.0f && pv_p[best_k]) {
+            const int64_t pi = pidx_p[best_k];
+            const float n_p = bbx_sign_f32((px - st_p[pi * 2 + 0]) * ste_p[pi * 2 + 1]
+                                         - (py - st_p[pi * 2 + 1]) * ste_p[pi * 2 + 0]);
+            sign_k = cb_p[best_k] ? ((n_k > n_p) ? n_k : n_p) : ((n_k < n_p) ? n_k : n_p);
+        } else if (best_rt > 1.0f && nv_p[best_k]) {
+            const int64_t ni = nidx_p[best_k];
+            const float n_n = bbx_sign_f32((px - st_p[ni * 2 + 0]) * ste_p[ni * 2 + 1]
+                                         - (py - st_p[ni * 2 + 1]) * ste_p[ni * 2 + 0]);
+            sign_k = ca_p[best_k] ? ((n_k > n_n) ? n_k : n_n) : ((n_k < n_n) ? n_k : n_n);
+        }
+        out_p[p] = sign_k * dist_2d;
+    }
+    return out;
+}
+
+TORCH_LIBRARY(pufferlib, m) {
+   m.def("compute_puff_advantage(Tensor(a!) values, Tensor(b!) rewards, Tensor(c!) terminations, Tensor(d!) truncations, Tensor(e!) importance, Tensor(f!) advantages, float gamma, float lambda, float rho_clip, float c_clip) -> ()");
+   m.def("interpolate_polylines_batch(Tensor px_cat, Tensor py_cat, Tensor offsets, float distance, float split_distance) -> (Tensor, Tensor)");
+   m.def("match_map_tokens_cpu(Tensor traj_flat_f64, Tensor sample_flat_f64, Tensor sample_sq_f64) -> Tensor");
+   m.def("match_tokens_step_cpu(Tensor cur_local, Tensor cb, Tensor cb_sum) -> Tensor");
+   m.def("prepare_motion_codebook_cpu(Tensor cb, Tensor cb_sum) -> int");
+   m.def("match_tokens_step_update_cpu(Tensor cc_x, Tensor cc_y, Tensor(a!) prev_pos, Tensor(b!) prev_heading, Tensor cos_f32, Tensor sin_f32, Tensor valid_prev, Tensor cb, Tensor cb_sum, Tensor(c!) token_indices, Tensor(d!) token_contours, int step_idx, int cb_handle) -> ()");
+   m.def("clean_agent_trajectories_cpu(Tensor(a!) positions, Tensor(b!) headings, Tensor(c!) velocities, Tensor valid_masks, Tensor center_pos) -> ()");
+   m.def("read_binary_scenario_tensors_cpu(str filepath, int T) -> Tensor[]", &read_binary_scenario_tensors_cpu);
+   m.def("signed_distance_to_segments_cpu(Tensor xys, Tensor xy_starts, Tensor start_to_end, Tensor dot_se_se, Tensor prior_idx, Tensor next_idx, Tensor is_prior_valid, Tensor is_next_valid, Tensor is_convex_before, Tensor is_convex_after) -> Tensor");
+   m.def("radius_2d_cuda(Tensor x, Tensor y, Tensor ptr_x, Tensor ptr_y, float r, int max_num_neighbors, bool exclude_self, bool swap_out) -> Tensor");
+   m.def("radius_2d_csr_rel_feat_cuda(Tensor pos_src, Tensor head_src, Tensor pos_dst, Tensor head_dst, Tensor head_vec_dst, Tensor ptr_src, Tensor ptr_dst, float r, int max_num_neighbors, bool exclude_self) -> (Tensor, Tensor, Tensor)");
+   m.def("temporal_csr_rel_feat_cuda(Tensor mask_win, Tensor pos_a, Tensor head_a, Tensor head_vec_q, int r_start, int q) -> (Tensor, Tensor, Tensor)");
+   m.def("fourier_embed_eval_cuda(Tensor c_in, Tensor freq_2pi, Tensor w0, Tensor b0, Tensor ln_w, Tensor ln_b, float ln_eps, Tensor w1, Tensor b1_sum, Tensor out_ln_w, Tensor out_ln_b, float out_ln_eps, Tensor out_w, Tensor out_b) -> Tensor");
+   m.def("build_csr_cuda(Tensor edge_index, int num_dst) -> (Tensor, Tensor, Tensor)");
+   m.def("smart_attn_layer_eval(Tensor x_dst, Tensor? x_src, Tensor? kv_pre, Tensor? r_sorted, Tensor dst_ptr, Tensor src_sorted, Tensor[] weights, int num_heads, int head_dim, float scale, bool is_self_attn, bool has_pos_emb, bool return_kv) -> (Tensor, Tensor)");
+   m.def("smart_decoder_step_eval(Tensor h_q, Tensor[] kv_t_caches, Tensor[] pt2a_kv_caches, int r_start, int q, bool write_cache, Tensor r_t_sorted, Tensor dst_ptr_t, Tensor src_sorted_t, Tensor r_pl2a_sorted, Tensor dst_ptr_pl2a, Tensor src_sorted_pl2a, Tensor r_a2a_sorted, Tensor dst_ptr_a2a, Tensor src_sorted_a2a, Tensor[] all_weights, int num_layers, int num_heads, int head_dim, float scale) -> Tensor");
+   m.def("smart_decoder_full_eval(Tensor feat_a, Tensor[] pt2a_kv_caches, Tensor[] kv_t_caches, Tensor r_t_sorted, Tensor dst_ptr_t, Tensor src_sorted_t, Tensor r_pl2a_sorted, Tensor dst_ptr_pl2a, Tensor src_sorted_pl2a, Tensor r_a2a_sorted, Tensor dst_ptr_a2a, Tensor src_sorted_a2a, Tensor[] all_weights, int num_layers, int num_heads, int head_dim, float scale) -> Tensor");
+ }
+
+TORCH_LIBRARY_IMPL(pufferlib, CPU, m) {
+  m.impl("compute_puff_advantage", &compute_puff_advantage_cpu);
+  m.impl("interpolate_polylines_batch", &interpolate_polylines_batch_cpu);
+  m.impl("match_map_tokens_cpu", &match_map_tokens_cpu);
+  m.impl("match_tokens_step_cpu", &match_tokens_step_cpu);
+  m.impl("prepare_motion_codebook_cpu", &prepare_motion_codebook_cpu);
+  m.impl("match_tokens_step_update_cpu", &match_tokens_step_update_cpu);
+  m.impl("clean_agent_trajectories_cpu", &clean_agent_trajectories_cpu);
+  m.impl("signed_distance_to_segments_cpu", &signed_distance_to_segments_cpu);
+}
+
+}

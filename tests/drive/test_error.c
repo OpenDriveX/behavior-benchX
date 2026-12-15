@@ -4,7 +4,7 @@
 #include <assert.h>
 #include <unistd.h>
 #include <sys/wait.h>
-#include "pufferlib/ocean/drive/error.h"
+#include "csrc/ocean/drive/error.h"
 
 // Test helper to run functions that call exit() in child processes
 int test_exit_function(void (*test_func)(void)) {

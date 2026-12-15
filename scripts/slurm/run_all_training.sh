@@ -14,9 +14,9 @@
 #     6. nuPlan PPO mixed (50% PPO, 50% IDM at 15 m/s)
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-EXP_DIR="/work/dlclarge1/distelza-data/puffer_exps"
+EXP_DIR="${EXP_DIR:-./experiments}"
 
-WAYMO_DATA=${WAYMO_DATA:-/work/dlclarge2/distelza-gpudrive/binariesv3}
+WAYMO_DATA=${WAYMO_DATA:-/path/to/waymo_binaries}
 
 echo "Submitting training jobs..."
 echo ""
@@ -29,8 +29,8 @@ echo ""
 # echo "1: Waymo PPO Self-play (all vehicles)"
 # sbatch \
 #   --job-name=waymo_selfplay \
-#   --output="/work/dlclarge1/distelza-data/puffer_exps/log/waymo_selfplay_%j.out" \
-#   --error="/work/dlclarge1/distelza-data/puffer_exps/log/waymo_selfplay_%j.err" \
+#   --output="${EXP_DIR:-./experiments}/log/waymo_selfplay_%j.out" \
+#   --error="${EXP_DIR:-./experiments}/log/waymo_selfplay_%j.err" \
 #   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$WAYMO_DATA \
 #   "$SCRIPT_DIR/run_single_training.sh" \
 #   --wandb-project puffer \
@@ -41,8 +41,8 @@ echo ""
 # echo "2: Waymo PPO vs Expert (1 PPO agent, N-1 expert replay)"
 # sbatch \
 #   --job-name=waymo_ppo_vs_expert \
-#   --output="/work/dlclarge1/distelza-data/puffer_exps/log/waymo_ppo_vs_expert_%j.out" \
-#   --error="/work/dlclarge1/distelza-data/puffer_exps/log/waymo_ppo_vs_expert_%j.err" \
+#   --output="${EXP_DIR:-./experiments}/log/waymo_ppo_vs_expert_%j.out" \
+#   --error="${EXP_DIR:-./experiments}/log/waymo_ppo_vs_expert_%j.err" \
 #   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$WAYMO_DATA \
 #   "$SCRIPT_DIR/run_single_training.sh" \
 #   --env.max-controlled-agents 1 \
@@ -58,8 +58,8 @@ echo ""
 # echo "3: Waymo PPO vs IDM (1 PPO agent, N-1 IDM at 10 m/s)"
 # sbatch \
 #   --job-name=waymo_ppo_vs_idm \
-#   --output="/work/dlclarge1/distelza-data/puffer_exps/log/waymo_ppo_vs_idm_%j.out" \
-#   --error="/work/dlclarge1/distelza-data/puffer_exps/log/waymo_ppo_vs_idm_%j.err" \
+#   --output="${EXP_DIR:-./experiments}/log/waymo_ppo_vs_idm_%j.out" \
+#   --error="${EXP_DIR:-./experiments}/log/waymo_ppo_vs_idm_%j.err" \
 #   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$WAYMO_DATA \
 #   "$SCRIPT_DIR/run_single_training.sh" \
 #   --env.num-agents 64 \
@@ -77,8 +77,8 @@ echo ""
 # echo "3: Waymo PPO mixed (50% PPO, 50% IDM at 10 m/s)"
 # sbatch \
 #   --job-name=waymo_mixed_idm50 \
-#   --output="/work/dlclarge1/distelza-data/puffer_exps/log/waymo_mixed_idm50_%j.out" \
-#   --error="/work/dlclarge1/distelza-data/puffer_exps/log/waymo_mixed_idm50_%j.err" \
+#   --output="${EXP_DIR:-./experiments}/log/waymo_mixed_idm50_%j.out" \
+#   --error="${EXP_DIR:-./experiments}/log/waymo_mixed_idm50_%j.err" \
 #   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$WAYMO_DATA \
 #   "$SCRIPT_DIR/run_single_training.sh" \
 #   --env.traffic-mix "ppo:0.5,idm_10:0.5" \
@@ -90,14 +90,14 @@ echo ""
 # # nuPlan
 # # =============================================================================
 
-NUPLAN_DATA=/work/dlclarge2/distelza-gpudrive/gpudrive_nuplan_binaries_178k
+NUPLAN_DATA=${NUPLAN_BINARIES_DIR:-/path/to/nuplan_binaries}
 
 # 4. nuPlan PPO Self-play
 # echo "4: nuPlan PPO Self-play (all vehicles)"
 sbatch \
   --job-name=nuplan_selfplay \
-  --output="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_selfplay_%j.out" \
-  --error="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_selfplay_%j.err" \
+  --output="${EXP_DIR:-./experiments}/log/nuplan_selfplay_%j.out" \
+  --error="${EXP_DIR:-./experiments}/log/nuplan_selfplay_%j.err" \
   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$NUPLAN_DATA \
   "$SCRIPT_DIR/run_single_training.sh" \
   --config pufferlib/config/ocean/drive_nuplan.ini \
@@ -110,8 +110,8 @@ sbatch \
 # echo "5: nuPlan PPO vs Expert (1 PPO agent, N-1 expert replay)"
 # sbatch \
 #   --job-name=nuplan_ppo_vs_expert \
-#   --output="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_ppo_vs_expert_%j.out" \
-#   --error="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_ppo_vs_expert_%j.err" \
+#   --output="${EXP_DIR:-./experiments}/log/nuplan_ppo_vs_expert_%j.out" \
+#   --error="${EXP_DIR:-./experiments}/log/nuplan_ppo_vs_expert_%j.err" \
 #   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$NUPLAN_DATA \
 #   "$SCRIPT_DIR/run_single_training.sh" \
 #   --config pufferlib/config/ocean/drive_nuplan.ini \
@@ -128,8 +128,8 @@ sbatch \
 # echo "5: nuPlan PPO vs IDM (1 PPO agent, N-1 IDM at 15 m/s)"
 # sbatch \
 #   --job-name=nuplan_ppo_vs_idm \
-#   --output="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_ppo_vs_idm_%j.out" \
-#   --error="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_ppo_vs_idm_%j.err" \
+#   --output="${EXP_DIR:-./experiments}/log/nuplan_ppo_vs_idm_%j.out" \
+#   --error="${EXP_DIR:-./experiments}/log/nuplan_ppo_vs_idm_%j.err" \
 #   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$NUPLAN_DATA \
 #   "$SCRIPT_DIR/run_single_training.sh" \
 #   --config pufferlib/config/ocean/drive_nuplan_sdc.ini \
@@ -147,8 +147,8 @@ sbatch \
 # echo "6: nuPlan PPO mixed (50% PPO, 50% IDM at 15 m/s)"
 # sbatch \
 #   --job-name=nuplan_mixed_idm50 \
-#   --output="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_mixed_idm50_%j.out" \
-#   --error="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_mixed_idm50_%j.err" \
+#   --output="${EXP_DIR:-./experiments}/log/nuplan_mixed_idm50_%j.out" \
+#   --error="${EXP_DIR:-./experiments}/log/nuplan_mixed_idm50_%j.err" \
 #   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$NUPLAN_DATA \
 #   "$SCRIPT_DIR/run_single_training.sh" \
 #   --config pufferlib/config/ocean/drive_nuplan.ini \

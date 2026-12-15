@@ -19,18 +19,18 @@ Usage:
 """
 import argparse
 import json
-import os
 from pathlib import Path
 
-import tensorflow as tf
-from waymo_open_dataset.protos import scenario_pb2
+from data_utils.womd.tfrecord_reader import iter_tfrecord, parse_scenario_connectivity
 
 
 def extract_connectivity_from_scenario(scenario):
-    """Extract lane connectivity from a parsed Waymo Scenario proto.
+    """Extract lane connectivity from a parsed scenario or pre-extracted connectivity dict.
 
     Returns dict: lane_id -> {entry_lanes: [...], exit_lanes: [...]}
     """
+    if isinstance(scenario, dict):
+        return scenario
     connectivity = {}
     for mf in scenario.map_features:
         if mf.HasField('lane'):
@@ -43,12 +43,10 @@ def extract_connectivity_from_scenario(scenario):
 
 def build_scenario_index(tfrecord_path):
     """Read all scenarios from a TFRecord file and build a lookup by scenario_id."""
-    ds = tf.data.TFRecordDataset(str(tfrecord_path))
     index = {}
-    for i, raw in enumerate(ds):
-        scenario = scenario_pb2.Scenario()
-        scenario.ParseFromString(raw.numpy())
-        index[scenario.scenario_id] = scenario
+    for raw in iter_tfrecord(tfrecord_path):
+        sid, conn = parse_scenario_connectivity(raw)
+        index[sid] = conn
     return index
 
 

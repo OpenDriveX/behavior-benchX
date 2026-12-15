@@ -1,7 +1,7 @@
 #!/bin/bash
-# PPO-vs-PPO self-play evaluation across 4 training checkpoints from k1yx2van.
+# PPO-vs-PPO self-play evaluation across 4 training checkpoints from <RUN_ID>.
 # Each row evaluates ego=ckpt_X against traffic=ckpt_X at that training step.
-# k1yx2van trained with batch_size=524288 on 8 GPUs (DDP) → 1 update = 4.19e6
+# <RUN_ID> trained with batch_size=524288 on 8 GPUs (DDP) → 1 update = 4.19e6
 # agent_steps. Final agent_step ~1.05e11 (update 25000).
 #
 # Requested levels vs closest available checkpoint:
@@ -12,12 +12,12 @@
 # We include update 1000 as a stand-in for the 10^9 level.
 
 CKPT_DIRS=(
-  # "simple:/work/dlclarge1/distelza-data/experiments/puffer_drive_k1yx2van"
-  "complex:/work/dlclarge1/distelza-data/experiments/puffer_drive_xmdvjlpp"
+  # "simple:${EXPERIMENTS_DIR:-./experiments}/puffer_drive_<RUN_ID>"
+  "complex:${EXPERIMENTS_DIR:-./experiments}/puffer_drive_<RUN_ID>"
 )
 
 # (label, file). Labels appear in the SLURM job name. Steps shown for reference.
-# 8 log-uniform updates over the available range 1000..50000 (xmdvjlpp).
+# 8 log-uniform updates over the available range 1000..50000 (<RUN_ID>).
 CKPTS=(
   "4e9:model_puffer_drive_001000.pt"    # 4.19e9
   "8e9:model_puffer_drive_002000.pt"    # 8.39e9

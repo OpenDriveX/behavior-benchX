@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "main-behavior-bench"]
+  pull_request:
+    branches: ["main", "main-behavior-bench"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Check ruff lint and optional lockfile
+        run: |
+          uvx ruff check
+          if [ -f uv.lock ]; then uv lock --check; fi
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install native X11/OpenGL build headers for raylib 6.2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dev
+      - name: Build and install native wheel in isolated venv
+        run: |
+          uv venv --clear .venv --python ${{ matrix.python-version }}
+          uv pip install --python .venv/bin/python \
+            --index-url https://download.pytorch.org/whl/cpu "torch>=2.15.0" "torchvision>=0.29.0"
+          uv pip install --python .venv/bin/python \
+            "numpy>=2.0" "scikit-build-core>=0.10" "cmake>=3.24" "ninja>=1.11" pytest
+          uv build --wheel --no-build-isolation --python .venv/bin/python --out-dir dist
+          uv pip install --python .venv/bin/python \
+            --extra-index-url https://download.pytorch.org/whl/cpu dist/behavior_benchx-*.whl
+      - name: Verify native extensions and run CPU test suite
+        env:
+          MPLBACKEND: Agg
+          TRACKIO_LOGBOOK_AUTONOTE: "0"
+        run: |
+          mkdir -p /tmp/trackio_ci
+          export TRACKIO_DIR=/tmp/trackio_ci
+          cd /tmp
+          "${{ github.workspace }}/.venv/bin/python" -c "
+          import pufferlib
+          import pufferlib._C
+          from pufferlib.ocean.drive import binding
+          print('behavior-benchX native extensions OK:', binding.__file__)
+          "
+          "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/"

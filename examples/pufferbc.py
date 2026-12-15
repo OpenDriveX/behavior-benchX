@@ -645,12 +645,12 @@ def train(args):
         optimizer, T_max=args.epochs * len(dataloader)
     )
 
-    # Wandb
+    # Experiment tracking (Trackio)
     if args.wandb:
-        import wandb
+        import trackio
         arch = "bc-lstm" if args.lstm else "bc-mlp"
-        wandb.init(project="pufferlib", name=f"{arch}-{args.run_name}" if args.run_name else arch,
-                   config=vars(args))
+        trackio.init(project="pufferlib", name=f"{arch}-{args.run_name}" if args.run_name else arch,
+                     config=vars(args))
 
     print(f"Training: {sum(p.numel() for p in model.parameters())} parameters")
     print(f"  {len(dataset)} samples, {len(dataloader)} batches/epoch")
@@ -671,8 +671,8 @@ def train(args):
             print(f"  WOSAC baseline: meta_score={meta_score:.4f}  ade={ade:.4f}  "
                   f"min_ade={min_ade:.4f}")
             if args.wandb:
-                import wandb
-                wandb.log({
+                import trackio
+                trackio.log({
                     "epoch": 0,
                     "eval/wosac_realism_meta_score": meta_score,
                     "eval/wosac_ade": ade,
@@ -774,8 +774,8 @@ def train(args):
               f"acc={avg_acc:.3f}  lr={lr:.6f}  time={elapsed:.1f}s")
 
         if args.wandb:
-            import wandb
-            wandb.log({
+            import trackio
+            trackio.log({
                 "epoch": epoch + 1,
                 "bc/loss": avg_loss,
                 "bc/accuracy": avg_acc,
@@ -808,8 +808,8 @@ def train(args):
                 print(f"  WOSAC: meta_score={meta_score:.4f}  ade={ade:.4f}  "
                       f"min_ade={min_ade:.4f}  time={eval_elapsed:.1f}s")
                 if args.wandb:
-                    import wandb
-                    wandb.log({
+                    import trackio
+                    trackio.log({
                         "epoch": epoch + 1,
                         "eval/wosac_realism_meta_score": meta_score,
                         "eval/wosac_ade": ade,

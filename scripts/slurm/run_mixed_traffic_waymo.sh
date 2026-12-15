@@ -4,9 +4,9 @@
 # Usage: bash scripts/slurm/run_mixed_traffic_waymo.sh
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-EXP_DIR="/work/dlclarge1/distelza-data/puffer_exps"
+EXP_DIR="${EXP_DIR:-./experiments}"
 
-WAYMO_DATA=${WAYMO_DATA:-/work/dlclarge2/distelza-gpudrive/binariesv3}
+WAYMO_DATA=${WAYMO_DATA:-/path/to/waymo_binaries}
 
 # Define fraction configurations: "ppo_frac idm_frac expert_frac"
 FRACTIONS=(
@@ -25,8 +25,8 @@ for frac in "${FRACTIONS[@]}"; do
   echo "Submitting: $NAME (traffic-mix: $TRAFFIC_MIX)"
   sbatch \
     --job-name="$NAME" \
-    --output="/work/dlclarge1/distelza-data/puffer_exps/log/${NAME}_%j.out" \
-    --error="/work/dlclarge1/distelza-data/puffer_exps/log/${NAME}_%j.err" \
+    --output="${EXP_DIR:-./experiments}/log/${NAME}_%j.out" \
+    --error="${EXP_DIR:-./experiments}/log/${NAME}_%j.err" \
     --export=ALL,DRIVE_BINARIES_DATA_ROOT=$WAYMO_DATA \
     "$SCRIPT_DIR/run_single_training.sh" \
     --env.traffic-mix "$TRAFFIC_MIX" \

@@ -1,0 +1,497 @@
+# Copyright (c) 2026 Copyright holder of the paper "Scaling RL for Autonomous Driving Is Not Enough: A Behavior Benchmark for True Generalization" submitted to NeurIPS2026 for review.
+# SPDX-License-Identifier: AGPL-3.0
+
+"""Datasets for prediction model training.
+
+WaymoBinaryDataset: Loads .bin files for supervised pretraining.
+OnPolicyDataset: Loads .pt files from transition collection for fine-tuning.
+"""
+
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
+
+from pufferlib.prediction.binary_reader import list_binary_files, read_binary_scenario
+from pufferlib.prediction.map_tokenizer import load_map_codebook, tokenize_roads, tokenize_roads_prepacked
+from pufferlib.prediction.smart.graph_data import Batch, HeteroData
+from pufferlib.prediction.trajectory_tokenizer import compute_token_data, load_motion_codebook
+
+
+class WaymoBinaryDataset(Dataset):
+    """Dataset that loads Waymo .bin files and produces HeteroData for training.
+
+    Processes each scenario into the format expected by the SMART-based model:
+    - Agent trajectories with positions, headings, velocities
+    - GT motion tokens via polygon contour matching (original SMART codebook)
+    - Map tokens via road polyline tokenization
+    - Vehicles (type==1), pedestrians (type==2), and cyclists (type==3) are included.
+    """
+
+    def __init__(self,
+                 data_dir: str,
+                 split: str = 'training',
+                 num_historical_steps: int = 11,
+                 num_future_steps: int = 80,
+                 max_agents: int = -1,
+                 max_files: int = -1,
+                 shift: int = 5,
+                 cache_dir: str | None = None,
+                 num_actions: int = -1):
+        self.data_dir = data_dir
+        self.split = split
+        self.num_historical_steps = num_historical_steps
+        self.num_future_steps = num_future_steps
+        self.max_agents = max_agents
+        self.shift = shift
+        # Handle string "None" from .ini config
+        self.cache_dir = None if cache_dir in (None, 'None', '') else cache_dir
+        self.cache_hits = 0
+        self.cache_misses = 0
+
+        self.file_list = list_binary_files(data_dir, split)
+        if max_files > 0:
+            self.file_list = self.file_list[:max_files]
+
+        # Log cache status
+        if self.cache_dir:
+            cache_split_dir = os.path.join(self.cache_dir, self.split)
+            if os.path.isdir(cache_split_dir):
+                cached = len([f for f in os.listdir(cache_split_dir) if f.endswith('.pt')])
+            else:
+                cached = 0
+            print(f"  [{split}] {len(self.file_list)} files, "
+                  f"cache: {cached}/{len(self.file_list)} "
+                  f"({cache_split_dir})")
+        else:
+            print(f"  [{split}] {len(self.file_list)} files, cache: disabled")
+
+        self.map_codebook = load_map_codebook()
+        motion_data = load_motion_codebook()
+        codebook_veh = motion_data.get("_ro_token", motion_data["token"])["veh"]  # (2048, 4, 2)
+        if num_actions > 0 and num_actions < codebook_veh.shape[0]:
+            self.motion_codebook_veh = codebook_veh[:num_actions]
+        else:
+            self.motion_codebook_veh = codebook_veh
+
+    def __len__(self):
+        return len(self.file_list)
+
+    def __getitem__(self, idx) -> HeteroData:
+        filepath = self.file_list[idx]
+
+        # Check cache (split subdirectory prevents train/val collision)
+        if self.cache_dir:
+            cache_path = os.path.join(
+                self.cache_dir, self.split,
+                Path(filepath).stem + '.pt')
+            if os.path.exists(cache_path):
+                self.cache_hits += 1
+                return torch.load(cache_path, weights_only=False)
+            self.cache_misses += 1
+
+        try:
+            import pufferlib._C  # noqa: F401
+
+            _read_fast = torch.ops.pufferlib.read_binary_scenario_tensors_cpu
+        except (ImportError, AttributeError):
+            _read_fast = None
+
+        if _read_fast is not None:
+            T = self.num_historical_steps + self.num_future_steps
+            pos_t, head_t, vel_t, valid_t, type_t, shape_t, sdc_t, px_t, py_t, off_t, rtype_t, pltype_t = _read_fast(
+                filepath, T
+            )
+            data = self._process_tensors(
+                pos_t.numpy(),
+                head_t.numpy(),
+                vel_t.numpy(),
+                valid_t.numpy(),
+                type_t.numpy(),
+                shape_t.numpy(),
+                int(sdc_t.item()),
+                prepacked_roads=(px_t, py_t, off_t, rtype_t, pltype_t),
+            )
+        else:
+            scenario = read_binary_scenario(filepath)
+            data = self._process_scenario(scenario)
+
+        # Save to cache
+        if self.cache_dir:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            torch.save(data, cache_path)
+
+        return data
+
+    def _process_scenario(self, scenario: dict) -> HeteroData:
+        """Convert binary scenario to HeteroData."""
+        objects = scenario['objects']
+        roads = scenario['roads']
+        sdc_index = scenario['sdc_track_index']
+
+        T = self.num_historical_steps + self.num_future_steps  # 91
+
+        # --- Filter to vehicles, pedestrians, and cyclists (types 1, 2, 3) ---
+        agent_indices = [i for i, obj in enumerate(objects) if obj['type'] in (1, 2, 3)]
+        if len(agent_indices) == 0:
+            agent_indices = [sdc_index] if sdc_index >= 0 else [0]
+        objects = [objects[i] for i in agent_indices]
+        # Update sdc_index
+        if sdc_index in agent_indices:
+            sdc_index = agent_indices.index(sdc_index)
+        else:
+            sdc_index = 0
+
+        N = len(objects)
+
+        # Select closest agents to SDC if max_agents limit is set
+        if self.max_agents > 0 and N > self.max_agents and sdc_index >= 0:
+            sdc_obj = objects[sdc_index]
+            sdc_x = sdc_obj['traj_x'][self.num_historical_steps - 1]
+            sdc_y = sdc_obj['traj_y'][self.num_historical_steps - 1]
+            distances = []
+            for obj in objects:
+                ox = obj['traj_x'][self.num_historical_steps - 1]
+                oy = obj['traj_y'][self.num_historical_steps - 1]
+                distances.append((ox - sdc_x)**2 + (oy - sdc_y)**2)
+            sorted_indices = np.argsort(distances)[:self.max_agents]
+            objects = [objects[i] for i in sorted_indices]
+            sdc_index = int(np.where(sorted_indices == sdc_index)[0][0]) if sdc_index in sorted_indices else 0
+            N = len(objects)
+
+        # Build agent arrays in NumPy first (avoids per-element PyTorch indexing overhead)
+        pos_np = np.zeros((N, T, 2), dtype=np.float32)
+        head_np = np.zeros((N, T), dtype=np.float32)
+        vel_np = np.zeros((N, T, 2), dtype=np.float32)
+        valid_np = np.zeros((N, T), dtype=bool)
+        type_np = np.zeros((N,), dtype=np.int64)
+        shape_np = np.zeros((N, T, 3), dtype=np.float32)  # width, length, height
+
+        for i, obj in enumerate(objects):
+            t_max = min(len(obj['traj_x']), T)
+            pos_np[i, :t_max, 0] = obj['traj_x'][:t_max]
+            pos_np[i, :t_max, 1] = obj['traj_y'][:t_max]
+            head_np[i, :t_max] = obj['traj_heading'][:t_max]
+            vel_np[i, :t_max, 0] = obj['traj_vx'][:t_max]
+            vel_np[i, :t_max, 1] = obj['traj_vy'][:t_max]
+            valid_np[i, :t_max] = obj['traj_valid'][:t_max] != 0
+            # Map raw Waymo types to SMART indices: 1->0 (veh), 2->1 (ped), 3->2 (cyc)
+            type_np[i] = obj['type'] - 1
+            shape_np[i, :, 0] = obj['width']
+            shape_np[i, :, 1] = obj['length']
+            shape_np[i, :, 2] = obj['height']
+
+        return self._process_tensors(pos_np, head_np, vel_np, valid_np, type_np, shape_np, sdc_index, roads=roads)
+
+    def _process_tensors(
+        self,
+        pos_np: np.ndarray,
+        head_np: np.ndarray,
+        vel_np: np.ndarray,
+        valid_np: np.ndarray,
+        type_np: np.ndarray,
+        shape_np: np.ndarray,
+        sdc_index: int,
+        roads: list[dict] | None = None,
+        prepacked_roads: tuple[torch.Tensor, ...] | None = None,
+    ) -> HeteroData:
+        """Build HeteroData from dense agent arrays + raw or prepacked roads."""
+        N, T, _ = pos_np.shape
+
+        # Select closest agents to SDC if max_agents limit is set
+        if self.max_agents > 0 and N > self.max_agents and sdc_index >= 0:
+            t_ref = self.num_historical_steps - 1
+            sdc_xy = pos_np[sdc_index, t_ref].astype(np.float64)
+            diff = pos_np[:, t_ref].astype(np.float64) - sdc_xy
+            distances = diff[:, 0] ** 2 + diff[:, 1] ** 2
+            sorted_indices = np.argsort(distances)[:self.max_agents]
+            pos_np = np.ascontiguousarray(pos_np[sorted_indices])
+            head_np = np.ascontiguousarray(head_np[sorted_indices])
+            vel_np = np.ascontiguousarray(vel_np[sorted_indices])
+            valid_np = np.ascontiguousarray(valid_np[sorted_indices])
+            type_np = np.ascontiguousarray(type_np[sorted_indices])
+            shape_np = np.ascontiguousarray(shape_np[sorted_indices])
+            matches = np.where(sorted_indices == sdc_index)[0]
+            sdc_index = int(matches[0]) if matches.size > 0 else 0
+            N = len(sorted_indices)
+
+        # --- Determine scene center (SDC at last historical step) ---
+        t_center = self.num_historical_steps - 1
+        sdc_i = max(0, min(sdc_index, N - 1))
+        if valid_np[sdc_i, t_center]:
+            center_pos_np = pos_np[sdc_i, t_center].copy()
+        else:
+            valid_t = np.flatnonzero(valid_np[sdc_i])
+            if valid_t.size > 0:
+                center_pos_np = pos_np[sdc_i, int(valid_t[0])].copy()
+            else:
+                center_pos_np = np.zeros(2, dtype=np.float32)
+
+        position = torch.from_numpy(pos_np)
+        heading = torch.from_numpy(head_np)
+        velocity = torch.from_numpy(vel_np)
+        valid_mask = torch.from_numpy(valid_np)
+        agent_type = torch.from_numpy(type_np)
+        shape = torch.from_numpy(shape_np)
+        center_pos = torch.from_numpy(center_pos_np)
+
+        # --- Fill invalid positions with nearest valid + clean >1.0 rad heading jumps ---
+        try:
+            import pufferlib._C  # noqa: F401
+
+            _clean_traj = torch.ops.pufferlib.clean_agent_trajectories_cpu
+        except (ImportError, AttributeError):
+            _clean_traj = None
+        if _clean_traj is not None and position.is_contiguous() and heading.is_contiguous() and velocity.is_contiguous() and valid_mask.is_contiguous():
+            _clean_traj(position, heading, velocity, valid_mask, center_pos)
+        else:
+            any_valid = valid_np.any(axis=1)
+            if not any_valid.all():
+                pos_np[~any_valid] = center_pos_np
+            valid_rows = np.flatnonzero(any_valid)
+            if valid_rows.size > 0:
+                v_sub = valid_np[valid_rows]
+                first_valid = np.argmax(v_sub, axis=1)
+                t_grid = np.arange(T, dtype=np.int64)[None, :]
+                fwd_idx = np.maximum.accumulate(np.where(v_sub, t_grid, 0), axis=1)
+                fill_idx = np.where(t_grid < first_valid[:, None], first_valid[:, None], fwd_idx)
+                r_idx = valid_rows[:, None]
+                pos_np[valid_rows] = pos_np[r_idx, fill_idx]
+                head_np[valid_rows] = head_np[r_idx, fill_idx]
+                vel_np[valid_rows] = vel_np[r_idx, fill_idx]
+
+                two_pi = 2.0 * math.pi
+                dh_all = np.abs(head_np[valid_rows, 1:] - head_np[valid_rows, :-1]).astype(np.float64)
+                dh_all = np.minimum(dh_all, two_pi - dh_all)
+                jump_mask = (dh_all > 1.0).any(axis=1)
+                for row_i in valid_rows[jump_mask]:
+                    vt = np.flatnonzero(valid_np[row_i])
+                    if vt.size <= 1:
+                        continue
+                    h_row = head_np[row_i]
+                    prev_h = float(h_row[int(vt[0])])
+                    for t_idx in vt[1:]:
+                        ti = int(t_idx)
+                        cur_h = float(h_row[ti])
+                        hdiff = abs(float(np.float32(cur_h) - np.float32(prev_h)))
+                        hdiff = min(hdiff, two_pi - hdiff)
+                        if hdiff > 1.0:
+                            h_row[ti] = prev_h
+                        else:
+                            prev_h = cur_h
+
+        # --- Compute GT motion tokens via codebook matching ---
+        # Pass filled (un-centered) positions/headings so agents with
+        # invalid t=0 data still get correct matching.
+        token_data = compute_token_data(
+            positions=position.numpy(),
+            headings=heading.numpy(),
+            valid_masks=valid_mask.numpy(),
+            shift=self.shift, codebook=self.motion_codebook_veh,
+            agent_types=agent_type.numpy())
+        # token_data keys: token_idx (N, 18)
+
+        # --- Center all agent positions on scene center ---
+        position = position - center_pos.unsqueeze(0).unsqueeze(0)
+
+        # --- Token positions and headings from codebook matching ---
+        # Use matched contour positions/headings (not GT) to match original SMART.
+        # The model must learn to predict next tokens from the same distribution
+        # it sees during autoregressive inference.
+        num_tokens = (T - 1) // self.shift
+        # Center matched positions the same way as GT positions
+        token_pos = token_data['token_pos'] - center_pos.unsqueeze(0)  # (N, 18, 2)
+        token_heading_gt = token_data['token_heading']                  # (N, 18)
+        end_idx = num_tokens * self.shift
+        token_valid = valid_mask[:, self.shift:end_idx + 1:self.shift] & valid_mask[:, :end_idx - self.shift + 1:self.shift]
+
+        # Category: 3 for agents to predict, 0 for background
+        # Following original SMART: max 32 prediction targets, closest to SDC
+        category = torch.zeros(N, dtype=torch.long)
+        has_future = valid_mask[:, self.num_historical_steps:].any(dim=1)
+        vehicle2pred = has_future.clone()
+        if sdc_index >= 0 and sdc_index < N:
+            vehicle2pred[sdc_index] = False  # SDC gets category=5 separately
+        max_pred_agents = 32
+        if vehicle2pred.sum() > max_pred_agents:
+            # Keep closest 32 to SDC (matching original SMART clip logic)
+            sdc_pos = position[max(0, sdc_index), self.num_historical_steps - 1, :2]
+            dist = torch.norm(position[:, self.num_historical_steps - 1, :2] - sdc_pos, dim=-1)
+            dist[~vehicle2pred] = float('inf')
+            _, sorted_idx = dist.sort()
+            vehicle2pred.fill_(False)
+            vehicle2pred[sorted_idx[:max_pred_agents]] = True
+        category[vehicle2pred] = 3
+        if sdc_index >= 0 and sdc_index < N:
+            category[sdc_index] = 5
+
+        # Tokenize map
+        if prepacked_roads is not None:
+            map_data = tokenize_roads_prepacked(*prepacked_roads, self.map_codebook)
+        else:
+            map_data = tokenize_roads(roads or [], self.map_codebook)
+
+        # --- Center map token positions on scene center ---
+        map_data['pt_token']['position'][:, :2] -= center_pos
+        map_data['map_save']['traj_pos'] -= center_pos.unsqueeze(0)
+
+        # Build HeteroData
+        data = HeteroData()
+
+        # Agent data (per-step, full resolution for GT evaluation)
+        data['agent'] = {}
+        data['agent']['position'] = position      # (N, 91, 2)
+        data['agent']['heading'] = heading         # (N, 91)
+        data['agent']['velocity'] = velocity       # (N, 91, 2)
+        data['agent']['valid_mask'] = valid_mask   # (N, 91)
+        data['agent']['type'] = agent_type         # (N,)
+        data['agent']['shape'] = shape             # (N, 91, 3)
+        data['agent']['category'] = category       # (N,)
+        data['agent']['num_nodes'] = N
+        data['agent']['av_index'] = max(0, sdc_index)
+
+        # Token-level data for agent decoder
+        # Use GT positions/headings at shift boundaries (already centered)
+        data['agent']['token_pos'] = token_pos                        # (N, 18, 2)
+        data['agent']['token_heading'] = token_heading_gt             # (N, 18)
+        data['agent']['token_idx'] = token_data['token_idx']          # (N, 18)
+        data['agent']['agent_valid_mask'] = token_valid               # (N, 18)
+
+        # Map token data
+        for key, val in map_data['pt_token'].items():
+            data['pt_token'][key] = val
+
+        # Map visualization data
+        data['pt_token']['traj_pos'] = map_data['map_save']['traj_pos']
+        data['pt_token']['polygon_idx'] = map_data['token2pl_edge_index'][1]
+
+        return data
+
+
+class OnPolicyDataset(Dataset):
+    """Dataset for fine-tuning on policy-collected transitions."""
+
+    def __init__(self, transition_dir: str, max_files: int = -1):
+        self.transition_dir = transition_dir
+        self.file_list = sorted(Path(transition_dir).glob('*.pt'))
+        if max_files > 0:
+            self.file_list = self.file_list[:max_files]
+
+    def __len__(self):
+        return len(self.file_list)
+
+    def __getitem__(self, idx) -> HeteroData:
+        return torch.load(str(self.file_list[idx]), weights_only=False)
+
+
+def create_dataloaders(config: dict, mode: str = 'pretrain',
+                       distributed: bool = False) -> tuple[DataLoader, DataLoader]:
+    """Create train and validation dataloaders.
+
+    Args:
+        config: Configuration dict.
+        mode: 'pretrain' or 'finetune'.
+        distributed: If True, use DistributedSampler for multi-GPU training.
+    """
+    from torch.utils.data.distributed import DistributedSampler
+
+    data_cfg = config.get('data', config)
+    model_cfg = config.get('model', config)
+    batch_size = int(data_cfg.get('batch_size', 32))
+    num_workers = int(data_cfg.get('num_workers', 8))
+    shift = int(data_cfg.get('shift', 5))
+    num_actions = int(model_cfg.get('num_actions', -1))
+
+    if mode == 'pretrain':
+        train_dataset = WaymoBinaryDataset(
+            data_dir=data_cfg.get('data_dir', 'experiments/prediction'),
+            split=data_cfg.get('train_split', 'training'),
+            num_historical_steps=int(data_cfg.get('num_historical_steps', 11)),
+            num_future_steps=int(data_cfg.get('num_future_steps', 80)),
+            max_agents=int(data_cfg.get('max_agents', -1)),
+            max_files=int(data_cfg.get('max_train_files', -1)),
+            shift=shift,
+            cache_dir=data_cfg.get('cache_dir', None),
+            num_actions=num_actions,
+        )
+        val_dataset = WaymoBinaryDataset(
+            data_dir=data_cfg.get('data_dir', 'experiments/prediction'),
+            split=data_cfg.get('val_split', 'validation'),
+            num_historical_steps=int(data_cfg.get('num_historical_steps', 11)),
+            num_future_steps=int(data_cfg.get('num_future_steps', 80)),
+            max_agents=int(data_cfg.get('max_agents', -1)),
+            max_files=int(data_cfg.get('max_val_files', 500)),
+            shift=shift,
+            cache_dir=data_cfg.get('cache_dir', None),
+            num_actions=num_actions,
+        )
+    elif mode == 'finetune':
+        finetune_cfg = config.get('finetune', config)
+        transition_dir = finetune_cfg.get('transition_dir', 'experiments/transitions')
+        mix_ratio = float(finetune_cfg.get('mix_ratio', 0.5))
+
+        onpolicy_dataset = OnPolicyDataset(transition_dir=transition_dir)
+
+        if mix_ratio < 1.0 and mix_ratio > 0.0:
+            waymo_dataset = WaymoBinaryDataset(
+                data_dir=data_cfg.get('data_dir', 'experiments/prediction'),
+                split=data_cfg.get('train_split', 'training'),
+                num_historical_steps=int(data_cfg.get('num_historical_steps', 11)),
+                num_future_steps=int(data_cfg.get('num_future_steps', 80)),
+                max_agents=int(data_cfg.get('max_agents', -1)),
+                max_files=int(len(onpolicy_dataset) * (1 - mix_ratio) / mix_ratio),
+                shift=shift,
+                cache_dir=data_cfg.get('cache_dir', None),
+                num_actions=num_actions,
+            )
+            train_dataset = ConcatDataset([onpolicy_dataset, waymo_dataset])
+        else:
+            train_dataset = onpolicy_dataset
+
+        val_dataset = WaymoBinaryDataset(
+            data_dir=data_cfg.get('data_dir', 'experiments/prediction'),
+            split=data_cfg.get('val_split', 'validation'),
+            num_historical_steps=int(data_cfg.get('num_historical_steps', 11)),
+            num_future_steps=int(data_cfg.get('num_future_steps', 80)),
+            max_agents=int(data_cfg.get('max_agents', -1)),
+            max_files=int(data_cfg.get('max_val_files', 500)),
+            shift=shift,
+            cache_dir=data_cfg.get('cache_dir', None),
+            num_actions=num_actions,
+        )
+    else:
+        raise ValueError(f"Unknown mode: {mode}")
+
+    # Samplers for distributed training
+    train_sampler = DistributedSampler(train_dataset, shuffle=True) if distributed else None
+    val_sampler = DistributedSampler(val_dataset, shuffle=False) if distributed else None
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
+        num_workers=num_workers,
+        pin_memory=True,
+        drop_last=True,
+        collate_fn=_collate_hetero,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        sampler=val_sampler,
+        num_workers=num_workers,
+        pin_memory=True,
+        drop_last=True,
+        collate_fn=_collate_hetero,
+    )
+    return train_loader, val_loader
+
+
+def _collate_hetero(batch: list[HeteroData]) -> Batch:
+    """Custom collate function for HeteroData batching."""
+    return Batch.from_data_list(batch)

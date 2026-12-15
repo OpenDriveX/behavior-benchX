@@ -5,9 +5,9 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKER="${SCRIPT_DIR}/run_wosac_single.sh"
 
-PPO_WEIGHTS="/home/distelza/pufferdrive/weights/puffer_drive_pvp093uj.pt"
+PPO_WEIGHTS="${PPO_WEIGHTS:?Set PPO_WEIGHTS}"
 # SMART_WEIGHTS="${SMART_WEIGHTS:?Set SMART_WEIGHTS}"
-CONDITIONED_WEIGHTS="/work/dlclarge1/distelza-data/experiments/puffer_drive_ukkwspio/model_puffer_drive_024000.pt"
+CONDITIONED_WEIGHTS="${CONDITIONED_WEIGHTS:?Set CONDITIONED_WEIGHTS}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUTPUT_DIR="${PUFFER_EXP_ROOT:-experiments}/wosac_${TIMESTAMP}"
 mkdir -p "$OUTPUT_DIR"

@@ -4,16 +4,16 @@
 #SBATCH --time=24:00:00
 #SBATCH --gres=gpu:8
 #SBATCH -c 120
-#SBATCH --mail-user=distelza@cs.uni-freiburg.de
+#SBATCH --mail-user=user@example.com
 #SBATCH --mail-type=ALL
 #SBATCH --job-name=gigaflow_8gpu
-#SBATCH --output=/work/dlclarge1/distelza-data/log/gigaflow_8gpu_%j.out
-#SBATCH --error=/work/dlclarge1/distelza-data/log/gigaflow_8gpu_%j.err
+#SBATCH --output=logs/gigaflow_8gpu_%j.out
+#SBATCH --error=logs/gigaflow_8gpu_%j.err
 
 source $HOME/pufferdrive/.venv/bin/activate
 cd $HOME/pufferdrive
 
-export DRIVE_BINARIES_DATA_ROOT=/work/dlclarge2/distelza-gpudrive/binariesv3
+export DRIVE_BINARIES_DATA_ROOT=${WAYMO_BINARIES_DIR:-/path/to/waymo_binaries}
 export PUFFER_DISABLE_VIDEO=1
 
 # torchrun \
@@ -23,7 +23,7 @@ export PUFFER_DISABLE_VIDEO=1
 #   --config pufferlib/config/ocean/drive_gigaflow_conditioning.ini \
 #   --wandb \
 #   --wandb-project puffer \
-#   --train.data-dir /work/dlclarge1/distelza-data/experiments \
+#   --train.data-dir ${EXPERIMENTS_DIR:-./experiments} \
 #   --train.name gigaflow_conditioning_jerk \
 #   "$@"
 
@@ -34,7 +34,7 @@ torchrun \
   --config pufferlib/config/ocean/drive_gigaflow_simple.ini \
   --wandb \
   --wandb-project puffer \
-  --train.data-dir /work/dlclarge1/distelza-data/experiments \
+  --train.data-dir ${EXPERIMENTS_DIR:-./experiments} \
   --train.name simple_reward_jerk \
   "$@"
 
@@ -48,14 +48,14 @@ torchrun \
 #   --config pufferlib/config/ocean/drive_gigaflow_conditioning_gf.ini \
 #   --wandb \
 #   --wandb-project puffer \
-#   --train.data-dir /work/dlclarge1/distelza-data/experiments \
+#   --train.data-dir ${EXPERIMENTS_DIR:-./experiments} \
 #   --train.name gigaflow_conditioning_adv_transformer \
 #   "$@"
 
 
 # RESUME TRAINING
-# RUN_ID=yxku2gty
-# DATA_DIR="/work/dlclarge1/distelza-data/experiments"
+# RUN_ID=<RUN_ID>
+# DATA_DIR="${EXPERIMENTS_DIR:-./experiments}"
 # EXP_DIR="$DATA_DIR/puffer_drive_${RUN_ID}"
 # LATEST_CKPT=$(ls "$EXP_DIR"/model_puffer_drive_*.pt 2>/dev/null | sort -V | tail -1)
 
@@ -72,7 +72,7 @@ torchrun \
 #   --config pufferlib/config/ocean/drive_gigaflow_conditioning_paper.ini \
 #   --wandb \
 #   --wandb-project puffer \
-#   --train.data-dir /work/dlclarge1/distelza-data/experiments \
+#   --train.data-dir ${EXPERIMENTS_DIR:-./experiments} \
 #   --train.name gigaflow_conditioning_adv_6m_mlp_cont \
 #   --load-model-path "$LATEST_CKPT" \
 #   --train.data-dir "$DATA_DIR" \
@@ -86,7 +86,7 @@ torchrun \
 #   --config pufferlib/config/ocean/drive_complex.ini \
 #   --wandb \
 #   --wandb-project puffer \
-#   --train.data-dir /work/dlclarge1/distelza-data/experiments \
+#   --train.data-dir ${EXPERIMENTS_DIR:-./experiments} \
 #   --train.name complex_reward \
 #   "$@"
 
@@ -97,7 +97,7 @@ torchrun \
 #   --config pufferlib/config/ocean/drive_gigaflow_paper_classic.ini \
 #   --wandb \
 #   --wandb-project puffer \
-#   --train.data-dir /work/dlclarge1/distelza-data/experiments \
+#   --train.data-dir ${EXPERIMENTS_DIR:-./experiments} \
 #   --train.name paper_classic_no_cond \
 #   "$@"
 
@@ -111,12 +111,12 @@ torchrun \
 #   --config pufferlib/config/ocean/drive_gigaflow_conditioning_classic.ini \
 #   --wandb \
 #   --wandb-project puffer \
-#   --train.data-dir /work/dlclarge1/distelza-data/experiments \
+#   --train.data-dir ${EXPERIMENTS_DIR:-./experiments} \
 #   --train.name conditioning \
 #   "$@"
   
   
-  # --load-model-path /work/dlclarge1/distelza-data/experiments/puffer_drive_ig5riusz/model_puffer_drive_002000.pt \
+  # --load-model-path ${EXPERIMENTS_DIR:-./experiments}/puffer_drive_<RUN_ID>/model_puffer_drive_002000.pt \
 
 # torchrun \
 #   --nproc-per-node=8 \
@@ -125,7 +125,7 @@ torchrun \
 #   --config pufferlib/config/ocean/drive_gigaflow_classic_simple.ini \
 #   --wandb \
 #   --wandb-project puffer \
-#   --train.data-dir /work/dlclarge1/distelza-data/experiments \
+#   --train.data-dir ${EXPERIMENTS_DIR:-./experiments} \
 #   --train.name simple_reward \
 #   "$@"
 
@@ -143,8 +143,8 @@ torchrun \
 #   --config pufferlib/config/ocean/drive_gigaflow_classic.ini \
 #   --wandb \
 #   --wandb-project puffer \
-#   --train.data-dir /work/dlclarge1/distelza-data/experiments \
+#   --train.data-dir ${EXPERIMENTS_DIR:-./experiments} \
 #   --train.name complex_reward_cont \
-#   --load-model-path /work/dlclarge1/distelza-data/experiments/puffer_drive_xmdvjlpp/model_puffer_drive_024000.pt \
+#   --load-model-path ${EXPERIMENTS_DIR:-./experiments}/puffer_drive_<RUN_ID>/model_puffer_drive_024000.pt \
 #   "$@"
 

@@ -1,0 +1,182 @@
+# Copyright (c) 2026 Copyright holder of the paper "Scaling RL for Autonomous Driving Is Not Enough: A Behavior Benchmark for True Generalization" submitted to NeurIPS2026 for review.
+# SPDX-License-Identifier: AGPL-3.0
+
+import math
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from pufferlib.prediction.smart.utils import weight_init
+
+
+_FOURIER_CUDA_OP = None
+_FOURIER_CUDA_PROBED = False
+
+
+def _get_fourier_cuda_op():
+    global _FOURIER_CUDA_OP, _FOURIER_CUDA_PROBED
+    if not _FOURIER_CUDA_PROBED:
+        _FOURIER_CUDA_PROBED = True
+        try:
+            import pufferlib._C  # noqa: F401
+            _FOURIER_CUDA_OP = torch.ops.pufferlib.fourier_embed_eval_cuda
+        except (ImportError, AttributeError, RuntimeError):
+            _FOURIER_CUDA_OP = None
+    return _FOURIER_CUDA_OP
+
+
+class FourierEmbedding(nn.Module):
+
+    def __init__(self,
+                 input_dim: int,
+                 hidden_dim: int,
+                 num_freq_bands: int) -> None:
+        super().__init__()
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+
+        self.freqs = nn.Embedding(input_dim, num_freq_bands) if input_dim != 0 else None
+        self.mlps = nn.ModuleList(
+            [nn.Sequential(
+                nn.Linear(num_freq_bands * 2 + 1, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.ReLU(inplace=True),
+                nn.Linear(hidden_dim, hidden_dim),
+            )
+                for _ in range(input_dim)])
+        self.to_out = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.apply(weight_init)
+        self._eval_packed_key = None
+        self._eval_packed = None
+        self._eval_packed_refs = None
+
+    def _apply(self, fn, recurse=True):
+        self._eval_packed_key = None
+        self._eval_packed = None
+        self._eval_packed_refs = None
+        return super()._apply(fn, recurse=recurse)
+
+    def _get_eval_packed(self):
+        refs = [self.freqs.weight]
+        for m in self.mlps:
+            refs.extend((m[0].weight, m[0].bias, m[1].weight, m[1].bias, m[3].weight, m[3].bias))
+        refs_t = tuple(refs)
+        key = tuple((id(t), t.data_ptr(), t.device, t.dtype, t._version) for t in refs_t)
+        if self._eval_packed is not None and self._eval_packed_key == key:
+            return self._eval_packed
+        with torch.no_grad():
+            freq_2pi = (self.freqs.weight * (2.0 * math.pi)).contiguous()
+            w0 = torch.stack([m[0].weight.transpose(0, 1) for m in self.mlps], dim=0).contiguous()  # (D, 2F+1, H)
+            b0 = torch.stack([m[0].bias for m in self.mlps], dim=0).unsqueeze(1).contiguous()       # (D, 1, H)
+            ln_w = torch.stack([m[1].weight for m in self.mlps], dim=0).unsqueeze(1).contiguous()   # (D, 1, H)
+            ln_b = torch.stack([m[1].bias for m in self.mlps], dim=0).unsqueeze(1).contiguous()     # (D, 1, H)
+            ln_eps = self.mlps[0][1].eps
+            w1 = torch.stack([m[3].weight.transpose(0, 1) for m in self.mlps], dim=0).contiguous()  # (D, H, H)
+            b1_sum = torch.stack([m[3].bias for m in self.mlps], dim=0).sum(dim=0).contiguous()     # (H,)
+        self._eval_packed = (freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum)
+        self._eval_packed_key = key
+        self._eval_packed_refs = refs_t
+        return self._eval_packed
+
+    def forward(self,
+                continuous_inputs: torch.Tensor | None = None,
+                categorical_embs: list[torch.Tensor] | None = None) -> torch.Tensor:
+        if continuous_inputs is None:
+            if categorical_embs is not None:
+                x = categorical_embs[0]
+                for emb in categorical_embs[1:]:
+                    x = x + emb
+            else:
+                raise ValueError('Both continuous_inputs and categorical_embs are None')
+        else:
+            if continuous_inputs.shape[0] == 0:
+                return continuous_inputs.new_empty((0, self.hidden_dim))
+            if not self.training and not torch.is_grad_enabled() and self.input_dim > 1:
+                freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = self._get_eval_packed()
+                if (
+                    categorical_embs is None
+                    and continuous_inputs.is_cuda
+                    and continuous_inputs.dtype == torch.float32
+                    and freq_2pi.dtype == torch.float32
+                ):
+                    cuda_op = _get_fourier_cuda_op()
+                    if cuda_op is not None:
+                        ln_out = self.to_out[0]
+                        lin_out = self.to_out[2]
+                        return cuda_op(
+                            continuous_inputs,
+                            freq_2pi,
+                            w0,
+                            b0.squeeze(1),
+                            ln_w.squeeze(1),
+                            ln_b.squeeze(1),
+                            ln_eps,
+                            w1,
+                            b1_sum,
+                            ln_out.weight,
+                            ln_out.bias,
+                            ln_out.eps,
+                            lin_out.weight,
+                            lin_out.bias,
+                        )
+                c_unsq = continuous_inputs.unsqueeze(-1)
+                ang = c_unsq * freq_2pi
+                feat = torch.cat((ang.cos(), ang.sin(), c_unsq), dim=-1).transpose(0, 1).contiguous()  # (D, N, 2F+1)
+                h = torch.bmm(feat, w0).add_(b0)  # (D, N, H)
+                h = F.layer_norm(h, (self.hidden_dim,), eps=ln_eps).mul_(ln_w).add_(ln_b)
+                F.relu_(h)
+                x = torch.bmm(h, w1).sum(dim=0).add_(b1_sum)  # (N, H)
+            else:
+                x = continuous_inputs.unsqueeze(-1) * (self.freqs.weight * (2.0 * math.pi))
+                x = torch.cat([x.cos(), x.sin(), continuous_inputs.unsqueeze(-1)], dim=-1)
+                acc = self.mlps[0](x[:, 0])
+                for i in range(1, self.input_dim):
+                    acc = acc + self.mlps[i](x[:, i])
+                x = acc
+            if categorical_embs is not None:
+                for emb in categorical_embs:
+                    x = x + emb
+        if not self.training and not torch.is_grad_enabled():
+            ln_out = self.to_out[0]
+            lin_out = self.to_out[2]
+            x = F.layer_norm(x, (self.hidden_dim,), ln_out.weight, ln_out.bias, ln_out.eps)
+            x = F.relu_(x)
+            return F.linear(x, lin_out.weight, lin_out.bias)
+        return self.to_out(x)
+
+
+class MLPEmbedding(nn.Module):
+    def __init__(self,
+                 input_dim: int,
+                 hidden_dim: int) -> None:
+        super().__init__()
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+        self.mlp = nn.Sequential(
+            nn.Linear(input_dim, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(inplace=True),
+            nn.Linear(128, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, hidden_dim))
+        self.apply(weight_init)
+
+    def forward(self,
+                continuous_inputs: torch.Tensor | None = None,
+                categorical_embs: list[torch.Tensor] | None = None) -> torch.Tensor:
+        if continuous_inputs is None:
+            if categorical_embs is not None:
+                x = torch.stack(categorical_embs).sum(dim=0)
+            else:
+                raise ValueError('Both continuous_inputs and categorical_embs are None')
+        else:
+            x = self.mlp(continuous_inputs)
+            if categorical_embs is not None:
+                x = x + torch.stack(categorical_embs).sum(dim=0)
+        return x

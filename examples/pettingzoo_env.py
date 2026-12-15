@@ -1,12 +1,31 @@
+from typing import ClassVar
+
 import gymnasium
-import pettingzoo
+
 import pufferlib.emulation
 
 
-class SamplePettingzooEnv(pettingzoo.ParallelEnv):
+class SamplePettingzooEnv:
+    """Minimal duck-typed ParallelEnv compatible with PettingZooPufferEnv."""
+
+    metadata: ClassVar[dict[str, object]] = {"render_modes": [], "name": "sample_pettingzoo_v0"}
+
     def __init__(self):
         self.possible_agents = ["agent_0", "agent_1"]
         self.agents = ["agent_0", "agent_1"]
+        self.render_mode = None
+
+    @property
+    def unwrapped(self):
+        return self
+
+    @property
+    def num_agents(self) -> int:
+        return len(self.agents)
+
+    @property
+    def max_num_agents(self) -> int:
+        return len(self.possible_agents)
 
     def observation_space(self, agent):
         return gymnasium.spaces.Box(low=-1, high=1, shape=(1,))
@@ -25,6 +44,12 @@ class SamplePettingzooEnv(pettingzoo.ParallelEnv):
         truncations = {agent: False for agent in self.agents}
         infos = {agent: {} for agent in self.agents}
         return observations, rewards, terminals, truncations, infos
+
+    def render(self):
+        return None
+
+    def close(self):
+        pass
 
 
 if __name__ == "__main__":

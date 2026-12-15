@@ -26,14 +26,14 @@ if [ $# -lt 1 ]; then
   echo "Usage: $0 <run_id> [extra training args...]"
   echo ""
   echo "Example:"
-  echo "  $0 bh4l4jx1 --env.collision-shrink 1.0 --wandb-project puffer --train.name my_resumed_run"
+  echo "  $0 <RUN_ID> --env.collision-shrink 1.0 --wandb-project puffer --train.name my_resumed_run"
   exit 1
 fi
 
 RUN_ID="$1"
 shift
 
-DATA_DIR="/work/dlclarge1/distelza-data/puffer_exps"
+DATA_DIR="${EXP_DIR:-./experiments}"
 EXP_DIR="$DATA_DIR/puffer_drive_${RUN_ID}"
 
 if [ ! -d "$EXP_DIR" ]; then
@@ -52,13 +52,13 @@ fi
 echo "Resuming from: $LATEST_CKPT"
 echo "Resuming wandb run: $RUN_ID"
 
-WAYMO_DATA=${WAYMO_DATA:-/work/dlclarge2/distelza-gpudrive/binariesv3}
-NUPLAN_DATA=/work/dlclarge2/distelza-gpudrive/gpudrive_nuplan_binaries_178k
+WAYMO_DATA=${WAYMO_DATA:-/path/to/waymo_binaries}
+NUPLAN_DATA=${NUPLAN_BINARIES_DIR:-/path/to/nuplan_binaries}
 
 sbatch \
   --job-name="resume_${RUN_ID}" \
-  --output="/work/dlclarge1/distelza-data/puffer_exps/log/resume_${RUN_ID}_%j.out" \
-  --error="/work/dlclarge1/distelza-data/puffer_exps/log/resume_${RUN_ID}_%j.err" \
+  --output="${EXP_DIR:-./experiments}/log/resume_${RUN_ID}_%j.out" \
+  --error="${EXP_DIR:-./experiments}/log/resume_${RUN_ID}_%j.err" \
   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$WAYMO_DATA \
   "$SCRIPT_DIR/run_single_training.sh" \
   --config pufferlib/config/ocean/drive.ini \
@@ -71,8 +71,8 @@ sbatch \
 
 # sbatch \
 #   --job-name="resume_${RUN_ID}" \
-#   --output="/work/dlclarge1/distelza-data/puffer_exps/log/resume_${RUN_ID}_%j.out" \
-#   --error="/work/dlclarge1/distelza-data/puffer_exps/log/resume_${RUN_ID}_%j.err" \
+#   --output="${EXP_DIR:-./experiments}/log/resume_${RUN_ID}_%j.out" \
+#   --error="${EXP_DIR:-./experiments}/log/resume_${RUN_ID}_%j.err" \
 #   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$NUPLAN_DATA \
 #   "$SCRIPT_DIR/run_single_training.sh" \
 #   --config pufferlib/config/ocean/drive_nuplan.ini \
@@ -85,8 +85,8 @@ sbatch \
   
 # sbatch \
 #   --job-name="resume_${RUN_ID}" \
-#   --output="/work/dlclarge1/distelza-data/puffer_exps/log/resume_${RUN_ID}_%j.out" \
-#   --error="/work/dlclarge1/distelza-data/puffer_exps/log/resume_${RUN_ID}_%j.err" \
+#   --output="${EXP_DIR:-./experiments}/log/resume_${RUN_ID}_%j.out" \
+#   --error="${EXP_DIR:-./experiments}/log/resume_${RUN_ID}_%j.err" \
 #   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$NUPLAN_DATA \
 #   "$SCRIPT_DIR/run_single_training.sh" \
 #   --config pufferlib/config/ocean/drive_nuplan.ini \

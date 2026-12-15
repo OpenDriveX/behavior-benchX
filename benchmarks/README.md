@@ -1,0 +1,71 @@
+# Benchmarks
+
+Full-scale validation speed, memory, and parity comparison between unmodified upstream [`boschresearch/behavior-bench`](https://github.com/boschresearch/behavior-bench) and `behavior-benchX` across all official benchmark splits (`interactive1k`, `random1k`, WOMD validation, and nuPlan Val14).
+
+## Setup
+
+- CPU workloads: single-threaded (`OMP_NUM_THREADS=1`), median and `[min, max]` of 3 back-to-back paired repetitions
+- GPU workloads: single NVIDIA GeForce RTX 4090 (`OMP_NUM_THREADS=1`), pure PyTorch `max_memory_allocated()` peak VRAM
+- Numerical contract: single `algo_exact` mode matching upstream simulation and metric definitions
+
+## 1. C Drive Simulator
+
+| Dataset | Parity Scope | Active Agents | Max Pos / Head / Rew / Obs Diff | Term / Trunc Mismatch | Init / Rollout Speedup | Total Speedup (orig → X) |
+|---|---|---:|---|---:|---:|---:|
+| Official `interactive1k` | 1,000 maps | 23,259 | `0.0` / `0.0` / `0.0` / `0.0` | 0 / 0 | 8.88× / 2.05× | **3.82×** (23.58 s → 6.17 s) |
+| Official `random1k` | 1,000 maps | 16,070 | `0.0` / `0.0` / `0.0` / `0.0` | 0 / 0 | 10.39× / 1.98× | **4.06×** (18.85 s → 4.64 s) |
+| WOMD Validation | 44,097 maps (44,072 active) | 489,653 | `0.0` / `0.0` / `0.0` / `0.0` | 0 / 0 | 11.36× / 1.94× | **4.93×** (12.31 s → 2.50 s, 750 stratified) |
+
+## 2. Official Closed-Loop Evaluator (50 Maps × 3 Repeats)
+
+| Dataset | Planner vs. Traffic | Max Rew / GoalDist / Align Diff | Discrete Mismatch | Upstream Median | `behavior-benchX` Median | Speedup |
+|---|---|---|---:|---:|---:|---:|
+| `interactive1k` | `idm_vs_idm` | `0.0` / `0.0` / `0.0` | 0 | 74.54 s | 0.97 s | **76.64×** |
+| `interactive1k` | `constant_velocity_vs_idm` | `0.0` / `0.0` / `0.0` | 0 | 73.29 s | 1.03 s | **71.02×** |
+| `interactive1k` | `pdm_vs_idm` | `0.0` / `0.0` / `0.0` | 0 | 548.14 s | 73.57 s | **7.45×** |
+| `random1k` | `idm_vs_idm` | `0.0` / `0.0` / `0.0` | 0 | 44.25 s | 0.63 s | **70.73×** |
+| `random1k` | `constant_velocity_vs_idm` | `0.0` / `0.0` / `0.0` | 0 | 50.39 s | 0.67 s | **74.98×** |
+| `random1k` | `pdm_vs_idm` | `0.0` / `0.0` / `0.0` | 0 | 336.69 s | 41.30 s | **8.15×** |
+
+## 3. WOSAC 32-Rollout Realism Scoring
+
+### CPU (Paired 32 Maps × 3 Repeats; Full Split Run Verified)
+
+| Dataset | Full Split (`X`) | Paired Total (orig → X) | Speedup | Max Meta Diff | Max ADE Diff |
+|---|---|---:|---:|---:|---:|
+| `interactive1k` | 1,000 maps in 20.88 s (meta `0.6808`) | 548.39 s → 0.69 s | **796.75×** | `0.0e+00` | `1.14e-06` |
+| `random1k` | 1,000 maps in 17.23 s (meta `0.6747`) | 449.49 s → 0.59 s | **757.11×** | `0.0e+00` | `4.98e-07` |
+| WOMD Validation | 746 maps in 11.17 s (meta `0.6800`) | 275.25 s → 0.49 s | **559.79×** | `0.0e+00` | `0.00e+00` |
+
+### GPU (RTX 4090, Paired 64 Maps × 3 Repeats)
+
+| Dataset | Paired Total (orig → X) | Speedup | Peak VRAM (orig → X) | Max Meta Diff | Max ADE Diff |
+|---|---:|---:|---:|---:|---:|
+| `interactive1k` | 155.91 s → 1.81 s | **85.91×** | 3,150.4 → 160.4 MiB (**19.64×** lower) | `0.0e+00` | `3.76e-06` |
+| `random1k` | 104.60 s → 1.76 s | **59.42×** | 1,135.0 → 143.9 MiB (**7.89×** lower) | `0.0e+00` | `1.34e-06` |
+| WOMD Validation | 89.56 s → 1.98 s | **45.29×** | 1,294.6 → 95.8 MiB (**13.51×** lower) | `0.0e+00` | `4.13e-07` |
+
+- Stochastic 32-rollout GPU verification (`interactive1k`, 64 maps × 3 with distinct noisy rollouts): metrics **8.99×** faster (`24.69 s → 2.75 s`), peak VRAM **7.17×** lower (`3,150.4 → 439.5 MiB`), max meta diff `4.77e-06`, max ADE diff `3.74e-06`.
+
+## 4. SMART 16-Step Autoregressive Prediction (`SMART_epoch_030.pt`, `bs=4`, RTX 4090)
+
+| Dataset | 300-Map Parity (Agents / ADE / FDE / `<1e-4 m`) | CPU Prep (20×3) | GPU Infer (100×3) | E2E Total (20×3, orig → X) | Peak Infer VRAM |
+|---|---|---:|---:|---:|---:|
+| `interactive1k` | 15,181 / `0.0` / `0.0` / 99.9934% | **430.65×** | **10.25×** | **162.65×** (121.32 s → 0.75 s) | 1,429.7 → 1,325.2 MiB |
+| `random1k` | 12,569 / `0.0` / `0.0` / 100.0000% | **310.85×** | **7.14×** | **93.76×** (84.44 s → 0.90 s) | 1,117.2 → 1,036.7 MiB |
+| WOMD Validation | 10,575 / `0.0` / `0.0` / 100.0000% | **316.46×** | **7.05×** | **84.43×** (59.86 s → 0.71 s) | 943.0 → 862.9 MiB |
+
+## 5. nuPlan Val14 Integration (`[nuplan]`)
+
+Measured on 100 nuPlan Val14 scenarios (5,000 external observation steps × 3 repeats):
+
+- Parity: `0` binary SHA-256 mismatches, `0.0` max observation L1 and hash diff.
+- Timing (orig → X): init **54.43×** (`4.49 s → 0.082 s`), observation step **1.72×** (`0.039 s → 0.023 s`), total **43.06×** (`4.53 s → 0.105 s`).
+
+## Reproducing Locally
+
+Run local timing and parity benchmarks with [benchmark_behavior_benchx.py](benchmark_behavior_benchx.py):
+
+```bash
+python benchmarks/benchmark_behavior_benchx.py
+```

@@ -6,16 +6,16 @@
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-EXP_DIR="/work/dlclarge1/distelza-data/puffer_exps"
+EXP_DIR="${EXP_DIR:-./experiments}"
 
-NUPLAN_DATA=/work/dlclarge2/distelza-gpudrive/gpudrive_nuplan_binaries_178k
+NUPLAN_DATA=${NUPLAN_BINARIES_DIR:-/path/to/nuplan_binaries}
 
 echo "Submitting nuPlan GameFormer self-play training..."
 
 sbatch \
   --job-name=nuplan_selfplay \
-  --output="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_gameformer_selfplay_%j.out" \
-  --error="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_gameformer_selfplay_%j.err" \
+  --output="${EXP_DIR:-./experiments}/log/nuplan_gameformer_selfplay_%j.out" \
+  --error="${EXP_DIR:-./experiments}/log/nuplan_gameformer_selfplay_%j.err" \
   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$NUPLAN_DATA \
   "$SCRIPT_DIR/run_single_training.sh" \
   --config pufferlib/config/ocean/drive_nuplan.ini \

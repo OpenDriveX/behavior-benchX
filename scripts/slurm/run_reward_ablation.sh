@@ -13,12 +13,12 @@
 #   SPLIT           eval split (default: pufferinter)
 #   PLANNER_TYPE    conditioned_paper | conditioned_aggr | conditioned_normal | ...
 #                   (default: conditioned_paper -> jerk dynamics)
-#   PLANNER_WEIGHTS override checkpoint (default: paper checkpoint z7rheqpi)
+#   PLANNER_WEIGHTS override checkpoint (default: paper checkpoint <RUN_ID>)
 
 PARTITION="${PARTITION:-nrdlc2_gpu-l40s}"
 SPLIT="${SPLIT:-pufferinter}"
 PLANNER_TYPE="${PLANNER_TYPE:-conditioned_paper}"
-PLANNER_WEIGHTS="${PLANNER_WEIGHTS:-/work/dlclarge1/distelza-data/experiments/puffer_drive_z7rheqpi/model_puffer_drive_019000.pt}"
+PLANNER_WEIGHTS="${PLANNER_WEIGHTS:-${EXPERIMENTS_DIR:-./experiments}/puffer_drive_<RUN_ID>/model_puffer_drive_019000.pt}"
 
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUTPUT_DIR="${PUFFER_EXP_ROOT:-experiments}/reward_ablation_${TIMESTAMP}"

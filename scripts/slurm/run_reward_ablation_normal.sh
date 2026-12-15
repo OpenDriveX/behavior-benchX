@@ -17,12 +17,12 @@
 #                   (default: conditioned_normal — any conditioned_* with the
 #                   same weights works since we override all creward fields)
 #   PLANNER_WEIGHTS override checkpoint
-#                   (default: ukkwspio:024000)
+#                   (default: <RUN_ID>:024000)
 
 PARTITION="${PARTITION:-nrdlc2_gpu-l40s}"
 SPLIT="${SPLIT:-pufferinter}"
 PLANNER_TYPE="${PLANNER_TYPE:-conditioned_normal}"
-PLANNER_WEIGHTS="${PLANNER_WEIGHTS:-/work/dlclarge1/distelza-data/experiments/puffer_drive_ukkwspio/model_puffer_drive_024000.pt}"
+PLANNER_WEIGHTS="${PLANNER_WEIGHTS:-${EXPERIMENTS_DIR:-./experiments}/puffer_drive_<RUN_ID>/model_puffer_drive_024000.pt}"
 
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUTPUT_DIR="${PUFFER_EXP_ROOT:-experiments}/three_profiles_${TIMESTAMP}"

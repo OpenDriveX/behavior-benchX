@@ -7,19 +7,19 @@ MODE=${2:-local}
 PLATFORM="$(uname -s)"
 
 if [ "$ENV" = "visualize" ]; then
-    SRC_DIR="pufferlib/ocean/drive"
+    SRC_DIR="csrc/ocean/drive"
 else
-    SRC_DIR="pufferlib/ocean/$ENV"
+    SRC_DIR="csrc/ocean/$ENV"
 fi
 WEB_OUTPUT_DIR="build_web/$ENV"
-RAYLIB_NAME='raylib-5.5_macos'
+RAYLIB_NAME='raylib-6.2_macos'
 BOX2D_NAME='box2d-macos-arm64'
 if [ "$PLATFORM" = "Linux" ]; then
-    RAYLIB_NAME='raylib-5.5_linux_amd64'
+    RAYLIB_NAME='raylib-6.2_linux_amd64'
     BOX2D_NAME='box2d-linux-amd64'
 fi
 if [ "$MODE" = "web" ]; then
-    RAYLIB_NAME='raylib-5.5_webassembly'
+    RAYLIB_NAME='raylib-6.2_webassembly'
     BOX2D_NAME='box2d-web'
 fi
 
@@ -50,8 +50,8 @@ if [ "$MODE" = "web" ]; then
         -I./$RAYLIB_NAME/include \
         -I./$BOX2D_NAME/include \
         -I./$BOX2D_NAME/src \
-        -I./pufferlib/extensions \
-        -I./pufferlib \
+        -I./csrc/extensions \
+        -I./csrc \
         -L. \
         -L./$RAYLIB_NAME/lib \
         -sASSERTIONS=2 \
@@ -69,12 +69,12 @@ if [ "$MODE" = "web" ]; then
         -DPLATFORM_WEB \
         -DGRAPHICS_API_OPENGL_ES3 \
         $EXTRA_FLAGS \
-        --preload-file pufferlib/resources/$1@resources/$1 \
-        #--preload-file pufferlib/resources/shared@resources/shared
+        --preload-file src/pufferlib/resources/$1@resources/$1 \
+        #--preload-file src/pufferlib/resources/shared@resources/shared
     echo "Web build completed: $WEB_OUTPUT_DIR/game.html"
     echo "Preloaded files:"
-    echo "  pufferlib/resources/$1@resources$1"
-    echo "  pufferlib/resources/shared@resources/shared"
+    echo "  src/pufferlib/resources/$1@resources$1"
+    echo "  src/pufferlib/resources/shared@resources/shared"
     exit 0
 fi
 
@@ -94,16 +94,22 @@ FLAGS=(
     -I./$RAYLIB_NAME/include
     -I./$BOX2D_NAME/include
     -I./$BOX2D_NAME/src
-    -I./pufferlib/extensions
-    -I./inih-r62
+    -I./csrc/extensions
+    -I./inih-r63
     "$SRC_DIR/$ENV.c" -o "$ENV"
-    ./inih-r62/ini.c
+    ./inih-r63/ini.c
     $LINK_ARCHIVES
     -lm
     -lpthread
     $ERROR_LIMIT_FLAG
     -DPLATFORM_DESKTOP
+    -DINI_START_COMMENT_PREFIXES="#"
+    -DINI_INLINE_COMMENT_PREFIXES="#"
 )
+
+if [ "$PLATFORM" = "Linux" ]; then
+    FLAGS+=(-l:libX11.so.6)
+fi
 
 
 if [ "$PLATFORM" = "Darwin" ]; then

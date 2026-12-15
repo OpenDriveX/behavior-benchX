@@ -10,10 +10,10 @@
 #     2. nuPlan mixed traffic (50% PPO, 25% IDM random vel, 25% Expert)
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-EXP_DIR="/work/dlclarge1/distelza-data/puffer_exps"
+EXP_DIR="${EXP_DIR:-./experiments}"
 
-WAYMO_DATA=${WAYMO_DATA:-/work/dlclarge2/distelza-gpudrive/binariesv3}
-NUPLAN_DATA=${NUPLAN_DATA:-/work/dlclarge2/distelza-gpudrive/gpudrive_nuplan_binaries_178k}
+WAYMO_DATA=${WAYMO_DATA:-/path/to/waymo_binaries}
+NUPLAN_DATA=${NUPLAN_DATA:-${NUPLAN_BINARIES_DIR:-/path/to/nuplan_binaries}}
 
 echo "Submitting mixed traffic training jobs..."
 echo ""
@@ -25,8 +25,8 @@ echo ""
 echo "1: Waymo mixed traffic (50% PPO, 25% IDM random, 25% Expert)"
 # sbatch \
 #   --job-name=waymo_mixed_traffic \
-#   --output="/work/dlclarge1/distelza-data/puffer_exps/log/waymo_mixed_traffic_%j.out" \
-#   --error="/work/dlclarge1/distelza-data/puffer_exps/log/waymo_mixed_traffic_%j.err" \
+#   --output="${EXP_DIR:-./experiments}/log/waymo_mixed_traffic_%j.out" \
+#   --error="${EXP_DIR:-./experiments}/log/waymo_mixed_traffic_%j.err" \
 #   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$WAYMO_DATA \
 #   "$SCRIPT_DIR/run_single_training.sh" \
 #   --env.traffic-mix "ppo:0.6,idm:0.2,expert:0.2" \
@@ -42,8 +42,8 @@ echo "1: Waymo mixed traffic (50% PPO, 25% IDM random, 25% Expert)"
 echo "2: nuPlan mixed traffic (50% PPO, 25% IDM random, 25% Expert)"
 sbatch \
   --job-name=nuplan_mixed_traffic \
-  --output="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_mixed_traffic_%j.out" \
-  --error="/work/dlclarge1/distelza-data/puffer_exps/log/nuplan_mixed_traffic_%j.err" \
+  --output="${EXP_DIR:-./experiments}/log/nuplan_mixed_traffic_%j.out" \
+  --error="${EXP_DIR:-./experiments}/log/nuplan_mixed_traffic_%j.err" \
   --export=ALL,DRIVE_BINARIES_DATA_ROOT=$NUPLAN_DATA \
   "$SCRIPT_DIR/run_single_training.sh" \
   --config pufferlib/config/ocean/drive_nuplan.ini \

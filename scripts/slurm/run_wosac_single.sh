@@ -4,11 +4,11 @@
 #SBATCH --time=02:00:00
 #SBATCH --gres=gpu:1
 #SBATCH -c 16
-#SBATCH --mail-user=distelza@cs.uni-freiburg.de
+#SBATCH --mail-user=user@example.com
 #SBATCH --mail-type=ALL
 #SBATCH --job-name=wosac_eval
-#SBATCH --output=/work/dlclarge1/distelza-data/puffer_exps/log/wosac_%j.out
-#SBATCH --error=/work/dlclarge1/distelza-data/puffer_exps/log/wosac_%j.err
+#SBATCH --output=logs/wosac_%j.out
+#SBATCH --error=logs/wosac_%j.err
 
 
 source ../../.venv/bin/activate

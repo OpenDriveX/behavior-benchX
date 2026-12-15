@@ -4,11 +4,11 @@
 #SBATCH --time=05:00:00
 #SBATCH --gres=gpu:1
 #SBATCH -c 16 # number of cores
-#SBATCH --mail-user=distelza@cs.uni-freiburg.de 
+#SBATCH --mail-user=user@example.com 
 #SBATCH --mail-type=ALL
 #SBATCH --job-name=puffer_drive_train
-#SBATCH --output=/work/dlclarge1/distelza-data/puffer_exps/log/job_%j.out  # Standard output log (%j is job ID)
-#SBATCH --error=/work/dlclarge1/distelza-data/puffer_exps/log/job_%j.err   # Standard error log
+#SBATCH --output=logs/job_%j.out  # Standard output log (%j is job ID)
+#SBATCH --error=logs/job_%j.err   # Standard error log
 
 
 source ../../.venv/bin/activate

@@ -1,240 +1,159 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "numpy>=2.0", "torch>=2.15"]
+build-backend = "scikit_build_core.build"
+
 [project]
-name = "pufferlib"
-version = "3.0.0"
-description = "Fast and sane reinforcement learning"
-requires-python = ">=3.9"
-readme = {file = "README.md", content-type = "text/markdown"}
-license= {file = "LICENSE"}
-authors = [{ name = "Joseph Suarez", email = "jsuarez@puffer.ai" }]
-classifiers=[
+name = "behavior-benchX"
+version = "0.1.0"
+description = "BehaviorBenchX: modernized and high-performance autonomous driving benchmark (drop-in pufferlib compatible)"
+requires-python = ">=3.11"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{ name = "Wenlian Liu" }]
+classifiers = [
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
 ]
-dynamic = ["dependencies"]
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "gymnasium>=1.0",
+    "pillow>=10.0",
+    "msgpack>=1.0",
+    "shapely>=2.0",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+    "torch>=2.15.0",
+    "torchvision>=0.29.0",
+    "psutil>=6.0",
+    "nvidia-ml-py>=12.0",
+    "rich>=13.0",
+    "av>=14.0",
+    "trackio>=0.40",
+    "matplotlib>=3.9",
+    "pandas>=2.2",
+    "protobuf>=7.37.0",
+]
 
-# Default Gym/Gymnasium/PettingZoo versions
-# Gym:
-# - 0.26 still has deprecation warnings and is the last version of the package
-# - 0.25 adds a breaking API change to reset, step, and render_modes
-# - 0.24 is broken
-# - 0.22-0.23 triggers deprecation warnings by calling its own functions
-# - 0.21 is the most stable version
-# - <= 0.20 is missing dict methods for gym.spaces.Dict
-# - 0.18-0.21 require setuptools<=65.5.0
-#'gym==0.23',
-#'gymnasium==0.29.1',
-#'pettingzoo==1.24.1',
 [project.optional-dependencies]
-avalon = [
-    'gymnasium==0.29.1',
-    'avalon-rl==1.0.0',
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.10",
+    "cmake>=3.24",
+    "ninja>=1.11",
+    "cibuildwheel>=2.22",
 ]
-
-atari = [
-    'gymnasium[accept-rom-license]==0.29.1',
-    'opencv-python==3.4.17.63',
-    'ale_py==0.9.0',
-]
-
-box2d = [
-    'gymnasium[box2d]==0.29.1',
-    'swig==4.1.1',
-]
-
-bsuite = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'bsuite==0.3.5',
-]
-
-butterfly = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'pettingzoo[butterfly]==1.24.1',
-]
-
-classic_control = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-]
-
-crafter = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'crafter==1.8.3',
-]
-
-craftax = [
-    'gymnasium==0.29.1',
-    'craftax',
-]
-
-dm_control = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'dm_control==1.0.11',
-]
-
-dm_lab = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'gym_deepmindlab==0.1.2',
-    'dm_env==1.6',
-]
-
-griddly = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'griddly==1.6.7',
-    'imageio',
-]
-
-kinetix = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'kinetix-env',
-]
-
-magent = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'pettingzoo==1.19.0',
-    'magent==0.2.4',
-    # The Magent2 package is broken for now
-    #'magent2==0.3.2',
-]
-
-metta = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'omegaconf',
-    'hydra-core',
-    'duckdb',
-    'raylib>=5.5.0',
-    'metta-common @ git+https://github.com/metta-ai/metta.git@main#subdirectory=common',
-    'metta-mettagrid @ git+https://github.com/metta-ai/metta.git@main#subdirectory=mettagrid',
-]
-
-microrts = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'ffmpeg==1.4',
-    'gym_microrts==0.3.2',
-]
-
-minerl = [
-    'gym==0.17.0',
-    'gymnasium==0.29.1',
-    #'git+https://github.com/minerllabs/minerl'
-    # Compatiblity warning with urllib3 and chardet
-    #'requests==2.31.0',
-]
-
-minigrid = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'minigrid==2.3.1',
-]
-
-minihack =  [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'minihack==0.1.5',
-]
-
-mujoco = [
-    'gymnasium[mujoco]==1.0.0',
-    'moviepy',
-]
-
-nethack = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'nle==0.9.1',
-]
-
-nmmo = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'pettingzoo==1.24.1',
-    'nmmo>=2.1',
-]
-
-open_spiel = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'pettingzoo==1.19.0',
-    'open_spiel==1.3',
-]
-
-pokemon_red = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'pokegym>=0.2.0',
-    'einops==0.6.1',
-    'matplotlib',
-    'scikit-image',
-    'pyboy<2.0.0',
-    'hnswlib==0.7.0',
-    'mediapy',
-    'pandas==2.0.2',
-    'pettingzoo',
-    'websockets',
-]
-
-procgen = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'stable_baselines3==2.1.0',
-    'procgen-mirror==0.10.7', # Procgen mirror for 3.11 and 3.12 support
-    # Note: You need glfw==2.7 after installing for some torch versions
-]
-
-#'smac': [
-#    'git+https://github.com/oxwhirl/smac.git',
-#],
-#'stable-retro': [
-#    'git+https://github.com/Farama-Foundation/stable-retro.git',
-#]
-
-slimevolley = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'slimevolley==0.1.0',
-]
-
-vizdoom = [
-    'gym==0.23',
-    'gymnasium==0.29.1',
-    'vizdoom==1.2.3',
-    'stable_baselines3==2.1.0',
-]
-
-ray = [
-    'ray==2.23.0',
-]
-
-cleanrl = [
-    'stable_baselines3==2.1.0',
-    'tensorboard==2.11.2',
-    'tyro==0.8.6',
+nuplan = [
+    "nuplan-devkitx>=0.1.0",
+    "hydra-core>=1.3",
+    "omegaconf>=2.3,<2.4",
+    "geopandas>=1.0",
+    "rasterio>=1.4",
+    "pyarrow>=18.0",
 ]
 
 [project.scripts]
 puffer = "pufferlib.pufferl:main"
 
 [project.urls]
-Homepage = "https://puffer.ai"
+Homepage = "https://github.com/OpenDriveX/behavior-benchX"
+Repository = "https://github.com/OpenDriveX/behavior-benchX"
+Issues = "https://github.com/OpenDriveX/behavior-benchX/issues"
+Upstream = "https://github.com/boschresearch/behavior-bench"
 
-[build-system]
-requires = ["setuptools", "wheel", "Cython", "numpy<2.0", "torch"]
-build-backend = "setuptools.build_meta"
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
 
 [tool.uv]
-no-build-isolation-package = ["torch"]
+no-build-isolation-package = ["torch", "behavior-benchx"]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+constraint-dependencies = [
+    "nvidia-cuda-runtime<13.3",
+    "omegaconf<2.4",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+
+[tool.scikit-build]
+cmake.version = ">=3.24"
+cmake.build-type = "Release"
+ninja.make-fallback = false
+wheel.packages = ["src/pufferlib"]
+wheel.exclude = ["**/__pycache__/**", "**/*.pyc"]
+editable.mode = "redirect"
+sdist.include = [
+    "CMakeLists.txt",
+    "csrc/**",
+    "src/pufferlib/**",
+    "LICENSE",
+    "README.md",
+]
+sdist.exclude = [
+    "data_utils/**",
+    "docs/**",
+    "weights/**",
+    "examples/**",
+    "scripts/**",
+    "experiments/**",
+    "benchmarks/**",
+]
+
+[tool.cibuildwheel]
+build = ["cp312-*", "cp313-*"]
+skip = ["*-musllinux_*", "*-win*", "*-manylinux_i686", "*-macosx_x86_64"]
+build-frontend = { name = "pip", args = ["--no-build-isolation"] }
+config-settings = { "cmake.build-type" = "Release" }
+before-build = "pip install --no-cache-dir torch>=2.15.0 numpy>=2.0 scikit-build-core>=0.10 ninja cmake"
+
+[tool.cibuildwheel.linux]
+archs = ["x86_64"]
+manylinux-x86_64-image = "manylinux_2_28"
+environment = { TORCH_CUDA_ARCH_LIST = "8.0;8.6;8.9;9.0" }
+repair-wheel-command = "auditwheel repair --exclude libtorch.so --exclude libtorch_cpu.so --exclude libtorch_cuda.so --exclude libtorch_python.so --exclude libc10.so --exclude libc10_cuda.so --exclude 'libcudart.so.*' --exclude 'libcublas.so.*' --exclude 'libcublasLt.so.*' --exclude 'libnvrtc.so.*' --exclude 'libcusparse.so.*' --exclude 'libcusolver.so.*' -w {dest_dir} {wheel}"
+
+[tool.cibuildwheel.macos]
+archs = ["arm64"]
+environment = { MACOSX_DEPLOYMENT_TARGET = "13.3" }
+repair-wheel-command = "delocate-wheel --require-archs {delocate_archs} -w {dest_dir} -v --exclude libtorch.dylib --exclude libtorch_cpu.dylib --exclude libtorch_python.dylib --exclude libc10.dylib --ignore-missing-dependencies {wheel}"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src"]
+include = [
+    "benchmarks/benchmark_behavior_benchx.py",
+    "data_utils/womd/tfrecord_reader.py",
+    "src/pufferlib/nuplan_integration/pdm/utils/pdm_enums.py",
+    "src/pufferlib/prediction/map_tokenizer.py",
+    "src/pufferlib/prediction/trajectory_tokenizer.py",
+    "src/pufferlib/prediction/smart/attention_layer.py",
+    "src/pufferlib/prediction/smart/fourier_embedding.py",
+    "src/pufferlib/prediction/smart/graph_data.py",
+    "src/pufferlib/prediction/smart/radius_ops.py",
+    "tests/test_behavior_benchx_equivalence.py",
+    "tests/test_drive_render.py",
+    "tests/test_import_performance.py",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["E501", "B905"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["pufferlib"]
+lines-after-imports = 2
+split-on-trailing-comma = false
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12

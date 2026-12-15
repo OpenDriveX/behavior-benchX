@@ -50,8 +50,8 @@ for split in "${SPLITS[@]}"; do
 
         sbatch \
           --job-name="$JOB_NAME" \
-          --output="/work/dlclarge1/distelza-data/puffer_exps/log/${JOB_NAME}_%j.out" \
-          --error="/work/dlclarge1/distelza-data/puffer_exps/log/${JOB_NAME}_%j.err" \
+          --output="${EXP_DIR:-./experiments}/log/${JOB_NAME}_%j.out" \
+          --error="${EXP_DIR:-./experiments}/log/${JOB_NAME}_%j.err" \
           "$SCRIPT_DIR/run_single_evaluation.sh" \
           "${args[@]}"
 

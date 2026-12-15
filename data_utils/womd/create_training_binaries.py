@@ -24,16 +24,12 @@ Usage:
 """
 import argparse
 import json
-import os
-import pickle
-import subprocess
 import sys
-import tempfile
-import time
-from pathlib import Path
 from multiprocessing import Pool, cpu_count
+from pathlib import Path
 
 from tqdm import tqdm
+
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -62,115 +58,48 @@ def _enrich_worker(args):
         with open(output_path, "w") as f:
             json.dump(data, f)
         return (True, bool(connectivity))
-    except Exception as e:
+    except (OSError, ValueError, TypeError) as e:
         return (False, str(e))
 
 
+def _tfrecord_worker(tf_path: str):
+    """Extract lane connectivity from a single TFRecord without TensorFlow."""
+    from data_utils.womd.tfrecord_reader import extract_connectivity_from_tfrecord
+
+    try:
+        return extract_connectivity_from_tfrecord(tf_path), None
+    except (OSError, EOFError, ValueError) as e:
+        return {}, f"{tf_path}: {e}"
+
+
 def extract_connectivity_parallel(tfrecord_dir, num_workers=80):
-    """Process all TFRecords in parallel via subprocesses."""
+    """Process all TFRecords in parallel using the pure-Python protobuf reader."""
     tfrecord_dir = Path(tfrecord_dir)
     tfrecord_files = sorted(f for f in tfrecord_dir.iterdir() if 'tfrecord' in f.name)
     if not tfrecord_files:
         print(f"  No TFRecord files found in {tfrecord_dir}")
         return {}
 
-    print(f"  Processing {len(tfrecord_files)} TFRecord files with {num_workers} workers...")
-
-    helper_script = Path(tempfile.mktemp(suffix='.py'))
-    helper_script.write_text('''
-import json, pickle, sys
-import tensorflow as tf
-from waymo_open_dataset.protos import scenario_pb2
-
-tf_paths = json.loads(sys.argv[1])
-result = {}
-for tf_path in tf_paths:
-    try:
-        ds = tf.data.TFRecordDataset(tf_path)
-        for raw in ds:
-            scenario = scenario_pb2.Scenario()
-            scenario.ParseFromString(raw.numpy())
-            sid = scenario.scenario_id
-            conn = {}
-            for mf in scenario.map_features:
-                if mf.HasField("lane"):
-                    conn[mf.id] = {
-                        "entry_lanes": list(mf.lane.entry_lanes),
-                        "exit_lanes": list(mf.lane.exit_lanes),
-                    }
-            if conn:
-                result[sid] = conn
-    except Exception as e:
-        print(f"WARN: {tf_path}: {e}", file=sys.stderr)
-
-with open(sys.argv[2], "wb") as f:
-    pickle.dump(result, f)
-print(f"Done: {len(tf_paths)} tfrecords -> {len(result)} scenarios")
-''')
-
-    batch_size = max(1, len(tfrecord_files) // num_workers)
-    batches = []
-    for i in range(0, len(tfrecord_files), batch_size):
-        batches.append([str(f) for f in tfrecord_files[i:i + batch_size]])
-
-    env = os.environ.copy()
-    env["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
-    env["CUDA_VISIBLE_DEVICES"] = ""
-    env["TF_CPP_MIN_LOG_LEVEL"] = "3"
-
-    processes = []
-    output_files = []
-    for i, batch in enumerate(batches):
-        out_file = tempfile.mktemp(suffix=f'_b{i}.pkl')
-        output_files.append(out_file)
-        p = subprocess.Popen(
-            [sys.executable, str(helper_script), json.dumps(batch), out_file],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-        )
-        processes.append(p)
-
-    print(f"  Launched {len(batches)} workers (~{batch_size} tfrecords each)")
+    workers = min(num_workers, len(tfrecord_files), cpu_count())
+    print(f"  Processing {len(tfrecord_files)} TFRecord files with {workers} workers...")
 
     connectivity_map = {}
-    total_scenarios = 0
     failed_workers = 0
-    pbar = tqdm(total=len(processes), desc="  TFRecord workers", unit="worker")
-    # Poll workers for completion instead of blocking sequentially
-    remaining = list(range(len(processes)))
-    done = set()
-    while remaining:
-        still_running = []
-        for i in remaining:
-            p = processes[i]
-            ret = p.poll()
-            if ret is None:
-                still_running.append(i)
-                continue
-            # Worker finished
-            out_file = output_files[i]
-            stdout, stderr = p.communicate()
-            if ret != 0:
-                err = stderr.decode().strip().split('\n')[-3:] if stderr else []
-                tqdm.write(f"    Worker {i} FAILED: {'; '.join(err)}")
+    with Pool(workers) as pool:
+        pbar = tqdm(
+            pool.imap_unordered(_tfrecord_worker, [str(f) for f in tfrecord_files]),
+            total=len(tfrecord_files),
+            desc="  TFRecord files",
+            unit="file",
+        )
+        for data, err in pbar:
+            if err is not None:
+                tqdm.write(f"    WARN: {err}")
                 failed_workers += 1
             else:
-                try:
-                    with open(out_file, 'rb') as f:
-                        data = pickle.load(f)
-                    connectivity_map.update(data)
-                    total_scenarios += len(data)
-                    os.unlink(out_file)
-                except Exception as e:
-                    tqdm.write(f"    Worker {i}: load error: {e}")
-            done.add(i)
-            pbar.update(1)
-            pbar.set_postfix(scenarios=total_scenarios, failed=failed_workers)
-        remaining = still_running
-        if remaining:
-            time.sleep(0.5)
-    pbar.close()
+                connectivity_map.update(data)
+            pbar.set_postfix(scenarios=len(connectivity_map), failed=failed_workers)
 
-    helper_script.unlink(missing_ok=True)
     print(f"  Total: {len(connectivity_map)} scenarios with connectivity")
     return connectivity_map
 
@@ -195,7 +124,7 @@ def process_split(split, tfrecord_root, json_root, enriched_root, output_root, w
     print(f"{'='*60}")
 
     if not json_files:
-        print(f"  SKIP: No JSON files found")
+        print("  SKIP: No JSON files found")
         return
 
     # Step 1: Extract connectivity
