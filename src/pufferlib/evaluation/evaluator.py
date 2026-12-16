@@ -752,6 +752,8 @@ class Evaluator:
                     ego_planner.batch_env.close()
                 if hasattr(ego_planner, 'pdm') and hasattr(ego_planner.pdm, 'batch_env'):
                     ego_planner.pdm.batch_env.close()
+            if other_planner is not None and hasattr(other_planner, 'close') and callable(other_planner.close):
+                other_planner.close()
             env.close()
 
             # Free GPU/PyTorch memory explicitly only when a neural/CUDA planner was used;
@@ -1612,8 +1614,9 @@ class Evaluator:
         def _stat(vals):
             if not vals:
                 return {"mean": 0, "std": 0, "min": 0, "max": 0}
-            a = np.array(vals)
-            return {"mean": float(a.mean()), "std": float(a.std()), "min": float(a.min()), "max": float(a.max())}
+            a = np.asarray(vals, dtype=np.float64)
+            std_val = float(a.std()) if np.all(np.isfinite(a)) else float("nan")
+            return {"mean": float(a.mean()), "std": std_val, "min": float(a.min()), "max": float(a.max())}
 
         return {
             "n": n,

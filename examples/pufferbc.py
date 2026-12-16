@@ -214,7 +214,8 @@ def preprocess(args):
     processed = 0
     errors = 0
 
-    with mp.Pool(num_workers) as pool:
+    pool = mp.Pool(num_workers)
+    try:
         for result in pool.imap_unordered(_worker_process_map, tasks, chunksize=16):
             processed += 1
             if result.startswith("error"):
@@ -225,6 +226,12 @@ def preprocess(args):
                 remaining = (len(tasks) - processed) / max(rate, 1e-6)
                 print(f"  {processed}/{len(tasks)} ({rate:.1f} maps/s, "
                       f"~{remaining/60:.0f}min remaining, {errors} errors)")
+        pool.close()
+        pool.join()
+    except BaseException:
+        pool.terminate()
+        pool.join()
+        raise
 
     elapsed = time.time() - t_start
     print(f"Done: {processed} processed, {errors} errors in {elapsed:.0f}s")

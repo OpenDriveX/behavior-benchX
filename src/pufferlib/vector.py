@@ -405,7 +405,10 @@ class Multiprocessing:
                 ),
             )
             p.start()
+            w_send_pipes[i].close()
+            w_recv_pipes[i].close()
             self.processes.append(p)
+        self._closed = False
 
         self.flag = RESET
         self.initialized = False
@@ -542,10 +545,39 @@ class Multiprocessing:
     def notify(self):
         self.buf["notify"][:] = True
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
     def close(self):
-        self.driver_env.close()
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            self.buf["semaphores"][:] = CLOSE
+        except Exception:
+            pass
         for p in self.processes:
-            p.terminate()
+            try:
+                p.join(timeout=5.0)
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=2.0)
+            except Exception:
+                pass
+            try:
+                p.close()
+            except Exception:
+                pass
+        for pipe in (*self.send_pipes, *self.recv_pipes):
+            try:
+                pipe.close()
+            except Exception:
+                pass
+        self.driver_env.close()
 
     def sync_get_observations(self, agent_ids, timeout=2.0):
         """

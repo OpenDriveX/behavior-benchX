@@ -108,13 +108,20 @@ def main():
     failed = 0
     errors = []
 
-    with Pool(args.num_workers) as pool:
+    pool = Pool(args.num_workers)
+    try:
         for idx, ok, err in tqdm(pool.imap_unordered(_convert_single, tasks), total=len(tasks)):
             if ok:
                 success += 1
             else:
                 failed += 1
                 errors.append((idx, err))
+        pool.close()
+        pool.join()
+    except BaseException:
+        pool.terminate()
+        pool.join()
+        raise
 
     print(f"\nDone: {success} success, {failed} failed out of {len(tasks)}")
     if errors[:10]:

@@ -500,6 +500,14 @@ class PDMPlanner(BasePlanner):
         )
 
 
+    def close(self):
+        """Release underlying DriveBatch C environments idempotently."""
+        batch_env = getattr(self, "batch_env", None)
+        if batch_env is not None:
+            self.batch_env = None
+            batch_env.close()
+
+
 class MultiAgentPDMPlanner(BasePlanner):
     """PDM traffic controller: wraps one PDMPlanner per traffic agent.
 
@@ -550,3 +558,8 @@ class MultiAgentPDMPlanner(BasePlanner):
 
     def plot(self, ax, state, axis_limits=None):
         pass
+
+    def close(self):
+        """Release all inner PDMPlanner DriveBatch C environments idempotently."""
+        for p in self._inner:
+            p.close()

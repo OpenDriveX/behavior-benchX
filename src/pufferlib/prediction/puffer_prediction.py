@@ -739,7 +739,8 @@ def warmup_cache(args):
             continue
 
         t0 = _time.time()
-        with Pool(num_workers) as pool:
+        pool = Pool(num_workers)
+        try:
             results = []
             for i, r in enumerate(pool.imap_unordered(_process_one, todo, chunksize=64)):
                 results.append(r)
@@ -749,6 +750,12 @@ def warmup_cache(args):
                     eta = (len(todo) - i - 1) / rate / 60
                     errs = sum(1 for x in results if str(x).startswith('err'))
                     print(f"  {i+1}/{len(todo)} ({rate:.0f}/s, ETA {eta:.0f}min, {errs} errors)")
+            pool.close()
+            pool.join()
+        except BaseException:
+            pool.terminate()
+            pool.join()
+            raise
 
         elapsed = _time.time() - t0
         errs = sum(1 for x in results if str(x).startswith('err'))

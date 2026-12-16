@@ -1032,11 +1032,18 @@ def process_all_maps(
         binary_path = binary_dir / binary_file
         tasks.append((i, map_path, binary_path, trajectory_length))
 
-    # Process maps in parallel with progress bar
-    with Pool(num_workers) as pool:
+    # Process maps in parallel with progress bar (explicit close+join prevents SIGTERM semaphore leaks)
+    pool = Pool(num_workers)
+    try:
         results = list(
             tqdm(pool.imap(_process_single_map, tasks), total=len(tasks), desc="Processing maps", unit="map")
         )
+        pool.close()
+        pool.join()
+    except BaseException:
+        pool.terminate()
+        pool.join()
+        raise
 
     # Collect statistics and renumber to fill gaps from failed conversions
     successful = sum(1 for _, _, success, _ in results if success)
