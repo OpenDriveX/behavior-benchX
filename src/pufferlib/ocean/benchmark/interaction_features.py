@@ -158,6 +158,34 @@ def compute_distance_to_nearest_object(
     if num_eval == 0:
         return center_x.new_empty((0, num_rollouts, num_steps))
 
+    # Fast exact C++ CPU kernel (zero 4D (E, N, R, T) tensor allocations, lazy trig)
+    if (
+        device.type == "cpu"
+        and center_x.dtype == torch.float32
+        and center_y.dtype == torch.float32
+        and length.dtype == torch.float32
+        and width.dtype == torch.float32
+        and heading.dtype == torch.float32
+        and 0.0 <= corner_rounding_factor < 1.0
+    ):
+        try:
+            import pufferlib._C  # noqa: F401
+
+            _wosac_dist_cpu = torch.ops.pufferlib.wosac_distance_to_nearest_object_cpu
+        except (ImportError, AttributeError):
+            _wosac_dist_cpu = None
+        if _wosac_dist_cpu is not None:
+            return _wosac_dist_cpu(
+                center_x,
+                center_y,
+                length,
+                width,
+                heading,
+                valid,
+                eval_indices,
+                float(corner_rounding_factor),
+            )
+
     # When corner_rounding_factor >= 1.0 (degenerate zero-width shrunk box) or < 0.0,
     # fall back to the exact full signed distance calculation to preserve exact parity
     # with compute_signed_distances(...).min(dim=1).values.
@@ -295,6 +323,33 @@ def compute_time_to_collision(
 
     eval_indices = torch.nonzero(evaluated_object_mask, as_tuple=False).squeeze(-1)
     num_eval = eval_indices.numel()
+
+    # Fast exact C++ CPU kernel (zero 4D (T, E, N, R) tensor allocations)
+    if (
+        center_x.device.type == "cpu"
+        and center_x.dtype == torch.float32
+        and center_y.dtype == torch.float32
+        and length.dtype == torch.float32
+        and width.dtype == torch.float32
+        and heading.dtype == torch.float32
+    ):
+        try:
+            import pufferlib._C  # noqa: F401
+
+            _wosac_ttc_cpu = torch.ops.pufferlib.wosac_time_to_collision_cpu
+        except (ImportError, AttributeError):
+            _wosac_ttc_cpu = None
+        if _wosac_ttc_cpu is not None:
+            return _wosac_ttc_cpu(
+                center_x,
+                center_y,
+                length,
+                width,
+                heading,
+                valid,
+                eval_indices,
+                float(seconds_per_step),
+            )
 
     # Compute linear speed directly on GPU via exact central difference (zero CPU roundtrip)
     dx_cd = (center_x[..., 2:] - center_x[..., :-2]) * 0.5

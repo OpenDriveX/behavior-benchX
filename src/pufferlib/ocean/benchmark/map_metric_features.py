@@ -83,6 +83,27 @@ def prepare_road_edge_segments(
     is_convex_before = cross_product_2d(start_to_end[prior_idx], start_to_end) > 0.0
     is_convex_after = cross_product_2d(start_to_end, start_to_end[next_idx]) > 0.0
 
+    bvh_handle = -1
+    if device.type == "cpu" and xy_starts.dtype == torch.float32:
+        try:
+            import pufferlib._C  # noqa: F401
+
+            bvh_handle = int(
+                torch.ops.pufferlib.prepare_road_edge_bvh_cpu(
+                    xy_starts,
+                    start_to_end,
+                    dot_se_se,
+                    prior_idx,
+                    next_idx,
+                    is_prior_valid,
+                    is_next_valid,
+                    is_convex_before,
+                    is_convex_after,
+                )
+            )
+        except (ImportError, AttributeError):
+            bvh_handle = -1
+
     return {
         "empty": False,
         "xy_starts": xy_starts,
@@ -94,6 +115,7 @@ def prepare_road_edge_segments(
         "is_next_valid": is_next_valid,
         "is_convex_before": is_convex_before,
         "is_convex_after": is_convex_after,
+        "_bvh_handle": bvh_handle,
     }
 
 
@@ -216,11 +238,71 @@ def compute_distance_to_road_edge_precomputed(
 ) -> torch.Tensor:
     """Compute signed distances to road edges for arbitrary leading shape (..., num_steps)."""
     lead_shape = center_x.shape
-    if length.ndim < center_x.ndim:
+    if segs.get("empty", False):
+        return torch.where(
+            valid,
+            center_x.new_full((), EXTREMELY_LARGE_DISTANCE),
+            center_x.new_full((), -EXTREMELY_LARGE_DISTANCE),
+        )
+
+    # Fused exact C++ CPU path: cached BVH handle + temporal warm-seeding + skips invalid frames
+    if (
+        center_x.device.type == "cpu"
+        and center_x.dtype == torch.float32
+        and center_y.dtype == torch.float32
+        and length.dtype == torch.float32
+        and width.dtype == torch.float32
+        and heading.dtype == torch.float32
+        and segs["xy_starts"].dtype == torch.float32
+        and len(lead_shape) >= 1
+    ):
+        try:
+            import pufferlib._C  # noqa: F401
+
+            _wosac_map_cpu = torch.ops.pufferlib.wosac_distance_to_road_edge_cpu
+        except (ImportError, AttributeError):
+            _wosac_map_cpu = None
+        if _wosac_map_cpu is not None:
+            len_arg = length
+            wid_arg = width
+            if len_arg.shape != lead_shape:
+                while len_arg.ndim < len(lead_shape) - 1:
+                    len_arg = len_arg.unsqueeze(-1)
+                if len_arg.ndim == len(lead_shape) - 1:
+                    len_arg = len_arg.expand(lead_shape[:-1])
+                else:
+                    len_arg = len_arg.expand(lead_shape)
+            if wid_arg.shape != lead_shape:
+                while wid_arg.ndim < len(lead_shape) - 1:
+                    wid_arg = wid_arg.unsqueeze(-1)
+                if wid_arg.ndim == len(lead_shape) - 1:
+                    wid_arg = wid_arg.expand(lead_shape[:-1])
+                else:
+                    wid_arg = wid_arg.expand(lead_shape)
+            return _wosac_map_cpu(
+                center_x,
+                center_y,
+                len_arg,
+                wid_arg,
+                heading,
+                valid,
+                segs["xy_starts"],
+                segs["start_to_end"],
+                segs["dot_se_se"],
+                segs["prior_idx"],
+                segs["next_idx"],
+                segs["is_prior_valid"],
+                segs["is_next_valid"],
+                segs["is_convex_before"],
+                segs["is_convex_after"],
+                int(segs.get("_bvh_handle", -1)),
+            )
+
+    if length.shape != lead_shape:
         while length.ndim < center_x.ndim:
             length = length.unsqueeze(-1)
         length = length.expand(lead_shape)
-    if width.ndim < center_x.ndim:
+    if width.shape != lead_shape:
         while width.ndim < center_x.ndim:
             width = width.unsqueeze(-1)
         width = width.expand(lead_shape)
