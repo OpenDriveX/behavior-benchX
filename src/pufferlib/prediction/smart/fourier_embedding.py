@@ -75,6 +75,27 @@ class FourierEmbedding(nn.Module):
         self._eval_packed_refs = None
         return super()._apply(fn, recurse=recurse)
 
+    def _pack_eval_weights_fresh(self):
+        with torch.no_grad():
+            freq_2pi = (self.freqs.weight * (2.0 * math.pi)).contiguous()
+            ln_eps = self.mlps[0][1].eps
+            if self.input_dim == 1:
+                m = self.mlps[0]
+                w0 = m[0].weight.transpose(0, 1).unsqueeze(0).contiguous()
+                b0 = m[0].bias.unsqueeze(0).unsqueeze(1).contiguous()
+                ln_w = m[1].weight.unsqueeze(0).unsqueeze(1).contiguous()
+                ln_b = m[1].bias.unsqueeze(0).unsqueeze(1).contiguous()
+                w1 = m[3].weight.transpose(0, 1).unsqueeze(0).contiguous()
+                b1_sum = m[3].bias.contiguous()
+            else:
+                w0 = torch.stack([m[0].weight.transpose(0, 1) for m in self.mlps], dim=0).contiguous()
+                b0 = torch.stack([m[0].bias for m in self.mlps], dim=0).unsqueeze(1).contiguous()
+                ln_w = torch.stack([m[1].weight for m in self.mlps], dim=0).unsqueeze(1).contiguous()
+                ln_b = torch.stack([m[1].bias for m in self.mlps], dim=0).unsqueeze(1).contiguous()
+                w1 = torch.stack([m[3].weight.transpose(0, 1) for m in self.mlps], dim=0).contiguous()
+                b1_sum = torch.stack([m[3].bias for m in self.mlps], dim=0).sum(dim=0).contiguous()
+        return (freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum)
+
     def _get_eval_packed(self):
         refs = [self.freqs.weight]
         for m in self.mlps:
@@ -83,16 +104,8 @@ class FourierEmbedding(nn.Module):
         key = tuple((id(t), t.data_ptr(), t.device, t.dtype, t._version) for t in refs_t)
         if self._eval_packed is not None and self._eval_packed_key == key:
             return self._eval_packed
-        with torch.no_grad():
-            freq_2pi = (self.freqs.weight * (2.0 * math.pi)).contiguous()
-            w0 = torch.stack([m[0].weight.transpose(0, 1) for m in self.mlps], dim=0).contiguous()  # (D, 2F+1, H)
-            b0 = torch.stack([m[0].bias for m in self.mlps], dim=0).unsqueeze(1).contiguous()       # (D, 1, H)
-            ln_w = torch.stack([m[1].weight for m in self.mlps], dim=0).unsqueeze(1).contiguous()   # (D, 1, H)
-            ln_b = torch.stack([m[1].bias for m in self.mlps], dim=0).unsqueeze(1).contiguous()     # (D, 1, H)
-            ln_eps = self.mlps[0][1].eps
-            w1 = torch.stack([m[3].weight.transpose(0, 1) for m in self.mlps], dim=0).contiguous()  # (D, H, H)
-            b1_sum = torch.stack([m[3].bias for m in self.mlps], dim=0).sum(dim=0).contiguous()     # (H,)
-        self._eval_packed = (freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum)
+        packed = self._pack_eval_weights_fresh()
+        self._eval_packed = packed
         self._eval_packed_key = key
         self._eval_packed_refs = refs_t
         return self._eval_packed
@@ -111,7 +124,10 @@ class FourierEmbedding(nn.Module):
             if continuous_inputs.shape[0] == 0:
                 return continuous_inputs.new_empty((0, self.hidden_dim))
             if not self.training and not torch.is_grad_enabled() and self.input_dim >= 1:
-                freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = self._get_eval_packed()
+                if continuous_inputs.device.type == "cpu" or self.input_dim == 1:
+                    freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = self._pack_eval_weights_fresh()
+                else:
+                    freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = self._get_eval_packed()
                 if (
                     categorical_embs is None
                     and continuous_inputs.dtype == torch.float32

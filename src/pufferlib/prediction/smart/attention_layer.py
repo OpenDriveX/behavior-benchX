@@ -71,46 +71,26 @@ class AttentionLayer(nn.Module):
         self._eval_weights_key = None
         self._eval_weights_cache = None
         self._eval_weights_refs = None
-        self._cpu_r_key = None
-        self._cpu_r_cache = None
-        self._cpu_r_refs = None
 
     def _apply(self, fn, recurse=True):
         self._eval_weights_key = None
         self._eval_weights_cache = None
         self._eval_weights_refs = None
-        self._cpu_r_key = None
-        self._cpu_r_cache = None
-        self._cpu_r_refs = None
         return super()._apply(fn, recurse=recurse)
 
     def _pack_cpu_r_weights(self):
-        """Pack and cache contiguous (pr_w, pr_b, w_krvr_t, b_krvr) for CPU eval fused edge attention."""
-        refs = (
-            self.attn_prenorm_r.weight,
-            self.attn_prenorm_r.bias,
-            self.to_k_r.weight,
-            self.to_v_r.weight,
-            self.to_v_r.bias,
-        )
-        key = tuple((id(t), t.data_ptr(), t.device, t.dtype, t._version) for t in refs)
-        if self._cpu_r_cache is not None and self._cpu_r_key == key:
-            return self._cpu_r_cache
+        """Pack contiguous (pr_w, pr_b, w_krvr_t, b_krvr) on demand for CPU eval fused edge attention."""
         with torch.no_grad():
             hd = self.num_heads * self.head_dim
             zeros_hd = self.to_v_r.bias.new_zeros((hd,))
             w_krvr_t = torch.cat((self.to_k_r.weight, self.to_v_r.weight), dim=0).transpose(0, 1).contiguous()
             b_krvr = torch.cat((zeros_hd, self.to_v_r.bias), dim=0).contiguous()
-            packed = (
+            return (
                 self.attn_prenorm_r.weight.contiguous(),
                 self.attn_prenorm_r.bias.contiguous(),
                 w_krvr_t,
                 b_krvr,
             )
-        self._cpu_r_key = key
-        self._cpu_r_cache = packed
-        self._cpu_r_refs = refs
-        return packed
 
     def pack_eval_weights(self):
         """Pack and cache contiguous fused weights for C++/CUDA eval kernels."""

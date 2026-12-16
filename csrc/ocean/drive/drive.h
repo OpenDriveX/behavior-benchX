@@ -2595,6 +2595,17 @@ static inline long _stat_mtime_nsec(const struct stat *st) {
 #endif
 }
 
+static inline long _stat_ctime_nsec(const struct stat *st) {
+#if defined(__APPLE__)
+    return (long)st->st_ctimespec.tv_nsec;
+#elif defined(__USE_XOPEN2K8) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) || defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE)
+    return (long)st->st_ctim.tv_nsec;
+#else
+    (void)st;
+    return 0L;
+#endif
+}
+
 static inline uint64_t _fnv1a_64(const unsigned char *data, size_t n) {
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < n; i++) {
@@ -3075,6 +3086,8 @@ typedef struct MapCacheSlot {
     off_t fsize;
     time_t mtime;
     long mtime_nsec;
+    time_t ctime;
+    long ctime_nsec;
     uint64_t content_hash;
     int racy_mtime;
     uint64_t lru_tick;
@@ -3090,6 +3103,7 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
     struct stat st;
     if (stat(filename, &st) != 0) return NULL;
     long mtime_nsec = _stat_mtime_nsec(&st);
+    long ctime_nsec = _stat_ctime_nsec(&st);
     uint64_t p_hash = _fnv1a_64((const unsigned char *)filename, strlen(filename));
 
     int racy_cand = -1;
@@ -3104,6 +3118,8 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
             g_map_cache[i].fsize == st.st_size &&
             g_map_cache[i].mtime == st.st_mtime &&
             g_map_cache[i].mtime_nsec == mtime_nsec &&
+            g_map_cache[i].ctime == st.st_ctime &&
+            g_map_cache[i].ctime_nsec == ctime_nsec &&
             strcmp(g_map_cache[i].path, filename) == 0) {
             if (!g_map_cache[i].racy_mtime) {
                 g_map_cache[i].lru_tick = ++g_map_cache_clock;
@@ -3118,8 +3134,8 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
     }
     pthread_mutex_unlock(&g_map_cache_mutex);
 
-    // For files cached within 1 second of their mtime, Linux coarse-timer ticks (~1-4 ms)
-    // can produce identical (dev, ino, size, mtime, mtime_nsec) on in-place overwrites.
+    // For files cached within 1 second of their mtime/ctime, Linux coarse-timer ticks (~1-4 ms)
+    // can produce identical stat metadata on in-place overwrites (including utime rollbacks).
     // Verify content hash outside the lock only for those recently-modified files.
     if (racy_cand >= 0 && st.st_size > 0) {
         uint64_t cur_hash = 0;
@@ -3133,9 +3149,12 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
                 g_map_cache[racy_cand].fsize == st.st_size &&
                 g_map_cache[racy_cand].mtime == st.st_mtime &&
                 g_map_cache[racy_cand].mtime_nsec == mtime_nsec &&
+                g_map_cache[racy_cand].ctime == st.st_ctime &&
+                g_map_cache[racy_cand].ctime_nsec == ctime_nsec &&
                 g_map_cache[racy_cand].content_hash == cur_hash &&
                 strcmp(g_map_cache[racy_cand].path, filename) == 0) {
-                if ((long long)now_sec - (long long)st.st_mtime > 1) {
+                if ((long long)now_sec - (long long)st.st_mtime > 1 &&
+                    (long long)now_sec - (long long)st.st_ctime > 1) {
                     g_map_cache[racy_cand].racy_mtime = 0;
                 }
                 g_map_cache[racy_cand].lru_tick = ++g_map_cache_clock;
@@ -3152,16 +3171,19 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
         built_st = st;
     }
     long built_mtime_nsec = _stat_mtime_nsec(&built_st);
+    long built_ctime_nsec = _stat_ctime_nsec(&built_st);
     time_t pre_sec = time(NULL);
     long long pre_dt = (long long)pre_sec - (long long)built_st.st_mtime;
-    int need_hash = (pre_dt >= -2 && pre_dt <= 2) ? 1 : 0;
+    long long pre_cdt = (long long)pre_sec - (long long)built_st.st_ctime;
+    int need_hash = ((pre_dt >= -2 && pre_dt <= 2) || (pre_cdt >= -2 && pre_cdt <= 2)) ? 1 : 0;
     uint64_t built_hash = 0;
     MapAsset *built = _map_asset_build_ex(filename, need_hash ? &built_hash : NULL);
     if (!built) return NULL;
 
     time_t now_sec = time(NULL);
     long long dt_sec = (long long)now_sec - (long long)built_st.st_mtime;
-    int built_racy = (need_hash && dt_sec >= -1 && dt_sec <= 1) ? 1 : 0;
+    long long cdt_sec = (long long)now_sec - (long long)built_st.st_ctime;
+    int built_racy = (need_hash && ((dt_sec >= -1 && dt_sec <= 1) || (cdt_sec >= -1 && cdt_sec <= 1))) ? 1 : 0;
 
     pthread_mutex_lock(&g_map_cache_mutex);
     // Double-check if another thread inserted the exact same version while building;
@@ -3180,6 +3202,8 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
                     g_map_cache[i].fsize == built_st.st_size &&
                     g_map_cache[i].mtime == built_st.st_mtime &&
                     g_map_cache[i].mtime_nsec == built_mtime_nsec &&
+                    g_map_cache[i].ctime == built_st.st_ctime &&
+                    g_map_cache[i].ctime_nsec == built_ctime_nsec &&
                     hash_ok) {
                     g_map_cache[i].lru_tick = ++g_map_cache_clock;
                     MapAsset *hit = map_asset_retain(g_map_cache[i].asset);
@@ -3211,6 +3235,8 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
         g_map_cache[victim].fsize = built_st.st_size;
         g_map_cache[victim].mtime = built_st.st_mtime;
         g_map_cache[victim].mtime_nsec = built_mtime_nsec;
+        g_map_cache[victim].ctime = built_st.st_ctime;
+        g_map_cache[victim].ctime_nsec = built_ctime_nsec;
         g_map_cache[victim].content_hash = built_hash;
         g_map_cache[victim].racy_mtime = built_racy;
         g_map_cache[victim].lru_tick = ++g_map_cache_clock;
@@ -5409,7 +5435,7 @@ static float find_lead_on_route_ex(Drive* env, int agent_idx,
     float r1 = sqrtf(hl1 * hl1 + hw1 * hw1);
 
     typedef struct NearbyActor {
-        float x, y, hl, hw, c, s, vx, vy, mr, mr2;
+        float x, y, hl, hw, c, s, vx, vy, mr2;
     } NearbyActor;
     NearbyActor nearby[MAX_AGENTS];
     int n_nearby = 0;
@@ -5433,7 +5459,6 @@ static float find_lead_on_route_ex(Drive* env, int agent_idx,
             na->s = pa->s;
             na->vx = pa->vx;
             na->vy = pa->vy;
-            na->mr = mr;
             float mr2 = mr * mr;
             na->mr2 = (mr2 > 400.0f) ? 400.0f : mr2;
         }
@@ -5467,7 +5492,6 @@ static float find_lead_on_route_ex(Drive* env, int agent_idx,
             na->s = o->heading_y;
             na->vx = o->vx;
             na->vy = o->vy;
-            na->mr = mr;
             float mr2 = mr * mr;
             na->mr2 = (mr2 > 400.0f) ? 400.0f : mr2;
         }

@@ -224,34 +224,56 @@ def _worker_process(
 
     semaphores = np.ndarray(num_workers, dtype=np.uint8, buffer=shm["semaphores"])
     notify = np.ndarray(num_workers, dtype=bool, buffer=shm["notify"])
+    stop = np.ndarray(num_workers, dtype=bool, buffer=shm["stop"])
     start = time.time()
-    while True:
-        if notify[worker_idx]:
-            envs.notify()
-            notify[worker_idx] = False
+    try:
+        while True:
+            if stop[worker_idx]:
+                break
+            if notify[worker_idx]:
+                envs.notify()
+                notify[worker_idx] = False
 
-        sem = semaphores[worker_idx]
-        if sem >= MAIN:
-            if time.time() - start > 0.5:
-                time.sleep(0.01)
-            continue
+            sem = semaphores[worker_idx]
+            if sem >= MAIN:
+                if time.time() - start > 0.5:
+                    time.sleep(0.01)
+                continue
 
-        start = time.time()
-        if sem == RESET:
-            seed = recv_pipe.recv()
-            _, infos = envs.reset(seed=seed)
-        elif sem == STEP:
-            _, _, _, _, infos = envs.step(atn_arr)
-        elif sem == CLOSE:
+            start = time.time()
+            if sem == RESET:
+                try:
+                    seed = recv_pipe.recv()
+                except (EOFError, OSError):
+                    break
+                _, infos = envs.reset(seed=seed)
+            elif sem == STEP:
+                _, _, _, _, infos = envs.step(atn_arr)
+            elif sem == CLOSE:
+                break
+
+            if stop[worker_idx]:
+                break
+
+            if infos:
+                semaphores[worker_idx] = INFO
+                try:
+                    send_pipe.send(infos)
+                except (BrokenPipeError, OSError):
+                    if stop[worker_idx]:
+                        break
+                    raise
+            else:
+                semaphores[worker_idx] = MAIN
+    finally:
+        try:
             envs.close()
-            send_pipe.send(None)
-            break
-
-        if infos:
-            semaphores[worker_idx] = INFO
-            send_pipe.send(infos)
-        else:
-            semaphores[worker_idx] = MAIN
+        finally:
+            for pipe in (send_pipe, recv_pipe):
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
 
 class Multiprocessing:
@@ -356,6 +378,7 @@ class Multiprocessing:
             masks=RawArray("b", num_agents),
             semaphores=RawArray("c", num_workers),
             notify=RawArray("b", num_workers),
+            stop=RawArray("b", num_workers),
         )
         shape = (num_workers, agents_per_worker)
         self.obs_batch_shape = (self.agents_per_batch, *obs_shape)
@@ -369,8 +392,10 @@ class Multiprocessing:
             masks=np.ndarray(shape, dtype=bool, buffer=self.shm["masks"]),
             semaphores=np.ndarray(num_workers, dtype=np.uint8, buffer=self.shm["semaphores"]),
             notify=np.ndarray(num_workers, dtype=bool, buffer=self.shm["notify"]),
+            stop=np.ndarray(num_workers, dtype=bool, buffer=self.shm["stop"]),
         )
         self.buf["semaphores"][:] = MAIN
+        self.buf["stop"][:] = False
 
         from multiprocessing import Pipe, Process
 
@@ -557,12 +582,20 @@ class Multiprocessing:
             return
         self._closed = True
         try:
+            self.buf["stop"][:] = True
             self.buf["semaphores"][:] = CLOSE
         except Exception:
             pass
+        for pipe in self.send_pipes:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+        deadline = time.monotonic() + 5.0
         for p in self.processes:
             try:
-                p.join(timeout=5.0)
+                rem = max(0.0, deadline - time.monotonic())
+                p.join(timeout=rem)
                 if p.is_alive():
                     p.terminate()
                     p.join(timeout=2.0)
@@ -572,7 +605,7 @@ class Multiprocessing:
                 p.close()
             except Exception:
                 pass
-        for pipe in (*self.send_pipes, *self.recv_pipes):
+        for pipe in self.recv_pipes:
             try:
                 pipe.close()
             except Exception:

@@ -999,14 +999,23 @@ BBX_TARGET_AVX512 static int64_t motion_scan_avx512(
         const MotionKdTree& tree,
         double best_d, int64_t best_k) {
     const int64_t K = tree.K;
-    const double qmax = std::max(
+    const bool q_finite = std::isfinite(qx0) && std::isfinite(qy0) &&
+                          std::isfinite(qx1) && std::isfinite(qy1) &&
+                          std::isfinite(qx2) && std::isfinite(qy2) &&
+                          std::isfinite(qx3) && std::isfinite(qy3);
+    const double qmax = q_finite ? std::max(
         std::max(std::max(std::fabs(qx0), std::fabs(qy0)), std::max(std::fabs(qx1), std::fabs(qy1))),
-        std::max(std::max(std::fabs(qx2), std::fabs(qy2)), std::max(std::fabs(qx3), std::fabs(qy3))));
-    if (std::isfinite(qmax) && qmax < 1e4 && tree.max_abs_coord < 1e4 && K > 0) {
+        std::max(std::max(std::fabs(qx2), std::fabs(qy2)), std::max(std::fabs(qx3), std::fabs(qy3))))
+        : std::numeric_limits<double>::infinity();
+    if (q_finite && qmax < 1e4 && tree.max_abs_coord < 1e4 && K > 0) {
         if (!std::isfinite(best_d)) {
             best_d = motion_exact_dist_k(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree, 0);
             best_k = 0;
         }
+        const double coord_scale = (qmax > tree.max_abs_coord) ? qmax : tree.max_abs_coord;
+        // Upper bound on 4-corner float32 input+sub rounding is 8*sqrt(2)*2^-23*M (~1.35e-6*M);
+        // scale additive margin generously (>20x worst-case ULP error) so no true minimum is pruned.
+        const double abs_eps = 3.2e-5 * coord_scale + 1e-3;
         const float* x0f = tree.soa_x0_f.data(); const float* y0f = tree.soa_y0_f.data();
         const float* x1f = tree.soa_x1_f.data(); const float* y1f = tree.soa_y1_f.data();
         const float* x2f = tree.soa_x2_f.data(); const float* y2f = tree.soa_y2_f.data();
@@ -1020,7 +1029,7 @@ BBX_TARGET_AVX512 static int64_t motion_scan_avx512(
         const __m512 vqx3 = _mm512_set1_ps(static_cast<float>(qx3));
         const __m512 vqy3 = _mm512_set1_ps(static_cast<float>(qy3));
         const __m512 vmin_s = _mm512_set1_ps(1e-30f);
-        __m512 vthresh = _mm512_set1_ps(static_cast<float>(best_d * 1.002 + 1e-3));
+        __m512 vthresh = _mm512_set1_ps(static_cast<float>(best_d * 1.002 + abs_eps));
 
         for (int64_t k = 0; k < K; k += 16) {
             const __m512 dx0 = _mm512_sub_ps(vqx0, _mm512_loadu_ps(x0f + k));
@@ -1053,7 +1062,7 @@ BBX_TARGET_AVX512 static int64_t motion_scan_avx512(
                 if (d < best_d || (d == best_d && idx < best_k)) {
                     best_d = d;
                     best_k = idx;
-                    vthresh = _mm512_set1_ps(static_cast<float>(best_d * 1.002 + 1e-3));
+                    vthresh = _mm512_set1_ps(static_cast<float>(best_d * 1.002 + abs_eps));
                 }
             }
         }
@@ -1111,14 +1120,21 @@ BBX_TARGET_AVX2 static int64_t motion_scan_avx2(
         const MotionKdTree& tree,
         double best_d, int64_t best_k) {
     const int64_t K = tree.K;
-    const double qmax = std::max(
+    const bool q_finite = std::isfinite(qx0) && std::isfinite(qy0) &&
+                          std::isfinite(qx1) && std::isfinite(qy1) &&
+                          std::isfinite(qx2) && std::isfinite(qy2) &&
+                          std::isfinite(qx3) && std::isfinite(qy3);
+    const double qmax = q_finite ? std::max(
         std::max(std::max(std::fabs(qx0), std::fabs(qy0)), std::max(std::fabs(qx1), std::fabs(qy1))),
-        std::max(std::max(std::fabs(qx2), std::fabs(qy2)), std::max(std::fabs(qx3), std::fabs(qy3))));
-    if (std::isfinite(qmax) && qmax < 1e4 && tree.max_abs_coord < 1e4 && K > 0) {
+        std::max(std::max(std::fabs(qx2), std::fabs(qy2)), std::max(std::fabs(qx3), std::fabs(qy3))))
+        : std::numeric_limits<double>::infinity();
+    if (q_finite && qmax < 1e4 && tree.max_abs_coord < 1e4 && K > 0) {
         if (!std::isfinite(best_d)) {
             best_d = motion_exact_dist_k(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree, 0);
             best_k = 0;
         }
+        const double coord_scale = (qmax > tree.max_abs_coord) ? qmax : tree.max_abs_coord;
+        const double abs_eps = 3.2e-5 * coord_scale + 1e-3;
         const float* x0f = tree.soa_x0_f.data(); const float* y0f = tree.soa_y0_f.data();
         const float* x1f = tree.soa_x1_f.data(); const float* y1f = tree.soa_y1_f.data();
         const float* x2f = tree.soa_x2_f.data(); const float* y2f = tree.soa_y2_f.data();
@@ -1132,7 +1148,7 @@ BBX_TARGET_AVX2 static int64_t motion_scan_avx2(
         const __m256 vqx3 = _mm256_set1_ps(static_cast<float>(qx3));
         const __m256 vqy3 = _mm256_set1_ps(static_cast<float>(qy3));
         const __m256 vmin_s = _mm256_set1_ps(1e-30f);
-        __m256 vthresh = _mm256_set1_ps(static_cast<float>(best_d * 1.004 + 1e-3));
+        __m256 vthresh = _mm256_set1_ps(static_cast<float>(best_d * 1.004 + abs_eps));
 
         for (int64_t k = 0; k < K; k += 8) {
             const __m256 dx0 = _mm256_sub_ps(vqx0, _mm256_loadu_ps(x0f + k));
@@ -1165,7 +1181,7 @@ BBX_TARGET_AVX2 static int64_t motion_scan_avx2(
                 if (d < best_d || (d == best_d && idx < best_k)) {
                     best_d = d;
                     best_k = idx;
-                    vthresh = _mm256_set1_ps(static_cast<float>(best_d * 1.004 + 1e-3));
+                    vthresh = _mm256_set1_ps(static_cast<float>(best_d * 1.004 + abs_eps));
                 }
             }
         }
@@ -2212,7 +2228,28 @@ int64_t prepare_road_edge_bvh_cpu(
     auto nv_c = is_next_valid.contiguous();
     auto cb_c = is_convex_before.contiguous();
     auto ca_c = is_convex_after.contiguous();
+
+    TORCH_CHECK(xys_s.scalar_type() == torch::kFloat32 && ste_c.scalar_type() == torch::kFloat32 &&
+                dot_c.scalar_type() == torch::kFloat32,
+                "xy_starts, start_to_end, dot_se_se must be float32");
+    TORCH_CHECK(p_idx_c.scalar_type() == torch::kInt64 && n_idx_c.scalar_type() == torch::kInt64,
+                "prior_idx and next_idx must be int64");
+    TORCH_CHECK(pv_c.scalar_type() == torch::kBool && nv_c.scalar_type() == torch::kBool &&
+                cb_c.scalar_type() == torch::kBool && ca_c.scalar_type() == torch::kBool,
+                "validity and convexity masks must be bool");
+    TORCH_CHECK(xys_s.dim() == 2 && xys_s.size(1) == 2, "xy_starts must have shape (S, 2)");
     const int64_t S = xys_s.size(0);
+    TORCH_CHECK(ste_c.dim() == 2 && ste_c.size(0) == S && ste_c.size(1) == 2,
+                "start_to_end must have shape (S, 2)");
+    TORCH_CHECK(dot_c.dim() == 1 && dot_c.size(0) == S, "dot_se_se must have shape (S,)");
+    TORCH_CHECK(p_idx_c.dim() == 1 && p_idx_c.size(0) == S &&
+                n_idx_c.dim() == 1 && n_idx_c.size(0) == S,
+                "prior_idx and next_idx must have shape (S,)");
+    TORCH_CHECK(pv_c.dim() == 1 && pv_c.size(0) == S &&
+                nv_c.dim() == 1 && nv_c.size(0) == S &&
+                cb_c.dim() == 1 && cb_c.size(0) == S &&
+                ca_c.dim() == 1 && ca_c.size(0) == S,
+                "segment masks must have shape (S,)");
     if (S == 0) return -1;
     auto bvh = get_or_build_seg_bvh(
         xys_s.data_ptr<float>(), ste_c.data_ptr<float>(), dot_c.data_ptr<float>(),
@@ -2318,6 +2355,19 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_road_edge_cpu(
         torch::Tensor is_convex_before,
         torch::Tensor is_convex_after,
         int64_t bvh_handle) {
+    TORCH_CHECK(center_x.device().is_cpu() && center_y.device().is_cpu() &&
+                length.device().is_cpu() && width.device().is_cpu() &&
+                heading.device().is_cpu() && valid.device().is_cpu() &&
+                xy_starts.device().is_cpu() && start_to_end.device().is_cpu() &&
+                dot_se_se.device().is_cpu() && prior_idx.device().is_cpu() &&
+                next_idx.device().is_cpu() && is_prior_valid.device().is_cpu() &&
+                is_next_valid.device().is_cpu() && is_convex_before.device().is_cpu() &&
+                is_convex_after.device().is_cpu(),
+                "wosac_distance_to_road_edge_cpu expects CPU tensors");
+    TORCH_CHECK(center_x.scalar_type() == torch::kFloat32 && center_y.scalar_type() == torch::kFloat32 &&
+                length.scalar_type() == torch::kFloat32 && width.scalar_type() == torch::kFloat32 &&
+                heading.scalar_type() == torch::kFloat32,
+                "wosac_distance_to_road_edge_cpu expects float32 box tensors");
     auto cx_c = center_x.contiguous();
     auto cy_c = center_y.contiguous();
     auto h_c = heading.contiguous();
@@ -2325,6 +2375,7 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_road_edge_cpu(
     auto out = torch::empty_like(cx_c);
     const int64_t total = cx_c.numel();
     if (total == 0) return out;
+    TORCH_CHECK(xy_starts.dim() == 2 && xy_starts.size(1) == 2, "xy_starts must have shape (S, 2)");
     const int64_t S = xy_starts.size(0);
     if (S == 0) {
         const bool* vp = v_c.data_ptr<bool>();
@@ -2344,6 +2395,23 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_road_edge_cpu(
         auto nv_c = is_next_valid.contiguous();
         auto cb_c = is_convex_before.contiguous();
         auto ca_c = is_convex_after.contiguous();
+        TORCH_CHECK(xys_s.scalar_type() == torch::kFloat32 && ste_c.scalar_type() == torch::kFloat32 &&
+                    dot_c.scalar_type() == torch::kFloat32,
+                    "xy_starts, start_to_end, dot_se_se must be float32");
+        TORCH_CHECK(p_idx_c.scalar_type() == torch::kInt64 && n_idx_c.scalar_type() == torch::kInt64,
+                    "prior_idx and next_idx must be int64");
+        TORCH_CHECK(pv_c.scalar_type() == torch::kBool && nv_c.scalar_type() == torch::kBool &&
+                    cb_c.scalar_type() == torch::kBool && ca_c.scalar_type() == torch::kBool,
+                    "validity and convexity masks must be bool");
+        TORCH_CHECK(ste_c.dim() == 2 && ste_c.size(0) == S && ste_c.size(1) == 2 &&
+                    dot_c.dim() == 1 && dot_c.size(0) == S &&
+                    p_idx_c.dim() == 1 && p_idx_c.size(0) == S &&
+                    n_idx_c.dim() == 1 && n_idx_c.size(0) == S &&
+                    pv_c.dim() == 1 && pv_c.size(0) == S &&
+                    nv_c.dim() == 1 && nv_c.size(0) == S &&
+                    cb_c.dim() == 1 && cb_c.size(0) == S &&
+                    ca_c.dim() == 1 && ca_c.size(0) == S,
+                    "segment tensors shape mismatch");
         bvh = get_or_build_seg_bvh(
             xys_s.data_ptr<float>(), ste_c.data_ptr<float>(), dot_c.data_ptr<float>(),
             p_idx_c.data_ptr<int64_t>(), n_idx_c.data_ptr<int64_t>(),
@@ -2530,6 +2598,18 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_nearest_object_cpu(
         torch::Tensor valid,
         torch::Tensor eval_indices,
         double corner_rounding_factor) {
+    TORCH_CHECK(center_x.device().is_cpu() && center_y.device().is_cpu() &&
+                length.device().is_cpu() && width.device().is_cpu() &&
+                heading.device().is_cpu() && valid.device().is_cpu() &&
+                eval_indices.device().is_cpu(),
+                "wosac_distance_to_nearest_object_cpu expects CPU tensors");
+    TORCH_CHECK(center_x.dim() == 3 && center_y.sizes() == center_x.sizes() &&
+                heading.sizes() == center_x.sizes() && valid.sizes() == center_x.sizes(),
+                "wosac_distance_to_nearest_object_cpu expects 3D (N, R, T) tensors");
+    TORCH_CHECK(center_x.scalar_type() == torch::kFloat32 && center_y.scalar_type() == torch::kFloat32 &&
+                length.scalar_type() == torch::kFloat32 && width.scalar_type() == torch::kFloat32 &&
+                heading.scalar_type() == torch::kFloat32,
+                "wosac_distance_to_nearest_object_cpu expects float32 tensors");
     auto cx_c = center_x.contiguous();
     auto cy_c = center_y.contiguous();
     auto h_c = heading.contiguous();
@@ -2692,7 +2772,8 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_nearest_object_cpu(
                         build_wosac_box_cache(vx[best_ub_k], vy[best_ub_k], vsl[best_ub_k], vsw[best_ub_k], vh[best_ub_k], bcache[best_ub_k]);
                     }
                     float best_sd = exact_rounded_box_sd(bcache[se], vshr[se], bcache[best_ub_k], vshr[best_ub_k]);
-                    float thresh_ref = std::isnan(best_sd) ? best_ub : best_sd;
+                    if (best_sd > 1e10f) best_sd = 1e10f;
+                    float thresh_ref = std::isnan(best_sd) ? ((best_ub > 1e10f) ? 1e10f : best_ub) : best_sd;
 
                     for (int32_t k = 0; k < nv; ++k) {
                         if (k == se || k == best_ub_k) continue;
@@ -2728,6 +2809,18 @@ BBX_NO_FMA torch::Tensor wosac_time_to_collision_cpu(
         torch::Tensor valid,
         torch::Tensor eval_indices,
         double seconds_per_step) {
+    TORCH_CHECK(center_x.device().is_cpu() && center_y.device().is_cpu() &&
+                length.device().is_cpu() && width.device().is_cpu() &&
+                heading.device().is_cpu() && valid.device().is_cpu() &&
+                eval_indices.device().is_cpu(),
+                "wosac_time_to_collision_cpu expects CPU tensors");
+    TORCH_CHECK(center_x.dim() == 3 && center_y.sizes() == center_x.sizes() &&
+                heading.sizes() == center_x.sizes() && valid.sizes() == center_x.sizes(),
+                "wosac_time_to_collision_cpu expects 3D (N, R, T) tensors");
+    TORCH_CHECK(center_x.scalar_type() == torch::kFloat32 && center_y.scalar_type() == torch::kFloat32 &&
+                length.scalar_type() == torch::kFloat32 && width.scalar_type() == torch::kFloat32 &&
+                heading.scalar_type() == torch::kFloat32,
+                "wosac_time_to_collision_cpu expects float32 tensors");
     auto cx_c = center_x.contiguous();
     auto cy_c = center_y.contiguous();
     auto h_c = heading.contiguous();
@@ -2911,8 +3004,8 @@ static inline int bbx_cpu_fma_level() {
 }
 
 static void bbx_layernorm_scalar(
-        const float* __restrict__ src,
-        float* __restrict__ dst,
+        const float* src,
+        float* dst,
         int64_t rows,
         int64_t H,
         const float* __restrict__ bias,
@@ -2959,8 +3052,8 @@ static void bbx_layernorm_scalar(
 
 #if BBX_HAVE_X86_SIMD
 BBX_TARGET_AVX512_FMA static void bbx_layernorm_avx512(
-        const float* __restrict__ src,
-        float* __restrict__ dst,
+        const float* src,
+        float* dst,
         int64_t rows,
         int64_t H,
         const float* __restrict__ bias,
@@ -3025,8 +3118,8 @@ BBX_TARGET_AVX2_FMA static inline float bbx_hsum256_ps(__m256 v) {
 }
 
 BBX_TARGET_AVX2_FMA static void bbx_layernorm_avx2(
-        const float* __restrict__ src,
-        float* __restrict__ dst,
+        const float* src,
+        float* dst,
         int64_t rows,
         int64_t H,
         const float* __restrict__ bias,
@@ -3263,8 +3356,8 @@ BBX_TARGET_AVX2_FMA static inline __m256 bbx_exp8_neg_avx2(__m256 x) {
 #endif
 
 static inline void bbx_layernorm_dispatch(
-        const float* __restrict__ src,
-        float* __restrict__ dst,
+        const float* src,
+        float* dst,
         int64_t rows,
         int64_t H,
         const float* __restrict__ bias,
@@ -3842,8 +3935,6 @@ torch::Tensor smart_edge_attn_cpu(
     const float pr_eps_f = static_cast<float>(pr_eps);
 #if BBX_HAVE_X86_SIMD
     const bool use_h8d8 = (num_heads == 8 && head_dim == 8 && bbx_cpu_fma_level() >= 1);
-#else
-    const bool use_h8d8 = false;
 #endif
 
     if (dst_sorted) {

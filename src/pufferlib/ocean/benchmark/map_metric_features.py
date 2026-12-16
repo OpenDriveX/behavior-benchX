@@ -248,6 +248,12 @@ def compute_distance_to_road_edge_precomputed(
     # Fused exact C++ CPU path: cached BVH handle + temporal warm-seeding + skips invalid frames
     if (
         center_x.device.type == "cpu"
+        and center_y.device.type == "cpu"
+        and length.device.type == "cpu"
+        and width.device.type == "cpu"
+        and heading.device.type == "cpu"
+        and valid.device.type == "cpu"
+        and segs["xy_starts"].device.type == "cpu"
         and center_x.dtype == torch.float32
         and center_y.dtype == torch.float32
         and length.dtype == torch.float32
