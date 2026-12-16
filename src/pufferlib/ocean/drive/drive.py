@@ -17,6 +17,25 @@ from multiprocessing import Pool, cpu_count
 from tqdm import tqdm
 
 
+_SPLIT_BIN_COUNT_CACHE: dict[str, tuple[int, int, int, int]] = {}
+
+
+def _count_split_bin_files(split_dir: str) -> int:
+    """Count .bin files in split_dir, caching by (ino, mtime_ns, ctime_ns)."""
+    st = os.stat(split_dir)
+    key = os.path.abspath(split_dir)
+    cached = _SPLIT_BIN_COUNT_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_ino and cached[1] == st.st_mtime_ns and cached[2] == st.st_ctime_ns:
+        return cached[3]
+    count = 0
+    with os.scandir(split_dir) as it:
+        for entry in it:
+            if entry.name.endswith(".bin"):
+                count += 1
+    _SPLIT_BIN_COUNT_CACHE[key] = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, count)
+    return count
+
+
 class Drive(pufferlib.PufferEnv):
     # Ordered list of reward components written into `self.reward_components`
     # per-step by the C env. Index order must match the RC_* enum in drive.h.
@@ -257,8 +276,7 @@ class Drive(pufferlib.PufferEnv):
             raise FileNotFoundError(
                 f"Split directory {split_dir} not found. Please ensure the Drive maps are downloaded and installed correctly per docs."
             )
-        bin_files = [f for f in os.listdir(split_dir) if f.endswith('.bin')]
-        available_maps = len(bin_files)
+        available_maps = _count_split_bin_files(split_dir)
         if available_maps == 0:
             raise FileNotFoundError(
                 f"No .bin files found in {split_dir}. Please ensure the Drive maps are downloaded and installed correctly per docs."
@@ -605,13 +623,19 @@ class Drive(pufferlib.PufferEnv):
         """
         return binding.vec_get_agent_log(self.c_envs, agent_idx)
 
-    def create_snapshot(self):
+    def create_snapshot(self, include_obs: bool = True):
         """Create a snapshot of the current simulator state.
+
+        Args:
+            include_obs: If False, skip copying the observations buffer (faster when
+                callers only restore physics state, e.g. C-level PDM rollouts).
 
         Returns:
             A list of snapshot handles that can be used to restore the state later.
         """
-        return binding.vec_create_snapshot(self.c_envs)
+        if include_obs:
+            return binding.vec_create_snapshot(self.c_envs)
+        return binding.vec_create_snapshot(self.c_envs, 0)
 
     def restore_snapshot(self, snapshot):
         """Restore the simulator to a previously saved state.

@@ -114,6 +114,17 @@ class PDMPlanner(BasePlanner):
         # Precompute numpy arrays for binding calls
         self._vel_array = np.array(self._velocities, dtype=np.float32)
         self._off_array = np.array(self._offsets, dtype=np.float32)
+        self._buf_coll = np.zeros(self._num_proposals, dtype=np.float32)
+        self._buf_offr = np.zeros(self._num_proposals, dtype=np.float32)
+        self._buf_jerk = np.zeros(self._num_proposals, dtype=np.float32)
+        self._buf_speed = np.zeros(self._num_proposals, dtype=np.float32)
+        self._buf_lane_dist = np.zeros(self._num_proposals, dtype=np.float32)
+        self._buf_init_gd = np.zeros(self._num_proposals, dtype=np.float32)
+        self._buf_final_gd = np.zeros(self._num_proposals, dtype=np.float32)
+        self._ones_f32 = np.ones(self._num_proposals, dtype=np.float32)
+        self._twos_f32 = np.full(self._num_proposals, 2.0, dtype=np.float32)
+        self._best_vel_buf = np.zeros(1, dtype=np.float32)
+        self._best_off_buf = np.zeros(1, dtype=np.float32)
 
         # Create batch environment for parallel proposal evaluation
         self.batch_env = DriveBatch.from_env(env, self._num_proposals, ego_agent_idx=agent_idx)
@@ -180,8 +191,11 @@ class PDMPlanner(BasePlanner):
         """
         self._current_step = current_step
 
-        # 1. Create snapshot
-        snapshot = self.env.create_snapshot()
+        # 1. Create snapshot (skip copying unused observations when using C-level rollout)
+        if self._proposal_other_planner is None:
+            snapshot = self.env.create_snapshot(include_obs=False)
+        else:
+            snapshot = self.env.create_snapshot()
         snapshot_handle = snapshot[0]
 
         # 2. Evaluate proposals
@@ -225,13 +239,20 @@ class PDMPlanner(BasePlanner):
 
         # Fast C-level rollout path when other agents run C-level IDM or constant velocity
         if self._proposal_other_planner is None:
-            total_collision_rewards = np.zeros(N, dtype=np.float32)
-            total_offroad_rewards = np.zeros(N, dtype=np.float32)
-            total_jerk_rewards = np.zeros(N, dtype=np.float32)
-            total_speed_rewards = np.zeros(N, dtype=np.float32)
-            total_lane_distance = np.zeros(N, dtype=np.float32)
-            initial_goal_dists = np.zeros(N, dtype=np.float32)
-            final_goal_dists = np.zeros(N, dtype=np.float32)
+            total_collision_rewards = self._buf_coll
+            total_offroad_rewards = self._buf_offr
+            total_jerk_rewards = self._buf_jerk
+            total_speed_rewards = self._buf_speed
+            total_lane_distance = self._buf_lane_dist
+            initial_goal_dists = self._buf_init_gd
+            final_goal_dists = self._buf_final_gd
+            total_collision_rewards.fill(0.0)
+            total_offroad_rewards.fill(0.0)
+            total_jerk_rewards.fill(0.0)
+            total_speed_rewards.fill(0.0)
+            total_lane_distance.fill(0.0)
+            initial_goal_dists.fill(0.0)
+            final_goal_dists.fill(0.0)
 
             target_speed_normalized = (self.config.target_speed_kmh / 3.6) / 100.0
             trajectories = (
@@ -363,7 +384,7 @@ class PDMPlanner(BasePlanner):
                 1.0 - (final_goal_dists - gd_min) / (gd_max - gd_min)
             )
         else:
-            goal_dist_score = 2.0 * np.ones(N, dtype=np.float32)
+            goal_dist_score = self._twos_f32
 
         # lane_dist score [0, 1]
         ld_min, ld_max = total_lane_distance.min(), total_lane_distance.max()
@@ -372,34 +393,34 @@ class PDMPlanner(BasePlanner):
                 ld_max - ld_min
             )
         else:
-            lane_dist_score = np.ones(N, dtype=np.float32)
+            lane_dist_score = self._ones_f32
 
         # speed score: bool
-        speed_score = np.where(total_speed_rewards < 0, 0.0, 1.0).astype(np.float32)
+        speed_score = np.where(total_speed_rewards < 0, np.float32(0.0), np.float32(1.0))
 
         # jerk score [0, 1]
         jk_min, jk_max = total_jerk_rewards.min(), total_jerk_rewards.max()
         if jk_max > jk_min:
             jerk_score = (total_jerk_rewards - jk_min) / (jk_max - jk_min)
         else:
-            jerk_score = np.ones(N, dtype=np.float32)
+            jerk_score = self._ones_f32
 
         # collision/offroad flags
         has_collision = total_collision_rewards < 0
         has_offroad = total_offroad_rewards < 0
 
         reward = goal_dist_score + lane_dist_score + speed_score + jerk_score
-        reward[has_collision | has_offroad] = 0.0
+        unsafe_mask = has_collision | has_offroad
+        reward[unsafe_mask] = 0.0
 
         costs = -reward
 
         # Pick best proposal
-        best_idx = np.argmin(costs)
+        best_idx = int(np.argmin(costs))
         self._last_best_idx = best_idx
 
         # Viability stats for hybrid switch_mode=pdm_score (does NOT affect best_idx).
         goal_not_reduced = final_goal_dists >= (initial_goal_dists - self.config.goal_reduction_epsilon)
-        unsafe_mask = has_collision | has_offroad
         viable_mask = ~(unsafe_mask | goal_not_reduced)
         self.last_num_viable_proposals = int(viable_mask.sum())
         # Split-failure counters: lets hybrid distinguish "PDM has no safe option"
@@ -409,13 +430,14 @@ class PDMPlanner(BasePlanner):
         self.last_num_goal_stuck = int((~unsafe_mask & goal_not_reduced).sum())
         self.last_best_score = float(reward.max())
 
-        log.debug(
-            "PDM best: proposal %d (vel=%.1f m/s, off=%.1f m), reward=%.3f",
-            best_idx,
-            self._vel_array[best_idx],
-            self._off_array[best_idx],
-            -costs[best_idx],
-        )
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug(
+                "PDM best: proposal %d (vel=%.1f m/s, off=%.1f m), reward=%.3f",
+                best_idx,
+                self._vel_array[best_idx],
+                self._off_array[best_idx],
+                -costs[best_idx],
+            )
 
         # Store trajectories for visualization
         if extract_trajectories:
@@ -423,9 +445,11 @@ class PDMPlanner(BasePlanner):
             self._last_trajectory_proposals = trajectories[sorted_idx]
             self._last_trajectory_costs = costs[sorted_idx]
 
-        # Store best params for later application
-        self.last_best_vel = np.array([self._vel_array[best_idx]], dtype=np.float32)
-        self.last_best_off = np.array([self._off_array[best_idx]], dtype=np.float32)
+        # Store best params for later application (reusable 1-elem arrays)
+        self._best_vel_buf[0] = self._vel_array[best_idx]
+        self._best_off_buf[0] = self._off_array[best_idx]
+        self.last_best_vel = self._best_vel_buf
+        self.last_best_off = self._best_off_buf
 
         # Apply best proposal's IDM params to ego in real env (if requested)
         if apply_result:
