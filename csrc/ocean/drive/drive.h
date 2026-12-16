@@ -7090,31 +7090,33 @@ void c_step(Drive *env) {
         return;
     }
 
-    // Move static agents (expert replay or IDM, based on per-entity movement_mode or idm_others flag)
-    for (int i = 0; i < env->expert_static_agent_count; i++) {
-        int expert_idx = env->expert_static_agent_indices[i];
-        if (env->entities[expert_idx].x == INVALID_POSITION)
-            continue;
-        if (env->entities[expert_idx].movement_mode == MOVEMENT_IDM || env->idm_others) {
-            move_idm(env, expert_idx);
-        } else {
-            move_expert(env, env->actions, expert_idx);
-        }
-    }
-
-    // Pack L1-resident actor kinematics once when any active agent uses MOVEMENT_IDM,
+    // Pack L1-resident actor kinematics once when any static or active agent uses IDM,
     // updating only each moved agent's slot in O(1) so find_lead_on_route avoids 2KB Entity strides.
-    int any_active_idm = 0;
-    for (int i = 0; i < env->active_agent_count; i++) {
-        if (env->entities[env->active_agent_indices[i]].movement_mode == MOVEMENT_IDM) {
-            any_active_idm = 1;
-            break;
+    int any_idm = (env->idm_others && env->expert_static_agent_count > 0);
+    if (!any_idm) {
+        for (int i = 0; i < env->expert_static_agent_count; i++) {
+            if (env->entities[env->expert_static_agent_indices[i]].movement_mode == MOVEMENT_IDM) {
+                any_idm = 1;
+                break;
+            }
         }
     }
+    if (!any_idm) {
+        for (int i = 0; i < env->active_agent_count; i++) {
+            if (env->entities[env->active_agent_indices[i]].movement_mode == MOVEMENT_IDM) {
+                any_idm = 1;
+                break;
+            }
+        }
+    }
+    int use_idm_soa = (any_idm && env->num_actors <= MAX_AGENTS &&
+                       env->active_agent_count <= MAX_AGENTS &&
+                       env->static_agent_count <= MAX_AGENTS);
     PackedIdmSoA idm_soa;
     int active_idm_slot[MAX_AGENTS];
+    int static_idm_slot[MAX_AGENTS];
     idm_soa.count = 0;
-    if (any_active_idm) {
+    if (use_idm_soa) {
         int n_act = env->num_actors;
         int act_cnt = env->active_agent_count;
         const int *act_idx = env->active_agent_indices;
@@ -7124,11 +7126,13 @@ void c_step(Drive *env) {
         for (int ii = 0; ii < n_act && cnt < MAX_AGENTS; ii++) {
             int idx = (ii < act_cnt) ? act_idx[ii] : sta_idx[ii - act_cnt];
             if (ii < act_cnt) active_idm_slot[ii] = -1;
+            else static_idm_slot[ii - act_cnt] = -1;
             if (idx == -1) continue;
             Entity *o = &ents[idx];
             if (o->type < VEHICLE || o->type > CYCLIST) continue;
             int slot = cnt++;
             if (ii < act_cnt) active_idm_slot[ii] = slot;
+            else static_idm_slot[ii - act_cnt] = slot;
             int valid = (o->x != INVALID_POSITION && !o->removed);
             idm_soa.ent_idx[slot] = idx;
             idm_soa.x[slot] = valid ? o->x : NAN;
@@ -7151,6 +7155,38 @@ void c_step(Drive *env) {
         }
     }
 
+    // Move static agents (expert replay or IDM, based on per-entity movement_mode or idm_others flag)
+    for (int i = 0; i < env->expert_static_agent_count; i++) {
+        int expert_idx = env->expert_static_agent_indices[i];
+        if (env->entities[expert_idx].x == INVALID_POSITION)
+            continue;
+        if (env->entities[expert_idx].movement_mode == MOVEMENT_IDM || env->idm_others) {
+            move_idm_ex(env, expert_idx, use_idm_soa ? &idm_soa : NULL);
+        } else {
+            move_expert(env, env->actions, expert_idx);
+        }
+        if (use_idm_soa) {
+            int slot = -1;
+            if (i < env->static_agent_count && env->static_agent_indices[i] == expert_idx) {
+                slot = static_idm_slot[i];
+            } else {
+                for (int k = 0; k < idm_soa.count; k++) {
+                    if (idm_soa.ent_idx[k] == expert_idx) { slot = k; break; }
+                }
+            }
+            if (slot >= 0) {
+                Entity *o = &env->entities[expert_idx];
+                int valid = (o->x != INVALID_POSITION && !o->removed);
+                idm_soa.x[slot] = valid ? o->x : NAN;
+                idm_soa.y[slot] = valid ? o->y : NAN;
+                idm_soa.c[slot] = o->heading_x;
+                idm_soa.s[slot] = o->heading_y;
+                idm_soa.vx[slot] = o->vx;
+                idm_soa.vy[slot] = o->vy;
+            }
+        }
+    }
+
     // Process actions for all active agents
     for (int i = 0; i < env->active_agent_count; i++) {
         // this only handles truncations at the end of the episode length and not if truncations are caused when all agents are dead.
@@ -7166,14 +7202,14 @@ void c_step(Drive *env) {
         float prev_vy = env->entities[agent_idx].vy;
 
         if (env->entities[agent_idx].movement_mode == MOVEMENT_IDM) {
-            move_idm_ex(env, agent_idx, any_active_idm ? &idm_soa : NULL);
+            move_idm_ex(env, agent_idx, use_idm_soa ? &idm_soa : NULL);
         } else if (env->entities[agent_idx].movement_mode == MOVEMENT_EXPERT) {
             move_expert(env, env->actions, agent_idx);
         } else {
             move_dynamics(env, i, agent_idx);
         }
 
-        if (any_active_idm && i < MAX_AGENTS && active_idm_slot[i] >= 0) {
+        if (use_idm_soa && active_idm_slot[i] >= 0) {
             Entity *o = &env->entities[agent_idx];
             int slot = active_idm_slot[i];
             int valid = (o->x != INVALID_POSITION && !o->removed);

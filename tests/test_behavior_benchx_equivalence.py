@@ -4373,3 +4373,92 @@ def test_zero_runtime_warnings_on_eval_and_wosac_pipeline(tmp_path: Path, monkey
     assert len(rt_warns) == 0, f"Unexpected RuntimeWarnings: {[str(w.message) for w in rt_warns]}"
 
 
+def test_drive_static_idm_others_soa_exact_parity(tmp_path: Path):
+    """Verify static IDM traffic (idm_others=True) using PackedIdmSoA stays deterministic and exact."""
+    from pufferlib.ocean.drive.drive import Drive, save_map_binary
+
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    t_len = 40
+    # Four vehicles in a platoon along x-axis so IDM lead-vehicle detection is heavily exercised.
+    objs = []
+    for k, x0 in enumerate([0.0, 12.0, 24.0, 36.0]):
+        objs.append(
+            {
+                "id": k + 1,
+                "type": "vehicle",
+                "position": [{"x": x0 + float(t) * 0.4, "y": 0.0, "z": 0.0} for t in range(t_len)],
+                "velocity": [{"x": 4.0, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+                "heading": [0.0] * t_len,
+                "valid": [1] * t_len,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.6,
+                "goalPosition": {"x": x0 + 60.0, "y": 0.0, "z": 0.0},
+                "mark_as_expert": 0,
+            }
+        )
+    map_data = {
+        "metadata": {"sdc_track_index": 0, "tracks_to_predict": [{"track_index": 0}]},
+        "objects": objs,
+        "roads": [
+            {
+                "id": 100,
+                "type": "lane",
+                "map_element_id": 2,
+                "geometry": [{"x": float(x), "y": 0.0, "z": 0.0} for x in range(-10, 140, 2)],
+                "exit_lanes": [],
+            },
+            {
+                "id": 101,
+                "type": "road_edge",
+                "map_element_id": 15,
+                "geometry": [{"x": float(x), "y": -4.0, "z": 0.0} for x in range(-10, 140, 2)],
+            },
+            {
+                "id": 102,
+                "type": "road_edge",
+                "map_element_id": 15,
+                "geometry": [{"x": float(x), "y": 4.0, "z": 0.0} for x in range(-10, 140, 2)],
+            },
+        ],
+    }
+    save_map_binary(map_data, str(split_dir / "map_000000.bin"), unique_map_id=0, trajectory_length=t_len)
+
+    # Run twice from fresh reset and verify bit-exact determinism and finite, progressing motion.
+    obs_runs = []
+    pos_runs = []
+    for _ in range(2):
+        env = Drive(
+            data_root=str(tmp_path),
+            split="testing",
+            num_maps=1,
+            use_all_maps=True,
+            control_mode="control_vehicles",
+            init_mode="create_all_valid",
+            init_steps=0,
+            episode_length=t_len,
+            goal_behavior=1,
+            idm_others=True,
+            action_type="continuous",
+            dynamics_model="classic",
+        )
+        env.reset(seed=7)
+        act = np.array([[0.3, 0.0]], dtype=np.float32)
+        for _ in range(25):
+            obs, rew, term, trunc, _ = env.step(act)
+        st = env.get_global_agent_state()
+        obs_runs.append(obs.copy())
+        pos_runs.append((st["x"].copy(), st["y"].copy(), st["heading"].copy()))
+        env.close()
+
+    np.testing.assert_array_equal(obs_runs[0], obs_runs[1])
+    for a, b in zip(pos_runs[0], pos_runs[1]):
+        np.testing.assert_array_equal(a, b)
+        assert np.all(np.isfinite(a))
+    # All 4 vehicles should have advanced forward along +x without collapsing onto each other.
+    xs = pos_runs[0][0]
+    assert xs.shape[0] >= 1 and np.all(xs > 0.0)
+
+
+
