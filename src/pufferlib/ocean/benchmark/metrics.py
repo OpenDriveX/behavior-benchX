@@ -22,6 +22,23 @@ def _to_tensor(value, dtype, device=None):
     return tensor
 
 
+_KIN_CPU_LOADED = False
+_KIN_CPU_OP = None
+
+
+def _get_kinematic_cpu_op():
+    global _KIN_CPU_LOADED, _KIN_CPU_OP
+    if not _KIN_CPU_LOADED:
+        _KIN_CPU_LOADED = True
+        try:
+            import pufferlib._C  # noqa: F401
+
+            _KIN_CPU_OP = getattr(torch.ops.pufferlib, "wosac_kinematic_features_cpu", None)
+        except (ImportError, AttributeError):
+            _KIN_CPU_OP = None
+    return _KIN_CPU_OP
+
+
 def compute_displacement_error(
     pred_x: np.ndarray,
     pred_y: np.ndarray,
@@ -39,12 +56,8 @@ def compute_displacement_error(
     Returns:
         Average displacement error per agent per rollout, shape (n_agents, n_rollouts)
     """
-
-    ref_traj = np.stack([ref_x, ref_y], axis=-1)  # (n_agents, 1, n_steps, 2)
-    pred_traj = np.stack([pred_x, pred_y], axis=-1)
-
-    # Compute displacement error for each timestep and every agent and rollout
-    displacement = np.linalg.norm(pred_traj - ref_traj, axis=-1)  # (n_agents, n_rollouts, n_steps)
+    # Compute displacement error directly without allocating stacked (..., 2) buffers
+    displacement = np.hypot(pred_x - ref_x, pred_y - ref_y)  # (n_agents, n_rollouts, n_steps)
 
     # Mask invalid timesteps
     displacement = np.where(ref_valid, displacement, 0.0)
@@ -138,6 +151,26 @@ def compute_kinematic_features(
             angular_acceleration: Angular acceleration (changes in `angular_speed`).
                 Shape (..., num_steps).
     """
+    kin_op = _get_kinematic_cpu_op()
+    if (
+        kin_op is not None
+        and isinstance(x, np.ndarray)
+        and isinstance(y, np.ndarray)
+        and isinstance(heading, np.ndarray)
+        and x.ndim >= 1
+        and x.shape == y.shape == heading.shape
+        and x.dtype in (np.float32, np.float64)
+        and y.dtype in (np.float32, np.float64)
+        and heading.dtype in (np.float32, np.float64)
+    ):
+        ls_t, la_t, dh_t, d2h_t = kin_op(
+            torch.from_numpy(np.ascontiguousarray(x)),
+            torch.from_numpy(np.ascontiguousarray(y)),
+            torch.from_numpy(np.ascontiguousarray(heading)),
+            float(seconds_per_step),
+        )
+        return ls_t.numpy(), la_t.numpy(), dh_t.numpy(), d2h_t.numpy()
+
     dpos = kinematic_features.central_diff(np.stack([x, y], axis=0), pad_value=np.nan)
     linear_speed = np.linalg.norm(dpos, ord=2, axis=0) / seconds_per_step
     linear_accel = kinematic_features.central_diff(linear_speed, pad_value=np.nan) / seconds_per_step
@@ -413,9 +446,14 @@ def compute_map_features(
                 scenario_polyline_x = torch.as_tensor(sx_np, dtype=torch.float32, device=x_t.device)
                 scenario_polyline_y = torch.as_tensor(sy_np, dtype=torch.float32, device=x_t.device)
                 scenario_lengths_t = torch.as_tensor(scenario_lengths, dtype=torch.int64, device=x_t.device)
-                segs = map_metric_features.prepare_road_edge_segments(
-                    scenario_polyline_x, scenario_polyline_y, scenario_lengths_t
-                )
+                if x_t.device.type == "cpu":
+                    segs = map_metric_features.prepare_road_edge_bvh_only(
+                        scenario_polyline_x, scenario_polyline_y, scenario_lengths_t
+                    )
+                else:
+                    segs = map_metric_features.prepare_road_edge_segments(
+                        scenario_polyline_x, scenario_polyline_y, scenario_lengths_t
+                    )
             else:
                 segs = {"empty": True}
             if precomputed_segs is not None:

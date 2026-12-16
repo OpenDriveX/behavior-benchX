@@ -191,6 +191,7 @@ class WOSACEvaluator:
         num_rollouts = sim_x.shape[1]
         identical_rollouts = (
             num_rollouts > 1
+            and (sim_x.shape[2] == 0 or bool(np.all(sim_x[:, 1, 0] == sim_x[:, 0, 0])))
             and bool(np.all(sim_x[:, 1:, :] == sim_x[:, :1, :]))
             and bool(np.all(sim_y[:, 1:, :] == sim_y[:, :1, :]))
             and bool(np.all(sim_heading[:, 1:, :] == sim_heading[:, :1, :]))
@@ -539,7 +540,11 @@ class WOSACEvaluator:
         likelihood_cols = [c for c in scene_level_results.columns if c.startswith("likelihood_")]
         scene_level_results[likelihood_cols] = np.exp(scene_level_results[likelihood_cols])
 
-        scene_level_results["realism_meta_score"] = scene_level_results.apply(self._compute_metametric, axis=1)
+        meta_score = np.zeros(len(scene_level_results), dtype=np.float64)
+        for field_name in _METRIC_FIELD_NAMES:
+            weight = self.metrics_config.getfloat(field_name, "metametric_weight")
+            meta_score += weight * scene_level_results["likelihood_" + field_name].to_numpy(dtype=np.float64)
+        scene_level_results["realism_meta_score"] = meta_score
         scene_level_results["num_agents"] = df.groupby("scenario_id").size()
         scene_level_results = scene_level_results[
             ["num_agents"] + [col for col in scene_level_results.columns if col != "num_agents"]

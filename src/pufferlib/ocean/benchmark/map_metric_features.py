@@ -11,6 +11,57 @@ from pufferlib.ocean.benchmark.geometry_utils import cross_product_2d, dot_produ
 
 EXTREMELY_LARGE_DISTANCE = 1e10
 OFFROAD_DISTANCE_THRESHOLD = 0.0
+_C_OPS_LOADED = False
+_PREPARE_BVH_POLY_CPU = None
+_WOSAC_MAP_CPU = None
+_WOSAC_MAP_BVH_CPU = None
+
+
+def _load_c_ops():
+    global _C_OPS_LOADED, _PREPARE_BVH_POLY_CPU, _WOSAC_MAP_CPU, _WOSAC_MAP_BVH_CPU
+    if not _C_OPS_LOADED:
+        _C_OPS_LOADED = True
+        try:
+            import pufferlib._C  # noqa: F401
+
+            _PREPARE_BVH_POLY_CPU = getattr(torch.ops.pufferlib, "prepare_road_edge_bvh_from_polylines_cpu", None)
+            _WOSAC_MAP_CPU = getattr(torch.ops.pufferlib, "wosac_distance_to_road_edge_cpu", None)
+            _WOSAC_MAP_BVH_CPU = getattr(torch.ops.pufferlib, "wosac_distance_to_road_edge_bvh_cpu", None)
+        except (ImportError, AttributeError):
+            _PREPARE_BVH_POLY_CPU = None
+            _WOSAC_MAP_CPU = None
+            _WOSAC_MAP_BVH_CPU = None
+
+
+def prepare_road_edge_bvh_only(
+    polyline_x: torch.Tensor,
+    polyline_y: torch.Tensor,
+    polyline_lengths: torch.Tensor,
+    cycle_tolerance: float = 1e-3,
+) -> dict:
+    """Fast CPU-only road-edge BVH builder skipping intermediate segment tensor materialization."""
+    if (
+        polyline_x.device.type == "cpu"
+        and polyline_y.device.type == "cpu"
+        and polyline_lengths.device.type == "cpu"
+        and polyline_x.dtype == torch.float32
+        and polyline_y.dtype == torch.float32
+    ):
+        _load_c_ops()
+        if _PREPARE_BVH_POLY_CPU is not None:
+            handle = int(_PREPARE_BVH_POLY_CPU(polyline_x, polyline_y, polyline_lengths, float(cycle_tolerance)))
+            if handle < 0:
+                return {"empty": True}
+            return {
+                "empty": False,
+                "_bvh_only": True,
+                "_bvh_handle": handle,
+                "polyline_x": polyline_x,
+                "polyline_y": polyline_y,
+                "polyline_lengths": polyline_lengths,
+                "cycle_tolerance": float(cycle_tolerance),
+            }
+    return prepare_road_edge_segments(polyline_x, polyline_y, polyline_lengths, cycle_tolerance=cycle_tolerance)
 
 
 def prepare_road_edge_segments(
@@ -245,6 +296,61 @@ def compute_distance_to_road_edge_precomputed(
             center_x.new_full((), -EXTREMELY_LARGE_DISTANCE),
         )
 
+    # Fast CPU-only BVH handle path (no intermediate segment tensors)
+    if segs.get("_bvh_only", False):
+        if (
+            center_x.device.type == "cpu"
+            and center_y.device.type == "cpu"
+            and length.device.type == "cpu"
+            and width.device.type == "cpu"
+            and heading.device.type == "cpu"
+            and valid.device.type == "cpu"
+            and center_x.dtype == torch.float32
+            and center_y.dtype == torch.float32
+            and length.dtype == torch.float32
+            and width.dtype == torch.float32
+            and heading.dtype == torch.float32
+            and len(lead_shape) >= 1
+        ):
+            _load_c_ops()
+            if _WOSAC_MAP_BVH_CPU is not None:
+                len_arg = length
+                wid_arg = width
+                if len_arg.shape != lead_shape:
+                    while len_arg.ndim < len(lead_shape) - 1:
+                        len_arg = len_arg.unsqueeze(-1)
+                    if len_arg.ndim == len(lead_shape) - 1:
+                        len_arg = len_arg.expand(lead_shape[:-1])
+                    else:
+                        len_arg = len_arg.expand(lead_shape)
+                if wid_arg.shape != lead_shape:
+                    while wid_arg.ndim < len(lead_shape) - 1:
+                        wid_arg = wid_arg.unsqueeze(-1)
+                    if wid_arg.ndim == len(lead_shape) - 1:
+                        wid_arg = wid_arg.expand(lead_shape[:-1])
+                    else:
+                        wid_arg = wid_arg.expand(lead_shape)
+                return _WOSAC_MAP_BVH_CPU(
+                    center_x,
+                    center_y,
+                    len_arg,
+                    wid_arg,
+                    heading,
+                    valid,
+                    segs["polyline_x"],
+                    segs["polyline_y"],
+                    segs["polyline_lengths"],
+                    float(segs.get("cycle_tolerance", 1e-3)),
+                    int(segs.get("_bvh_handle", -1)),
+                )
+        # Materialize full segment tensors lazily if queried on non-CPU or non-float32
+        segs = prepare_road_edge_segments(
+            segs["polyline_x"].to(device=center_x.device),
+            segs["polyline_y"].to(device=center_x.device),
+            segs["polyline_lengths"].to(device=center_x.device),
+            cycle_tolerance=float(segs.get("cycle_tolerance", 1e-3)),
+        )
+
     # Fused exact C++ CPU path: cached BVH handle + temporal warm-seeding + skips invalid frames
     if (
         center_x.device.type == "cpu"
@@ -262,13 +368,8 @@ def compute_distance_to_road_edge_precomputed(
         and segs["xy_starts"].dtype == torch.float32
         and len(lead_shape) >= 1
     ):
-        try:
-            import pufferlib._C  # noqa: F401
-
-            _wosac_map_cpu = torch.ops.pufferlib.wosac_distance_to_road_edge_cpu
-        except (ImportError, AttributeError):
-            _wosac_map_cpu = None
-        if _wosac_map_cpu is not None:
+        _load_c_ops()
+        if _WOSAC_MAP_CPU is not None:
             len_arg = length
             wid_arg = width
             if len_arg.shape != lead_shape:
@@ -285,7 +386,7 @@ def compute_distance_to_road_edge_precomputed(
                     wid_arg = wid_arg.expand(lead_shape[:-1])
                 else:
                     wid_arg = wid_arg.expand(lead_shape)
-            return _wosac_map_cpu(
+            return _WOSAC_MAP_CPU(
                 center_x,
                 center_y,
                 len_arg,

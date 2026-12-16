@@ -7,6 +7,23 @@ import numpy as np
 
 np.set_printoptions(suppress=True)
 
+_HIST_CPU_LOADED = False
+_HIST_CPU_OP = None
+
+
+def _get_hist_cpu_op():
+    global _HIST_CPU_LOADED, _HIST_CPU_OP
+    if not _HIST_CPU_LOADED:
+        _HIST_CPU_LOADED = True
+        try:
+            import torch
+            import pufferlib._C  # noqa: F401
+
+            _HIST_CPU_OP = getattr(torch.ops.pufferlib, "wosac_histogram_ll_timeseries_cpu", None)
+        except (ImportError, AttributeError):
+            _HIST_CPU_OP = None
+    return _HIST_CPU_OP
+
 
 def histogram_estimate(
     log_samples: np.ndarray,
@@ -122,6 +139,29 @@ def log_likelihood_estimate_timeseries(
         p_nan = 1.0 / float(num_bins)
         probs = np.where(sim_valid, np.where(log_bins == sim_bins, p_match, p_miss), p_nan)
         return np.log(probs)
+
+    if (
+        not sanity_check
+        and isinstance(log_values, np.ndarray)
+        and isinstance(sim_values, np.ndarray)
+        and log_values.shape == (n_agents, 1, n_steps)
+        and log_values.dtype in (np.float32, np.float64)
+        and sim_values.dtype in (np.float32, np.float64)
+        and num_bins >= 1
+    ):
+        hist_op = _get_hist_cpu_op()
+        if hist_op is not None:
+            import torch
+
+            return hist_op(
+                torch.from_numpy(np.ascontiguousarray(log_values)),
+                torch.from_numpy(np.ascontiguousarray(sim_values)),
+                float(min_val),
+                float(max_val),
+                int(num_bins),
+                float(additive_smoothing),
+                bool(treat_timesteps_independently),
+            ).numpy()
 
     if treat_timesteps_independently:
         # Ignore temporal structure: We end up with (n_agents, n_rollouts * n_steps)
