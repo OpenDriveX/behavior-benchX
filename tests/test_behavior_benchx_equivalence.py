@@ -3674,3 +3674,702 @@ def test_wosac_cpu_extreme_distance_clamp_and_bvh_validation():
     with pytest.raises(RuntimeError):
         prep_op(ok_f2, ok_f2, ok_f1, ok_i1, ok_i1, ok_i1, ok_b1, ok_b1, ok_b1)
 
+
+def test_drive_obs_ego_only_snapshot_and_pdm_collision_exact_parity(tmp_path: Path):
+    """Verify obs_ego_only, scalar goals/speeds bindings, include_obs=False snapshot, and PDM collision fallback."""
+    from pufferlib.ocean.drive import binding
+    from pufferlib.ocean.drive.batch_env import DriveBatch
+    from pufferlib.ocean.drive.drive import Drive, save_map_binary
+
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    t_len = 60
+    # 3 vehicles: ego heads straight toward vehicle 1 (head-on collision) while vehicle 2 stays alive
+    map_data = {
+        "metadata": {"sdc_track_index": 0, "tracks_to_predict": [{"track_index": 0}]},
+        "objects": [
+            {
+                "id": 1,
+                "type": "vehicle",
+                "position": [{"x": float(t) * 0.8, "y": 0.0, "z": 0.0} for t in range(t_len)],
+                "velocity": [{"x": 8.0, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+                "heading": [-0.0] * t_len,
+                "valid": [1] * t_len,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.6,
+                "goalPosition": {"x": 50.0, "y": 0.0, "z": 0.0},
+                "mark_as_expert": 0,
+            },
+            {
+                "id": 2,
+                "type": "vehicle",
+                "position": [{"x": 14.0 - float(t) * 0.4, "y": 0.0, "z": 0.0} for t in range(t_len)],
+                "velocity": [{"x": -4.0, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+                "heading": [float(np.pi)] * t_len,
+                "valid": [1] * t_len,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.6,
+                "goalPosition": {"x": -20.0, "y": 0.0, "z": 0.0},
+                "mark_as_expert": 0,
+            },
+            {
+                "id": 3,
+                "type": "vehicle",
+                "position": [{"x": 5.0 + float(t) * 0.3, "y": 3.5, "z": 0.0} for t in range(t_len)],
+                "velocity": [{"x": 3.0, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+                "heading": [0.0] * t_len,
+                "valid": [1] * t_len,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.6,
+                "goalPosition": {"x": 60.0, "y": 3.5, "z": 0.0},
+                "mark_as_expert": 0,
+            },
+        ],
+        "roads": [
+            {
+                "id": 100,
+                "type": "lane",
+                "map_element_id": 2,
+                "geometry": [{"x": float(x), "y": 0.0, "z": 0.0} for x in range(-20, 80, 5)],
+                "exit_lanes": [],
+            },
+            {
+                "id": 101,
+                "type": "lane",
+                "map_element_id": 2,
+                "geometry": [{"x": float(x), "y": 3.5, "z": 0.0} for x in range(-20, 80, 5)],
+                "exit_lanes": [],
+            },
+            {
+                "id": 102,
+                "type": "road_edge",
+                "map_element_id": 15,
+                "geometry": [{"x": float(x), "y": 7.0, "z": 0.0} for x in range(-20, 80, 5)],
+            },
+            {
+                "id": 103,
+                "type": "road_edge",
+                "map_element_id": 15,
+                "geometry": [{"x": float(x), "y": -4.0, "z": 0.0} for x in range(-20, 80, 5)],
+            },
+        ],
+    }
+    save_map_binary(map_data, str(split_dir / "map_000000.bin"), unique_map_id=0, trajectory_length=t_len)
+
+    kwargs = dict(
+        data_root=str(tmp_path),
+        split="testing",
+        num_maps=1,
+        num_agents=3,
+        use_all_maps=True,
+        action_type="continuous",
+        dynamics_model="classic",
+        control_mode="control_vehicles",
+        goal_behavior=3,
+        collision_behavior=1,
+        offroad_behavior=1,
+        termination_mode=0,
+        episode_length=t_len,
+        init_steps=0,
+    )
+    env_full = Drive(**kwargs)
+    env_ego = Drive(**kwargs)
+    try:
+        obs_f, _ = env_full.reset(seed=7)
+        binding.vec_set_obs_ego_only(env_ego.c_envs, 0)
+        obs_e, _ = env_ego.reset(seed=7)
+        assert np.array_equal(obs_f[0], obs_e[0]), "obs_ego_only mismatch at reset"
+
+        # Step with exact zero steering (exercises zero-steering fast path with -0.0f heading)
+        act = np.array([[0.5, 0.0], [0.0, 0.0], [0.2, 0.0]], dtype=np.float32)
+        for _ in range(10):
+            obs_f, rew_f, term_f, trunc_f, _ = env_full.step(act)
+            obs_e, rew_e, term_e, trunc_e, _ = env_ego.step(act)
+            assert np.array_equal(obs_f[0], obs_e[0])
+            assert np.array_equal(rew_f, rew_e)
+            assert np.array_equal(term_f, term_e)
+            assert np.array_equal(trunc_f, trunc_e)
+            g_scalar = binding.vec_get_ego_goals_reached(env_full.c_envs, 0)
+            g_dict = binding.vec_get_agent_log(env_full.c_envs, 0)["goals_reached_this_episode"]
+            assert g_scalar == g_dict
+            spd_buf = np.empty(3, dtype=np.float32)
+            n_sp = binding.vec_get_active_agent_speeds(env_full.c_envs, 0, spd_buf)
+            kin_buf = np.empty((3, 8), dtype=np.float32)
+            binding.vec_get_eval_step_snapshot(env_full.c_envs, 0, kin_buf)
+            act_ids = binding.vec_get_active_agent_indices(env_full.c_envs, 0)
+            assert n_sp == 3
+            assert np.allclose(spd_buf, np.hypot(kin_buf[act_ids, 2], kin_buf[act_ids, 3]), atol=1e-6)
+
+        # Verify include_obs=False snapshot + PDM collision fallback exact parity (batch vs 1-env)
+        env_full.reset(seed=7)
+        snap_no_obs = env_full.create_snapshot(include_obs=False)
+        snap_with_obs = env_full.create_snapshot(include_obs=True)
+        N = 4
+        H = 30
+        vels = np.array([2.0, 6.0, 10.0, 14.0], dtype=np.float32)
+        offs = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        batch_n = DriveBatch.from_env(env_full, N, ego_agent_idx=0)
+        batches_1 = [DriveBatch.from_env(env_full, 1, ego_agent_idx=0) for _ in range(N)]
+        try:
+            arrs_n = [np.zeros(N, dtype=np.float32) for _ in range(7)]
+            tr_n = np.zeros((N, H + 1, 2), dtype=np.float32)
+            binding.vec_rollout_pdm(
+                batch_n.c_envs, snap_no_obs[0], 0, vels, offs, 0, H, 0.2222, 1, *arrs_n, tr_n
+            )
+            for p in range(N):
+                arrs_1 = [np.zeros(1, dtype=np.float32) for _ in range(7)]
+                tr_1 = np.zeros((1, H + 1, 2), dtype=np.float32)
+                binding.vec_rollout_pdm(
+                    batches_1[p].c_envs,
+                    snap_with_obs[0],
+                    0,
+                    vels[p : p + 1],
+                    offs[p : p + 1],
+                    0,
+                    H,
+                    0.2222,
+                    1,
+                    *arrs_1,
+                    tr_1,
+                )
+                for k in range(7):
+                    assert arrs_n[k][p] == arrs_1[k][0]
+                assert np.array_equal(tr_n[p], tr_1[0])
+        finally:
+            env_full.free_snapshot(snap_no_obs)
+            env_full.free_snapshot(snap_with_obs)
+            batch_n.close()
+            for b1 in batches_1:
+                b1.close()
+    finally:
+        env_full.close()
+        env_ego.close()
+
+
+def test_evaluator_running_stats_and_collision_classifier_adversarial():
+    """Verify O(1) Welford _RunningScalarStats and vectorized collision_classifier edge cases."""
+    from pufferlib.evaluation.collision_classifier import (
+        _min_point_to_polyline_dist_sq_np,
+        _nearest_lane_heading,
+        ego_crossed_lane_divider,
+    )
+    from pufferlib.evaluation.evaluator import _RunningScalarStats
+
+    # 1. _RunningScalarStats parity including large offsets, constant series, and non-finite tracking
+    rs = _RunningScalarStats()
+    assert rs.to_dict() == {"mean": 0, "std": 0, "min": 0, "max": 0}
+    vals = [1e8 + 1.0, 1e8 + 2.5, 1e8 + 4.0, 1e8 + 1.5]
+    for v in vals:
+        rs.add(v)
+    arr = np.array(vals, dtype=np.float64)
+    d = rs.to_dict()
+    assert abs(d["mean"] - float(np.mean(arr))) < 1e-6
+    assert abs(d["std"] - float(np.std(arr))) < 1e-6
+    assert d["min"] == float(np.min(arr)) and d["max"] == float(np.max(arr))
+
+    rs_nf = _RunningScalarStats()
+    rs_nf.add(1.0)
+    rs_nf.add(float("nan"))
+    assert np.isnan(rs_nf.to_dict()["std"])
+
+    rs_one = _RunningScalarStats()
+    rs_one.add(42.0)
+    assert rs_one.to_dict() == {"mean": 42.0, "std": 0.0, "min": 42.0, "max": 42.0}
+
+    # 2. Vectorized collision_classifier edge cases: empty, 1-point, zero-length segment, exact parity
+    assert _min_point_to_polyline_dist_sq_np(1.0, 2.0, np.empty(0), np.empty(0)) == float("inf")
+    assert _min_point_to_polyline_dist_sq_np(1.0, 2.0, np.array([4.0]), np.array([6.0])) == pytest.approx(25.0)
+    assert _min_point_to_polyline_dist_sq_np(1.0, 2.0, np.array([4.0, 4.0]), np.array([6.0, 6.0])) == pytest.approx(25.0)
+
+    lane_a = {"type": 4, "traj_x": [0.0, 10.0, 20.0], "traj_y": [0.0, 0.0, 0.0]}
+    lane_b = {"type": 4, "traj_x": [0.0, 10.0, 20.0], "traj_y": [3.6, 3.6, 3.6]}
+    lane_empty = {"type": 4, "traj_x": [], "traj_y": []}
+    lanes = [lane_empty, lane_a, lane_b]
+    assert ego_crossed_lane_divider([(5.0, 1.8)], 2.0, lanes) is True
+    assert ego_crossed_lane_divider([(5.0, 0.0)], 2.0, lanes) is False
+    assert ego_crossed_lane_divider([(5.0, 1.8)], 2.0, []) is False
+    assert _nearest_lane_heading(5.0, 0.1, lanes) == pytest.approx(0.0, abs=1e-6)
+    assert _nearest_lane_heading(500.0, 500.0, [lane_empty]) is None
+
+
+def test_wosac_bvh_only_stationary_and_multithread_exact_parity():
+    """Verify polyline-direct BVH, 4-corner joint traversal, stationary cache, and 1t vs 4t determinism."""
+    import pufferlib._C  # noqa: F401
+    from pufferlib.ocean.benchmark import map_metric_features
+
+    rng = np.random.default_rng(99)
+    # Build cyclic + non-cyclic + 1-point polylines at UTM-scale coordinates
+    base_x, base_y = 5.5e5, 4.2e6
+    theta = np.linspace(0.0, 2.0 * np.pi, 20, dtype=np.float64)
+    p0x = (base_x + np.cos(theta) * 15.0).astype(np.float32)
+    p0y = (base_y + np.sin(theta) * 15.0).astype(np.float32)
+    p0x[-1] = p0x[0]
+    p0y[-1] = p0y[0]
+    p1x = (base_x + np.linspace(-25.0, 25.0, 15)).astype(np.float32)
+    p1y = (base_y + np.full(15, 22.0)).astype(np.float32)
+    p2x = np.array([base_x], dtype=np.float32)
+    p2y = np.array([base_y], dtype=np.float32)
+
+    px = torch.from_numpy(np.concatenate([p0x, p1x, p2x]))
+    py = torch.from_numpy(np.concatenate([p0y, p1y, p2y]))
+    plens = torch.tensor([len(p0x), len(p1x), 1], dtype=torch.int64)
+
+    segs_full = map_metric_features.prepare_road_edge_segments(px, py, plens)
+    segs_bvh = map_metric_features.prepare_road_edge_bvh_only(px, py, plens)
+    assert segs_bvh.get("_bvh_only") is True and segs_bvh.get("_bvh_handle", -1) > 0
+
+    A, R, T = 8, 4, 25
+    cx = torch.from_numpy((base_x + rng.uniform(-20.0, 20.0, size=(A, R, T))).astype(np.float32))
+    cy = torch.from_numpy((base_y + rng.uniform(-20.0, 25.0, size=(A, R, T))).astype(np.float32))
+    heading = torch.from_numpy(rng.uniform(-np.pi, np.pi, size=(A, R, T)).astype(np.float32))
+    length = torch.from_numpy(rng.uniform(2.0, 5.0, size=(A, R)).astype(np.float32))
+    width = torch.from_numpy(rng.uniform(1.0, 2.2, size=(A, R)).astype(np.float32))
+    valid = torch.from_numpy(rng.random(size=(A, R, T)) > 0.15)
+    # Inject repeated stationary frames + NaN frame
+    cx[0, :, 5:15] = cx[0, :, 4:5]
+    cy[0, :, 5:15] = cy[0, :, 4:5]
+    heading[0, :, 5:15] = heading[0, :, 4:5]
+    cx[1, 0, 3] = float("nan")
+    valid[1, 0, 3] = True
+
+    old_nt = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        out_full_1t = map_metric_features.compute_distance_to_road_edge_precomputed(
+            cx, cy, length, width, heading, valid, segs_full
+        )
+        out_bvh_1t = map_metric_features.compute_distance_to_road_edge_precomputed(
+            cx, cy, length, width, heading, valid, segs_bvh
+        )
+        torch.set_num_threads(4)
+        out_bvh_4t = map_metric_features.compute_distance_to_road_edge_precomputed(
+            cx, cy, length, width, heading, valid, segs_bvh
+        )
+    finally:
+        torch.set_num_threads(old_nt)
+
+    assert torch.equal(torch.isnan(out_full_1t), torch.isnan(out_bvh_1t))
+    fin = torch.isfinite(out_full_1t)
+    assert torch.equal(out_full_1t[fin], out_bvh_1t[fin])
+    assert torch.equal(torch.isnan(out_bvh_1t), torch.isnan(out_bvh_4t))
+    assert torch.equal(out_bvh_1t[fin], out_bvh_4t[fin])
+
+    # Empty polylines edge case
+    empty_bvh = map_metric_features.prepare_road_edge_bvh_only(
+        torch.empty(0, dtype=torch.float32),
+        torch.empty(0, dtype=torch.float32),
+        torch.empty(0, dtype=torch.int64),
+    )
+    assert empty_bvh["empty"] is True
+
+
+def test_wosac_nearest_ttc_histogram_and_kinematics_adversarial():
+    """Verify AVX2 nearest/TTC (R=1 & R=8, concentric/overlapping/NaN), histogram LL, and kinematics parity."""
+    import pufferlib._C  # noqa: F401
+    from pufferlib.ocean.benchmark import estimators, interaction_features, kinematic_features, metrics
+
+    rng = np.random.default_rng(2027)
+    old_nt = torch.get_num_threads()
+    try:
+        for R in (1, 8):
+            A, T = 14, 18
+            cx = torch.from_numpy(rng.uniform(-25.0, 25.0, size=(A, R, T)).astype(np.float32))
+            cy = torch.from_numpy(rng.uniform(-25.0, 25.0, size=(A, R, T)).astype(np.float32))
+            length = torch.from_numpy(rng.uniform(2.0, 5.5, size=(A, R)).astype(np.float32))
+            width = torch.from_numpy(rng.uniform(1.0, 2.5, size=(A, R)).astype(np.float32))
+            heading = torch.from_numpy(rng.uniform(-np.pi, np.pi, size=(A, R, T)).astype(np.float32))
+            valid = torch.from_numpy(rng.random(size=(A, R, T)) > 0.1)
+            # Concentric overlapping pair (sd < 0, d2 == 0) + NaN coordinate
+            cx[1, 0, 5] = cx[0, 0, 5]
+            cy[1, 0, 5] = cy[0, 0, 5]
+            valid[0, 0, 5] = True
+            valid[1, 0, 5] = True
+            cx[2, 0, 7] = float("nan")
+            valid[2, 0, 7] = True
+            eval_mask = torch.zeros(A, dtype=torch.bool)
+            eval_mask[[0, 1, 2, 5, 9, 13]] = True
+
+            torch.set_num_threads(1)
+            d_1t = interaction_features.compute_distance_to_nearest_object(
+                cx, cy, length, width, heading, valid, eval_mask, corner_rounding_factor=0.7
+            )
+            t_1t = interaction_features.compute_time_to_collision(
+                cx, cy, length, width, heading, valid, eval_mask, seconds_per_step=0.1
+            )
+            torch.set_num_threads(4)
+            d_4t = interaction_features.compute_distance_to_nearest_object(
+                cx, cy, length, width, heading, valid, eval_mask, corner_rounding_factor=0.7
+            )
+            t_4t = interaction_features.compute_time_to_collision(
+                cx, cy, length, width, heading, valid, eval_mask, seconds_per_step=0.1
+            )
+            # Bit-exact 1t vs 4t
+            assert torch.equal(torch.isnan(d_1t), torch.isnan(d_4t))
+            assert torch.equal(d_1t[torch.isfinite(d_1t)], d_4t[torch.isfinite(d_4t)])
+            assert torch.equal(torch.isnan(t_1t), torch.isnan(t_4t))
+            assert torch.equal(t_1t[torch.isfinite(t_1t)], t_4t[torch.isfinite(t_4t)])
+
+            # Parity vs true upstream float64 PyTorch oracle (compute_signed_distances.amin)
+            d_ref = interaction_features.compute_signed_distances(
+                cx.double(), cy.double(), length.double(), width.double(), heading.double(), valid, eval_mask, 0.7
+            ).amin(dim=1).float()
+            t_ref = interaction_features.compute_time_to_collision(
+                cx.double(), cy.double(), length.double(), width.double(), heading.double(), valid, eval_mask, 0.1
+            ).float()
+            assert torch.equal(torch.isnan(d_1t), torch.isnan(d_ref))
+            fin_d = torch.isfinite(d_1t)
+            assert float((d_1t[fin_d] - d_ref[fin_d]).abs().max().item()) < 1e-4
+            assert torch.equal(torch.isnan(t_1t), torch.isnan(t_ref))
+            fin_t = torch.isfinite(t_1t)
+            assert float((t_1t[fin_t] - t_ref[fin_t]).abs().max().item()) < 1e-4
+
+        # Histogram LL: exact parity on bin edges, NaNs, all-NaN rows, min==max, num_bins=1/10/100, indep True/False
+        for indep in (True, False):
+            for nb, lo, hi in ((1, 0.0, 1.0), (10, -5.0, 40.0), (11, -0.628, 0.628), (100, 0.0, 25.0), (5, 2.0, 2.0)):
+                A, R, T = 12, 16, 20
+                edges = np.linspace(lo, hi, nb + 1)
+                sim = rng.uniform(lo - 3.0, hi + 3.0, size=(A, R, T)).astype(np.float32)
+                log = rng.uniform(lo - 3.0, hi + 3.0, size=(A, 1, T)).astype(np.float64)
+                # Inject exact bin boundaries, NaNs, and an all-NaN agent row
+                sim[0, : len(edges), 0] = edges[: min(len(edges), R)].astype(np.float32)
+                log[0, 0, : min(len(edges), T)] = edges[: min(len(edges), T)]
+                sim[1, :, :] = np.nan
+                sim[2, 0, 3] = np.nan
+                log[2, 0, 3] = np.nan
+
+                got = estimators.log_likelihood_estimate_timeseries(log, sim, lo, hi, nb, 0.1, indep)
+                if indep:
+                    ref = estimators.histogram_estimate(log.reshape(A, T), sim.reshape(A, R * T), lo, hi, nb, 0.1)
+                else:
+                    ref = estimators.histogram_estimate(
+                        log.reshape(A * T, 1), sim.transpose(0, 2, 1).reshape(A * T, R), lo, hi, nb, 0.1
+                    ).reshape(A, T)
+                assert got.dtype == np.float64 and got.shape == (A, T)
+                assert float(np.max(np.abs(got - ref))) < 1e-12
+
+        # Kinematic features: T in (1, 2, 3, 4, 5, 31) + angle wrap boundaries + NaNs
+        for T in (1, 2, 3, 4, 5, 31):
+            for dt in (np.float32, np.float64):
+                x = rng.normal(0.0, 20.0, size=(6, 4, T)).astype(dt)
+                y = rng.normal(0.0, 20.0, size=(6, 4, T)).astype(dt)
+                h = rng.uniform(-3.0 * np.pi, 3.0 * np.pi, size=(6, 4, T)).astype(dt)
+                if T >= 3:
+                    h[0, 0, 0] = dt(-np.pi)
+                    h[0, 0, 2] = dt(np.pi - 1e-6)
+                    x[1, 0, 1] = dt(np.nan)
+                got_k = metrics.compute_kinematic_features(x, y, h, seconds_per_step=0.1)
+                dpos = kinematic_features.central_diff(np.stack([x, y], axis=0), pad_value=np.nan)
+                ls_r = np.linalg.norm(dpos, ord=2, axis=0) / 0.1
+                la_r = kinematic_features.central_diff(ls_r, pad_value=np.nan) / 0.1
+                dhs_r = kinematic_features._wrap_angle(kinematic_features.central_diff(h, pad_value=np.nan) * 2) / 2
+                dh_r = dhs_r / 0.1
+                d2h_r = kinematic_features._wrap_angle(kinematic_features.central_diff(dhs_r, pad_value=np.nan) * 2) / 2 / 0.01
+                for g_arr, r_arr in zip(got_k, (ls_r, la_r, dh_r, d2h_r)):
+                    assert g_arr.dtype == np.float64 and g_arr.shape == r_arr.shape
+                    assert np.array_equal(np.isnan(g_arr), np.isnan(r_arr))
+                    fin = ~np.isnan(r_arr)
+                    if fin.any():
+                        assert float(np.max(np.abs(g_arr[fin] - r_arr[fin]))) < 1e-12
+    finally:
+        torch.set_num_threads(old_nt)
+
+
+def test_womd_crc32c_protobuf_and_binary_reader_adversarial(tmp_path: Path):
+    """Verify 3-way SSE4.2 CRC32C, C protobuf parser, TFRecord extractor, and C binary reader + adversarial errors."""
+    import struct
+    import sys
+
+    womd_dir = str(Path(__file__).resolve().parents[1] / "data_utils" / "womd")
+    if womd_dir not in sys.path:
+        sys.path.insert(0, womd_dir)
+    import tfrecord_reader as tr
+
+    from pufferlib.ocean.drive.drive import save_map_binary
+    from pufferlib.prediction import binary_reader as br
+
+    # 1. CRC32C exact parity across 3-way SSE4.2 boundaries (3*256=768, 3*8192=24576)
+    rng = np.random.default_rng(314)
+    buf = rng.integers(0, 256, size=66000, dtype=np.uint8).tobytes()
+    for n in (0, 1, 7, 8, 255, 767, 768, 769, 4096, 24575, 24576, 24577, 49152, 65536):
+        assert tr.crc32c(buf[:n]) == tr._crc32c_python(buf[:n])
+
+    # 2. Protobuf builder helpers for synthetic + adversarial Waymo Scenario messages
+    def enc_varint(v: int) -> bytes:
+        if v < 0:
+            v += 1 << 64
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            if v:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    def enc_ld(fnum: int, payload: bytes) -> bytes:
+        return enc_varint((fnum << 3) | 2) + enc_varint(len(payload)) + payload
+
+    def enc_vi_field(fnum: int, val: int) -> bytes:
+        return enc_varint((fnum << 3) | 0) + enc_varint(val)
+
+    # Lane with >20 packed entries (heap growth), unpacked negative int64, and lane BEFORE id
+    packed_entries = b"".join(enc_varint(i) for i in range(1, 25))
+    lane_msg = enc_ld(9, packed_entries) + enc_vi_field(9, -42) + enc_vi_field(10, 99) + enc_ld(10, enc_varint(-1))
+    mf_lane_first = enc_ld(3, lane_msg) + enc_vi_field(1, 1001)
+    # Non-lane MapFeature (road_edge field 4) + skipped wire-1/wire-5 fields
+    mf_other = enc_vi_field(1, 2002) + enc_ld(4, b"\x00\x01\x02") + bytes([(7 << 3) | 1]) + b"\x00" * 8 + bytes([(8 << 3) | 5]) + b"\x00" * 4
+    scenario_bytes = enc_ld(5, b"sc_test_01") + enc_ld(8, mf_lane_first) + enc_ld(8, mf_other)
+
+    c_sid, c_conn = tr.parse_scenario_connectivity(scenario_bytes)
+    p_sid, p_conn = tr._parse_scenario_connectivity_python(scenario_bytes)
+    assert c_sid == p_sid == "sc_test_01"
+    assert c_conn == p_conn
+    assert c_conn[1001]["entry_lanes"] == list(range(1, 25)) + [-42]
+    assert c_conn[1001]["exit_lanes"] == [99, -1]
+
+    # Write TFRecord and verify extract_connectivity_from_tfrecord
+    def write_tfr(path: Path, payloads: list[bytes]):
+        with open(path, "wb") as f:
+            for pay in payloads:
+                hdr = struct.pack("<Q", len(pay))
+                f.write(hdr + struct.pack("<I", tr.masked_crc32c(hdr)) + pay + struct.pack("<I", tr.masked_crc32c(pay)))
+
+    tfr_path = tmp_path / "valid.tfrecord"
+    write_tfr(tfr_path, [scenario_bytes])
+    assert tr.extract_connectivity_from_tfrecord(tfr_path) == {"sc_test_01": p_conn}
+
+    # Adversarial malformed protobufs & corrupted TFRecords
+    with pytest.raises(ValueError):
+        tr.parse_scenario_connectivity(b"\x80")  # truncated varint
+    with pytest.raises(ValueError):
+        tr.parse_scenario_connectivity(enc_varint((5 << 3) | 2) + enc_varint(999) + b"abc")  # length overflow
+    with pytest.raises(ValueError):
+        tr.parse_scenario_connectivity(bytes([(1 << 3) | 3]))  # unsupported wire type 3
+    with pytest.raises(UnicodeDecodeError):
+        tr.parse_scenario_connectivity(enc_ld(5, b"\xff\xfe"))  # invalid UTF-8 scenario_id
+
+    bad_crc_path = tmp_path / "bad_crc.tfrecord"
+    raw_tfr = bytearray(tfr_path.read_bytes())
+    raw_tfr[-1] ^= 0xFF
+    bad_crc_path.write_bytes(bytes(raw_tfr))
+    with pytest.raises(ValueError, match="CRC32C mismatch"):
+        tr.extract_connectivity_from_tfrecord(bad_crc_path)
+
+    trunc_tfr = tmp_path / "trunc.tfrecord"
+    trunc_tfr.write_bytes(tfr_path.read_bytes()[:10])
+    with pytest.raises(EOFError):
+        tr.extract_connectivity_from_tfrecord(trunc_tfr)
+
+    # 3. C binary_reader exact parity + writeable check + truncated error
+    bin_path = tmp_path / "test_bin.bin"
+    map_data = {
+        "metadata": {"sdc_track_index": 0, "tracks_to_predict": [{"track_index": 0}]},
+        "objects": [
+            {
+                "id": 7,
+                "type": "vehicle",
+                "position": [{"x": float(t), "y": float(t) * 0.5, "z": 0.1} for t in range(10)],
+                "velocity": [{"x": 1.0, "y": 0.5, "z": 0.0} for _ in range(10)],
+                "heading": [0.2] * 10,
+                "valid": [1] * 10,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.5,
+                "goalPosition": {"x": 9.0, "y": 4.5, "z": 0.1},
+                "mark_as_expert": 1,
+            }
+        ],
+        "roads": [
+            {
+                "id": 11,
+                "type": "lane",
+                "map_element_id": 2,
+                "geometry": [{"x": 0.0, "y": 0.0, "z": 0.0}, {"x": 5.0, "y": 0.0, "z": 0.0}],
+                "exit_lanes": [12, 13],
+            },
+            {
+                "id": 12,
+                "type": "lane",
+                "map_element_id": 2,
+                "geometry": [],
+                "exit_lanes": [],
+            },
+        ],
+    }
+    save_map_binary(map_data, str(bin_path), unique_map_id=9, trajectory_length=10)
+    d_c = br.read_binary_scenario(str(bin_path))
+    d_py = br._read_binary_scenario_python(str(bin_path))
+    assert d_c["sdc_track_index"] == d_py["sdc_track_index"]
+    assert d_c["tracks_to_predict"] == d_py["tracks_to_predict"]
+    assert len(d_c["objects"]) == len(d_py["objects"]) == 1
+    assert len(d_c["roads"]) == len(d_py["roads"]) == 2
+    for k, v1 in d_c["objects"][0].items():
+        v2 = d_py["objects"][0][k]
+        if isinstance(v1, np.ndarray):
+            assert v1.dtype == v2.dtype and v1.shape == v2.shape and v1.flags.writeable
+            assert np.array_equal(v1, v2)
+        else:
+            assert type(v1) is type(v2) and v1 == v2
+    for r1, r2 in zip(d_c["roads"], d_py["roads"]):
+        for k, v1 in r1.items():
+            v2 = r2[k]
+            if isinstance(v1, np.ndarray):
+                assert v1.dtype == v2.dtype and v1.shape == v2.shape and v1.flags.writeable
+                assert np.array_equal(v1, v2)
+            else:
+                assert type(v1) is type(v2) and v1 == v2
+
+    trunc_bin = tmp_path / "trunc.bin"
+    trunc_bin.write_bytes(bin_path.read_bytes()[:20])
+    with pytest.raises(ValueError):
+        br.read_binary_scenario(str(trunc_bin))
+
+
+def test_zero_runtime_warnings_on_eval_and_wosac_pipeline(tmp_path: Path, monkeypatch):
+    """Verify Evaluator (dummy/PDM) and WOSACEvaluator.compute_metrics emit zero RuntimeWarnings."""
+    import warnings
+
+    from pufferlib.evaluation.config import EvaluatorConfig
+    from pufferlib.evaluation.evaluator import Evaluator
+    from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator
+    from pufferlib.ocean.drive.drive import Drive, save_map_binary
+    from pufferlib.planning import IDMPlanner, PDMConfig, PDMPlanner
+
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    t_len = 30
+    map_data = {
+        "metadata": {"sdc_track_index": 0, "tracks_to_predict": [{"track_index": 0}]},
+        "objects": [
+            {
+                "id": 1,
+                "type": "vehicle",
+                "position": [{"x": float(t) * 0.5, "y": 0.0, "z": 0.0} for t in range(t_len)],
+                "velocity": [{"x": 5.0, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+                "heading": [0.0] * t_len,
+                "valid": [1] * t_len,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.6,
+                "goalPosition": {"x": 20.0, "y": 0.0, "z": 0.0},
+                "mark_as_expert": 0,
+            },
+            {
+                "id": 2,
+                "type": "vehicle",
+                "position": [{"x": 25.0 + float(t) * 0.4, "y": 3.5, "z": 0.0} for t in range(t_len)],
+                "velocity": [{"x": 4.0, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+                "heading": [0.0] * t_len,
+                "valid": [1] * t_len,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.6,
+                "goalPosition": {"x": 60.0, "y": 3.5, "z": 0.0},
+                "mark_as_expert": 0,
+            },
+        ],
+        "roads": [
+            {
+                "id": 100,
+                "type": "lane",
+                "map_element_id": 2,
+                "geometry": [{"x": float(x), "y": 0.0, "z": 0.0} for x in range(-10, 80, 5)],
+                "exit_lanes": [],
+            },
+            {
+                "id": 101,
+                "type": "road_edge",
+                "map_element_id": 15,
+                "geometry": [{"x": float(x), "y": 6.0, "z": 0.0} for x in range(-10, 80, 5)],
+            },
+            {
+                "id": 102,
+                "type": "road_edge",
+                "map_element_id": 15,
+                "geometry": [{"x": float(x), "y": -4.0, "z": 0.0} for x in range(-10, 80, 5)],
+            },
+        ],
+    }
+    save_map_binary(map_data, str(split_dir / "map_000000.bin"), unique_map_id=0, trajectory_length=t_len)
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(tmp_path))
+
+    lb = np.array([-1.0, -1.0], dtype=np.float32)
+    ub = np.array([1.0, 1.0], dtype=np.float32)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        for ego_factory in (
+            lambda env, _ac, _other, ego_i: IDMPlanner(
+                env=env, agent_indices=[ego_i], horizon=1, action_lb=lb, action_ub=ub
+            ),
+            lambda env, _ac, other, ego_i: PDMPlanner(
+                env=env,
+                agent_idx=ego_i,
+                action_lb=lb,
+                action_ub=ub,
+                config=PDMConfig(
+                    horizon=10,
+                    episode_length=t_len,
+                    velocity_fractions=(0.5, 1.0),
+                    lateral_offsets=(-0.5, 0.0, 0.5),
+                ),
+                other_planner=other,
+            ),
+        ):
+            cfg = EvaluatorConfig(
+                split="testing",
+                num_maps=1,
+                map_pool_size=1,
+                episode_length=t_len,
+                goal_behavior=3,
+                viz=False,
+                output_dir=str(tmp_path / "out"),
+                env_reward_overrides={"num_maps": 1},
+            )
+            ev = Evaluator(
+                config=cfg,
+                ego_planner_factory=ego_factory,
+                other_planner_factory=lambda env, _ac, ego_i: IDMPlanner(
+                    env=env,
+                    agent_indices=[i for i in range(env.num_agents) if i != ego_i],
+                    horizon=1,
+                    action_lb=lb,
+                    action_ub=ub,
+                ),
+            )
+            res = ev.run([0])
+            assert res.get("total_maps") == 1 or len(ev.all_metrics) == 1
+
+        env = Drive(
+            data_root=str(tmp_path),
+            split="testing",
+            num_maps=1,
+            num_agents=2,
+            episode_length=t_len,
+            init_steps=0,
+            goal_behavior=3,
+        )
+        env.reset(seed=0)
+        gt = env.get_ground_truth_trajectories()
+        st = env.get_global_agent_state()
+        re = env.get_road_edge_polylines()
+        env.close()
+        N, _, T = gt["x"].shape
+        sim = {
+            "x": np.broadcast_to(gt["x"], (N, 4, T)).copy(),
+            "y": np.broadcast_to(gt["y"], (N, 4, T)).copy(),
+            "z": np.broadcast_to(gt["z"], (N, 4, T)).copy(),
+            "heading": np.broadcast_to(gt["heading"], (N, 4, T)).copy(),
+            "id": np.broadcast_to(gt["id"][:, :, None], (N, 4, T)).copy(),
+        }
+        wev = WOSACEvaluator({"train": {"device": "cpu"}, "eval": {"wosac_num_rollouts": 4, "wosac_init_steps": 0}})
+        agg = wev.compute_metrics(gt, sim, st, re, aggregate_results=True)
+        assert np.isfinite(agg["realism_meta_score"])
+
+    rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert len(rt_warns) == 0, f"Unexpected RuntimeWarnings: {[str(w.message) for w in rt_warns]}"
+
+

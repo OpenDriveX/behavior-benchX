@@ -158,6 +158,7 @@ def compute_kinematic_features(
         and isinstance(y, np.ndarray)
         and isinstance(heading, np.ndarray)
         and x.ndim >= 1
+        and x.shape[-1] >= 2
         and x.shape == y.shape == heading.shape
         and x.dtype in (np.float32, np.float64)
         and y.dtype in (np.float32, np.float64)
