@@ -1662,6 +1662,17 @@ def test_map_asset_cache_same_second_same_size_overwrite(tmp_path: Path):
     x_c = _read_agent0_world_x(tmp_path)
     assert np.isclose(x_c, -180.0, atol=1e-4)
 
+    # 4. Old-mtime file overwritten in-place and rolled back with os.utime (same dev/ino/size/mtime, new ctime)
+    old_ts = 1_600_000_000.0
+    os.utime(map_path, (old_ts, old_ts))
+    x_old = _read_agent0_world_x(tmp_path)
+    assert np.isclose(x_old, -180.0, atol=1e-4)
+    save_map_binary(_make_map(420.0, -75.0), str(map_path), 0)
+    os.utime(map_path, (old_ts, old_ts))
+    assert map_path.stat().st_size == size_a
+    x_d = _read_agent0_world_x(tmp_path)
+    assert np.isclose(x_d, 420.0, atol=1e-4)
+
 
 def test_cpp_tokenizer_bounds_nan_and_shape_guards():
     """Adversarial boundary tests for interpolate_polylines_batch, match_map_tokens_cpu & match_tokens_step_cpu."""
@@ -3445,11 +3456,221 @@ def test_multiprocessing_shutdown_zero_leaked_semaphores(tmp_path: Path):
     assert not leaked_files, f"Leftover /dev/shm semaphores: {leaked_files}"
 
 
+def test_smart_motion_token_large_coord_exact_parity():
+    """Regression [Major-1]: SMART motion token SIMD rsqrt scan stays bit-exact at coords in [1024, 10000)."""
+    import pufferlib._C  # noqa: F401
+
+    match_step_op = torch.ops.pufferlib.match_tokens_step_cpu
+    rng = np.random.default_rng(2026)
+
+    for base in (1024.0, 2048.0, 4096.0, 8200.0):
+        # Construct K=512 codebook near `base` with tight near-tied distances and mismatched box size
+        # so the 2D centroid KD-tree bails out into the AVX-512/AVX2 rsqrt-filtered SIMD scan.
+        K = 512
+        offsets = rng.uniform(-0.05, 0.05, size=(K, 4, 2))
+        cb = np.full((K, 4, 2), base, dtype=np.float64) + offsets
+        # Plant an exact winning token at the very end (idx=K-1) differing by < 2e-3 from competitors
+        q_box = np.array(
+            [
+                [base + 2.4, base + 1.0],
+                [base - 2.4, base + 1.0],
+                [base - 2.4, base - 1.0],
+                [base + 2.4, base - 1.0],
+            ],
+            dtype=np.float64,
+        )
+        cb[K - 1] = np.full((4, 2), base, dtype=np.float64)
+        # Put closely competing tokens around idx=0..K-2 within ~1e-3 of idx=K-1
+        cb[0] = cb[K - 1] + np.array([[0.002, 0.002]] * 4)
+        cb_t = torch.from_numpy(cb)
+        cb_sum_t = cb_t.sum(dim=1).contiguous()
+
+        # Multiple queries around q_box + exact query near cb[K-1]
+        queries = np.stack(
+            [
+                q_box,
+                q_box + 0.0007,
+                cb[K - 1] + np.array([[1e-4, -1e-4]] * 4),
+                cb[K - 1] + np.array([[0.0, 0.0]] * 4),
+            ],
+            axis=0,
+        )
+        q_t = torch.from_numpy(queries)
+
+        got = match_step_op(q_t, cb_t, cb_sum_t)
+        # Exact float64 reference
+        diff = q_t[:, None, :, :] - cb_t[None, :, :, :]
+        dists = torch.sqrt((diff * diff).sum(dim=-1)).sum(dim=-1)
+        ref = torch.argmin(dists, dim=-1)
+        assert torch.equal(got, ref), f"Mismatch at base={base}: got={got.tolist()} vs ref={ref.tolist()}"
+
+    # Also verify NaN in any single query coordinate falls back safely without UB/crash
+    cb_small = torch.from_numpy(rng.uniform(-5.0, 5.0, size=(64, 4, 2)))
+    cb_small_sum = cb_small.sum(dim=1).contiguous()
+    q_nan = torch.zeros((2, 4, 2), dtype=torch.float64)
+    q_nan[0, 3, 1] = float("nan")
+    got_nan = match_step_op(q_nan, cb_small, cb_small_sum)
+    assert got_nan.shape == (2,)
+    assert 0 <= int(got_nan[0].item()) < 64 and 0 <= int(got_nan[1].item()) < 64
 
 
+def test_smart_cpu_weight_data_inplace_mutation_parity():
+    """Regression [Major-2]: AttentionLayer and FourierEmbedding reflect .data in-place weight mutations."""
+    from pufferlib.prediction.smart.attention_layer import AttentionLayer
+    from pufferlib.prediction.smart.fourier_embedding import FourierEmbedding
+
+    torch.manual_seed(42)
+
+    # 1. AttentionLayer (has_pos_emb=True, CPU eval) under param.data.mul_(2.0)
+    layer = AttentionLayer(hidden_dim=64, num_heads=8, head_dim=8, dropout=0.0, bipartite=True, has_pos_emb=True).eval()
+    x_src = torch.randn(24, 64)
+    x_dst = torch.randn(16, 64)
+    r = torch.randn(96, 64)
+    dst = torch.repeat_interleave(torch.arange(16), 6)
+    src = torch.randint(0, 24, (96,))
+    edge_index = torch.stack((src, dst), dim=0)
+
+    def _ref_attn(mod, xs, xd, rel, ei):
+        # Enable grad temporarily to bypass eval C++ fast path and run exact PyTorch reference
+        with torch.enable_grad():
+            return mod((xs, xd), rel, ei).detach()
+
+    with torch.no_grad():
+        # Warm initial forward
+        y0_fast = layer((x_src, x_dst), r, edge_index)
+        y0_ref = _ref_attn(layer, x_src, x_dst, r, edge_index)
+        assert float((y0_fast - y0_ref).abs().max().item()) < 1e-4
+
+        # Mutate via .data (does NOT increment tensor._version!)
+        layer.to_k_r.weight.data.mul_(2.0)
+        layer.to_v_r.weight.data.mul_(2.0)
+        layer.to_v_r.bias.data.add_(0.5)
+        layer.attn_prenorm_r.weight.data.mul_(1.5)
+
+        y1_fast = layer((x_src, x_dst), r, edge_index)
+        y1_ref = _ref_attn(layer, x_src, x_dst, r, edge_index)
+        err_attn = float((y1_fast - y1_ref).abs().max().item())
+        assert err_attn < 1e-4, f"Stale AttentionLayer CPU r-weights after .data mutation: max err={err_attn}"
+
+    # 2. FourierEmbedding for D=1 and D=3 under param.data.mul_(2.0)
+    for d_in in (1, 3):
+        fe = FourierEmbedding(input_dim=d_in, hidden_dim=64, num_freq_bands=64).eval()
+        c_in = torch.randn(48, d_in)
+
+        def _ref_fe(mod, cin):
+            with torch.enable_grad():
+                return mod(cin).detach()
+
+        with torch.no_grad():
+            f0_fast = fe(c_in)
+            f0_ref = _ref_fe(fe, c_in)
+            assert float((f0_fast - f0_ref).abs().max().item()) < 1e-4
+
+            fe.freqs.weight.data.mul_(2.0)
+            fe.mlps[0][0].weight.data.mul_(2.0)
+            fe.mlps[0][3].weight.data.mul_(2.0)
+
+            f1_fast = fe(c_in)
+            f1_ref = _ref_fe(fe, c_in)
+            err_fe = float((f1_fast - f1_ref).abs().max().item())
+            assert err_fe < 1e-4, f"Stale FourierEmbedding(D={d_in}) weights after .data mutation: max err={err_fe}"
 
 
+def test_vector_mp_close_after_send_without_recv_is_fast(tmp_path: Path):
+    """Regression [Minor-1]: vector.Multiprocessing.close() after send() without recv() does not stall 5s/worker."""
+    import subprocess
+    import sys
+
+    probe = tmp_path / "mp_send_close_probe.py"
+    probe.write_text(
+        "import time\n"
+        "import gymnasium\n"
+        "import numpy as np\n"
+        "import pufferlib\n"
+        "import pufferlib.vector\n"
+        "\n"
+        "class SlowStepEnv(pufferlib.PufferEnv):\n"
+        "    def __init__(self, buf=None, seed=0):\n"
+        "        self.single_observation_space = gymnasium.spaces.Box(low=-1, high=1, shape=(4,), dtype=np.float32)\n"
+        "        self.single_action_space = gymnasium.spaces.Discrete(2)\n"
+        "        self.num_agents = 1\n"
+        "        super().__init__(buf)\n"
+        "\n"
+        "    def reset(self, seed=0):\n"
+        "        self.observations[:] = 0.0\n"
+        "        return self.observations, []\n"
+        "\n"
+        "    def step(self, actions):\n"
+        "        time.sleep(0.08)\n"
+        "        self.observations[:] = 1.0\n"
+        "        self.rewards[:] = 0.0\n"
+        "        self.terminals[:] = False\n"
+        "        self.truncations[:] = False\n"
+        "        return self.observations, self.rewards, self.terminals, self.truncations, [{'ok': 1}]\n"
+        "\n"
+        "    def close(self):\n"
+        "        pass\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        "    vec = pufferlib.vector.make(SlowStepEnv, backend=pufferlib.vector.Multiprocessing, num_envs=2, num_workers=2)\n"
+        "    vec.async_reset(seed=0)\n"
+        "    vec.recv()\n"
+        "    vec.send(np.zeros((vec.num_agents,), dtype=np.int64))\n"
+        "    time.sleep(0.01)\n"
+        "    t0 = time.monotonic()\n"
+        "    vec.close()\n"
+        "    elapsed = time.monotonic() - t0\n"
+        "    assert elapsed < 1.5, f'close() stalled after send() without recv(): {elapsed:.2f}s'\n"
+    )
+    res = subprocess.run(
+        [sys.executable, str(probe)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        check=False,
+    )
+    assert res.returncode == 0, f"probe failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "leaked semaphore" not in res.stderr, f"Semaphore leak detected:\n{res.stderr}"
 
 
+def test_wosac_cpu_extreme_distance_clamp_and_bvh_validation():
+    """Regression [Minor-2]: WOSAC distance clamps >1e10 to EXTREMELY_LARGE_DISTANCE and validates BVH inputs."""
+    import pufferlib._C  # noqa: F401
+    from pufferlib.ocean.benchmark.interaction_features import (
+        EXTREMELY_LARGE_DISTANCE,
+        compute_distance_to_nearest_object,
+        compute_signed_distances,
+    )
 
+    # Agents separated by 2e10 (> EXTREMELY_LARGE_DISTANCE = 1e10)
+    cx = torch.tensor([[[0.0]], [[2.0e10]]], dtype=torch.float32)
+    cy = torch.zeros((2, 1, 1), dtype=torch.float32)
+    length = torch.full((2, 1, 1), 4.5, dtype=torch.float32)
+    width = torch.full((2, 1, 1), 2.0, dtype=torch.float32)
+    heading = torch.zeros((2, 1, 1), dtype=torch.float32)
+    valid = torch.ones((2, 1, 1), dtype=torch.bool)
+    ev_mask = torch.tensor([True, True], dtype=torch.bool)
+
+    got = compute_distance_to_nearest_object(cx, cy, length, width, heading, valid, ev_mask)
+    ref = compute_signed_distances(cx, cy, length, width, heading, valid, ev_mask).amin(dim=1)
+    assert torch.equal(got, ref), f"Expected clamp to {EXTREMELY_LARGE_DISTANCE}, got {got} vs ref {ref}"
+    assert float(got[0, 0, 0].item()) == EXTREMELY_LARGE_DISTANCE
+
+    # prepare_road_edge_bvh_cpu dtype/shape guards
+    prep_op = torch.ops.pufferlib.prepare_road_edge_bvh_cpu
+    ok_f2 = torch.zeros((4, 2), dtype=torch.float32)
+    ok_f1 = torch.ones((4,), dtype=torch.float32)
+    ok_i1 = torch.zeros((4,), dtype=torch.int64)
+    ok_b1 = torch.zeros((4,), dtype=torch.bool)
+    assert prep_op(ok_f2, ok_f2, ok_f1, ok_i1, ok_i1, ok_b1, ok_b1, ok_b1, ok_b1) > 0
+    # Wrong dtype (float64)
+    with pytest.raises(RuntimeError):
+        prep_op(ok_f2.double(), ok_f2, ok_f1, ok_i1, ok_i1, ok_b1, ok_b1, ok_b1, ok_b1)
+    # Wrong shape (S mismatch)
+    with pytest.raises(RuntimeError):
+        prep_op(ok_f2, torch.zeros((3, 2), dtype=torch.float32), ok_f1, ok_i1, ok_i1, ok_b1, ok_b1, ok_b1, ok_b1)
+    # Wrong mask dtype (int64 instead of bool)
+    with pytest.raises(RuntimeError):
+        prep_op(ok_f2, ok_f2, ok_f1, ok_i1, ok_i1, ok_i1, ok_b1, ok_b1, ok_b1)
 
