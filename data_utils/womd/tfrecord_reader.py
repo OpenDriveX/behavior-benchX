@@ -45,19 +45,29 @@ def _make_crc32c_table() -> tuple[int, ...]:
 
 _CRC32C_TABLE = _make_crc32c_table()
 _C_CRC32C = None
-_C_CRC32C_CHECKED = False
+_C_PARSE_CONN = None
+_C_EXTRACT_TFRECORD = None
+_C_BINDINGS_CHECKED = False
 
 
-def _get_c_crc32c():
-    global _C_CRC32C, _C_CRC32C_CHECKED
-    if not _C_CRC32C_CHECKED:
-        _C_CRC32C_CHECKED = True
+def _load_c_bindings():
+    global _C_CRC32C, _C_PARSE_CONN, _C_EXTRACT_TFRECORD, _C_BINDINGS_CHECKED
+    if not _C_BINDINGS_CHECKED:
+        _C_BINDINGS_CHECKED = True
         try:
             from pufferlib.ocean.drive import binding as _drive_binding
 
             _C_CRC32C = getattr(_drive_binding, "crc32c_bytes", None)
+            _C_PARSE_CONN = getattr(_drive_binding, "parse_scenario_connectivity_bytes", None)
+            _C_EXTRACT_TFRECORD = getattr(_drive_binding, "extract_tfrecord_connectivity_file", None)
         except Exception:
             _C_CRC32C = None
+            _C_PARSE_CONN = None
+            _C_EXTRACT_TFRECORD = None
+
+
+def _get_c_crc32c():
+    _load_c_bindings()
     return _C_CRC32C
 
 
@@ -252,8 +262,8 @@ def _parse_map_feature(buf: bytes | memoryview, pos: int, end: int) -> tuple[int
     return feature_id, entry_lanes, exit_lanes
 
 
-def parse_scenario_connectivity(raw_bytes: bytes) -> tuple[str, dict[int, dict[str, list[int]]]]:
-    """Parse a serialized Waymo Scenario protobuf and return ``(scenario_id, connectivity)``."""
+def _parse_scenario_connectivity_python(raw_bytes: bytes) -> tuple[str, dict[int, dict[str, list[int]]]]:
+    """Pure-Python reference decoder for Waymo Scenario protobuf lane connectivity."""
     buf: bytes | memoryview = raw_bytes if isinstance(raw_bytes, bytes) else memoryview(raw_bytes)
     pos = 0
     end = len(buf)
@@ -288,8 +298,22 @@ def parse_scenario_connectivity(raw_bytes: bytes) -> tuple[str, dict[int, dict[s
     return scenario_id, connectivity
 
 
+def parse_scenario_connectivity(raw_bytes: bytes) -> tuple[str, dict[int, dict[str, list[int]]]]:
+    """Parse a serialized Waymo Scenario protobuf and return ``(scenario_id, connectivity)``."""
+    _load_c_bindings()
+    if _C_PARSE_CONN is not None:
+        try:
+            return _C_PARSE_CONN(raw_bytes)
+        except (TypeError, BufferError):
+            pass
+    return _parse_scenario_connectivity_python(raw_bytes)
+
+
 def extract_connectivity_from_tfrecord(tfrecord_path: str | Path) -> dict[str, dict[int, dict[str, list[int]]]]:
     """Extract ``scenario_id -> {lane_id: {entry_lanes, exit_lanes}}`` from a TFRecord file."""
+    _load_c_bindings()
+    if _C_EXTRACT_TFRECORD is not None:
+        return _C_EXTRACT_TFRECORD(str(tfrecord_path), True)
     result: dict[str, dict[int, dict[str, list[int]]]] = {}
     for raw in iter_tfrecord(tfrecord_path):
         sid, conn = parse_scenario_connectivity(raw)

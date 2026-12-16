@@ -20,9 +20,25 @@ _UNPACK_2I = struct.Struct("<2i").unpack_from
 _UNPACK_4I = struct.Struct("<4i").unpack_from
 _UNPACK_6F2I = struct.Struct("<6f2i").unpack_from
 
+_C_READ_BIN = None
+_C_READ_BIN_CHECKED = False
 
-def read_binary_scenario(filepath: str) -> dict[str, Any]:
-    """Read a .bin scenario file and return structured data."""
+
+def _get_c_read_binary_scenario():
+    global _C_READ_BIN, _C_READ_BIN_CHECKED
+    if not _C_READ_BIN_CHECKED:
+        _C_READ_BIN_CHECKED = True
+        try:
+            from pufferlib.ocean.drive import binding as _drive_binding
+
+            _C_READ_BIN = getattr(_drive_binding, "read_binary_scenario_c", None)
+        except Exception:
+            _C_READ_BIN = None
+    return _C_READ_BIN
+
+
+def _read_binary_scenario_python(filepath: str) -> dict[str, Any]:
+    """Pure-Python reference reader for .bin scenario files."""
     with open(filepath, "rb") as f:
         buf = f.read()
 
@@ -121,6 +137,14 @@ def read_binary_scenario(filepath: str) -> dict[str, Any]:
         "objects": objects,
         "roads": roads,
     }
+
+
+def read_binary_scenario(filepath: str) -> dict[str, Any]:
+    """Read a .bin scenario file and return structured data."""
+    fn = _get_c_read_binary_scenario()
+    if fn is not None:
+        return fn(str(filepath))
+    return _read_binary_scenario_python(str(filepath))
 
 
 def list_binary_files(data_dir: str, split: str = "training") -> list[str]:

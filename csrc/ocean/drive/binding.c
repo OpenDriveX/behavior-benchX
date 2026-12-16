@@ -46,6 +46,9 @@ static PyObject* vec_get_road_lanes(PyObject* self, PyObject* args);
 static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args);
 static PyObject* shared_with_assets(PyObject* self, PyObject* args, PyObject* kwargs);
 static PyObject* crc32c_bytes(PyObject* self, PyObject* args);
+static PyObject* parse_scenario_connectivity_bytes(PyObject* self, PyObject* args);
+static PyObject* extract_tfrecord_connectivity_file(PyObject* self, PyObject* args);
+static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args);
 
 // Define MY_METHODS to include snapshot functions in the method table
 #define MY_METHODS \
@@ -77,7 +80,10 @@ static PyObject* crc32c_bytes(PyObject* self, PyObject* args);
     {"vec_get_road_lanes", vec_get_road_lanes, METH_VARARGS, "Return minimal ROAD_LANE polyline list for collision classification"}, \
     {"vec_rollout_c_native", vec_rollout_c_native, METH_VARARGS, "Fast C-level multi-rollout stepping for IDM / constant-velocity planners (algo_exact)"}, \
     {"shared_with_assets", (PyCFunction)shared_with_assets, METH_VARARGS | METH_KEYWORDS, "Scan maps and return retained MapAsset capsule alongside (agent_offsets, map_ids, num_envs)"}, \
-    {"crc32c_bytes", crc32c_bytes, METH_VARARGS, "Compute Castagnoli CRC32C checksum of a contiguous bytes-like buffer"}
+    {"crc32c_bytes", crc32c_bytes, METH_VARARGS, "Compute Castagnoli CRC32C checksum of a contiguous bytes-like buffer"}, \
+    {"parse_scenario_connectivity_bytes", parse_scenario_connectivity_bytes, METH_VARARGS, "Parse Waymo Scenario protobuf bytes and return (scenario_id, connectivity)"}, \
+    {"extract_tfrecord_connectivity_file", extract_tfrecord_connectivity_file, METH_VARARGS, "Read an uncompressed WOMD TFRecord file with CRC32C verification and extract lane connectivity"}, \
+    {"read_binary_scenario_c", read_binary_scenario_c, METH_VARARGS, "Fast C reader for .bin scenario files matching binary_reader.read_binary_scenario"}
 
 #include "../env_binding.h"
 
@@ -3724,14 +3730,116 @@ static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args) {
 }
 
 // ============================================================================
-// Hardware-accelerated / slicing-by-8 Castagnoli CRC32C (TFRecord verification)
+// Hardware-accelerated 3-way pipelined / slicing-by-8 Castagnoli CRC32C
 // ============================================================================
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if BBX_HAVE_X86_SIMD
 #include <nmmintrin.h>
+
+static uint32_t g_crc32c_shift_long[4][256];   // shift by 8192 bytes (65536 zero bits)
+static uint32_t g_crc32c_shift_short[4][256];  // shift by 256 bytes (2048 zero bits)
+static volatile int g_crc32c_shift_ready = 0;
+
+static uint32_t bbx_gf2_mat_vec(const uint32_t mat[32], uint32_t vec) {
+    uint32_t sum = 0u;
+    int i = 0;
+    while (vec) {
+        if (vec & 1u) sum ^= mat[i];
+        vec >>= 1;
+        i++;
+    }
+    return sum;
+}
+
+static void bbx_gf2_mat_sq(uint32_t dst[32], const uint32_t src[32]) {
+    for (int i = 0; i < 32; i++) {
+        dst[i] = bbx_gf2_mat_vec(src, src[i]);
+    }
+}
+
+static void bbx_crc32c_build_shift_table(int log2_bits, uint32_t tbl[4][256]) {
+    uint32_t odd[32], even[32];
+    odd[0] = 0x82F63B78u;
+    for (int i = 1; i < 32; i++) odd[i] = 1u << (i - 1);
+    uint32_t* cur = odd;
+    uint32_t* nxt = even;
+    for (int step = 0; step < log2_bits; step++) {
+        bbx_gf2_mat_sq(nxt, cur);
+        uint32_t* tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+    }
+    for (int b = 0; b < 4; b++) {
+        for (uint32_t v = 0; v < 256; v++) {
+            tbl[b][v] = bbx_gf2_mat_vec(cur, v << (b * 8));
+        }
+    }
+}
+
+static void bbx_crc32c_init_shift_tables(void) {
+    if (g_crc32c_shift_ready) return;
+    bbx_crc32c_build_shift_table(16, g_crc32c_shift_long);   // 2^16 bits = 8192 bytes
+    bbx_crc32c_build_shift_table(11, g_crc32c_shift_short);  // 2^11 bits = 256 bytes
+    g_crc32c_shift_ready = 1;
+}
+
+static inline uint32_t bbx_crc32c_apply_shift(const uint32_t tbl[4][256], uint32_t crc) {
+    return tbl[0][crc & 0xFFu] ^
+           tbl[1][(crc >> 8) & 0xFFu] ^
+           tbl[2][(crc >> 16) & 0xFFu] ^
+           tbl[3][(crc >> 24) & 0xFFu];
+}
+
 __attribute__((target("sse4.2")))
 static uint32_t bbx_crc32c_sse42(const uint8_t* data, size_t len) {
+    if (!g_crc32c_shift_ready) bbx_crc32c_init_shift_tables();
     uint64_t crc = 0xFFFFFFFFULL;
     const uint8_t* p = data;
+
+    // 3-way interleaved SSE4.2 pipeline saturates 3-cycle latency / 1-cycle throughput CRC unit
+    while (len >= 3 * 8192) {
+        uint64_t c0 = crc;
+        uint64_t c1 = 0ULL;
+        uint64_t c2 = 0ULL;
+        const uint8_t* p0 = p;
+        const uint8_t* p1 = p + 8192;
+        const uint8_t* p2 = p + 16384;
+        for (size_t k = 0; k < 8192; k += 8) {
+            uint64_t v0, v1, v2;
+            memcpy(&v0, p0 + k, 8);
+            memcpy(&v1, p1 + k, 8);
+            memcpy(&v2, p2 + k, 8);
+            c0 = _mm_crc32_u64(c0, v0);
+            c1 = _mm_crc32_u64(c1, v1);
+            c2 = _mm_crc32_u64(c2, v2);
+        }
+        uint32_t c01 = (uint32_t)c1 ^ bbx_crc32c_apply_shift(g_crc32c_shift_long, (uint32_t)c0);
+        crc = (uint64_t)((uint32_t)c2 ^ bbx_crc32c_apply_shift(g_crc32c_shift_long, c01));
+        p += 3 * 8192;
+        len -= 3 * 8192;
+    }
+
+    while (len >= 3 * 256) {
+        uint64_t c0 = crc;
+        uint64_t c1 = 0ULL;
+        uint64_t c2 = 0ULL;
+        const uint8_t* p0 = p;
+        const uint8_t* p1 = p + 256;
+        const uint8_t* p2 = p + 512;
+        for (size_t k = 0; k < 256; k += 8) {
+            uint64_t v0, v1, v2;
+            memcpy(&v0, p0 + k, 8);
+            memcpy(&v1, p1 + k, 8);
+            memcpy(&v2, p2 + k, 8);
+            c0 = _mm_crc32_u64(c0, v0);
+            c1 = _mm_crc32_u64(c1, v1);
+            c2 = _mm_crc32_u64(c2, v2);
+        }
+        uint32_t c01 = (uint32_t)c1 ^ bbx_crc32c_apply_shift(g_crc32c_shift_short, (uint32_t)c0);
+        crc = (uint64_t)((uint32_t)c2 ^ bbx_crc32c_apply_shift(g_crc32c_shift_short, c01));
+        p += 3 * 256;
+        len -= 3 * 256;
+    }
+
     while (len >= 8) {
         uint64_t v;
         memcpy(&v, p, 8);
@@ -3817,10 +3925,11 @@ static uint32_t bbx_crc32c_sw(const uint8_t* data, size_t len) {
 }
 
 static uint32_t bbx_crc32c_compute(const uint8_t* data, size_t len) {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if BBX_HAVE_X86_SIMD
     static int has_sse42 = -1;
     if (has_sse42 < 0) {
         has_sse42 = __builtin_cpu_supports("sse4.2") ? 1 : 0;
+        if (has_sse42) bbx_crc32c_init_shift_tables();
     }
     if (has_sse42) {
         return bbx_crc32c_sse42(data, len);
@@ -3829,6 +3938,11 @@ static uint32_t bbx_crc32c_compute(const uint8_t* data, size_t len) {
     return bbx_crc32c_arm64(data, len);
 #endif
     return bbx_crc32c_sw(data, len);
+}
+
+static inline uint32_t bbx_masked_crc32c_compute(const uint8_t* data, size_t len) {
+    uint32_t crc = bbx_crc32c_compute(data, len);
+    return (uint32_t)(((crc >> 15) | (crc << 17)) + 0xA282EAD8u);
 }
 
 static PyObject* crc32c_bytes(PyObject* self, PyObject* args) {
@@ -3851,6 +3965,959 @@ static PyObject* crc32c_bytes(PyObject* self, PyObject* args) {
     }
     PyBuffer_Release(&view);
     return PyLong_FromUnsignedLong((unsigned long)result);
+}
+
+// ============================================================================
+// Fast C Waymo Scenario Protobuf Wire Parser (lane connectivity)
+// Exact parity with data_utils/womd/tfrecord_reader.py
+// ============================================================================
+typedef struct {
+    int64_t lane_id;
+    int32_t entry_off;
+    int32_t entry_len;
+    int32_t exit_off;
+    int32_t exit_len;
+} BbxLaneConn;
+
+typedef struct {
+    const uint8_t* sid_ptr;
+    size_t sid_len;
+    BbxLaneConn* lanes;
+    size_t n_lanes;
+    size_t cap_lanes;
+    int64_t* id_pool;
+    size_t n_pool;
+    size_t cap_pool;
+    int bad_wire_type;
+} BbxScenarioConn;
+
+static void bbx_sconn_init(BbxScenarioConn* sc) {
+    memset(sc, 0, sizeof(*sc));
+}
+
+static void bbx_sconn_reset(BbxScenarioConn* sc) {
+    sc->sid_ptr = NULL;
+    sc->sid_len = 0;
+    sc->n_lanes = 0;
+    sc->n_pool = 0;
+    sc->bad_wire_type = -1;
+}
+
+static void bbx_sconn_free(BbxScenarioConn* sc) {
+    free(sc->lanes);
+    free(sc->id_pool);
+    memset(sc, 0, sizeof(*sc));
+}
+
+static int bbx_sconn_push_pool(BbxScenarioConn* sc, int64_t val) {
+    if (sc->n_pool >= sc->cap_pool) {
+        size_t ncap = (sc->cap_pool == 0) ? 256 : (sc->cap_pool * 2);
+        int64_t* np = (int64_t*)realloc(sc->id_pool, ncap * sizeof(int64_t));
+        if (!np) return -3;
+        sc->id_pool = np;
+        sc->cap_pool = ncap;
+    }
+    sc->id_pool[sc->n_pool++] = val;
+    return 0;
+}
+
+static int bbx_sconn_push_lane(BbxScenarioConn* sc, BbxLaneConn lc) {
+    if (sc->n_lanes >= sc->cap_lanes) {
+        size_t ncap = (sc->cap_lanes == 0) ? 128 : (sc->cap_lanes * 2);
+        BbxLaneConn* nl = (BbxLaneConn*)realloc(sc->lanes, ncap * sizeof(BbxLaneConn));
+        if (!nl) return -3;
+        sc->lanes = nl;
+        sc->cap_lanes = ncap;
+    }
+    sc->lanes[sc->n_lanes++] = lc;
+    return 0;
+}
+
+static inline int bbx_pb_read_varint(const uint8_t** pp, const uint8_t* end, uint64_t* out) {
+    const uint8_t* p = *pp;
+    if (p < end) {
+        uint8_t b0 = *p;
+        if (b0 < 0x80u) {
+            *out = (uint64_t)b0;
+            *pp = p + 1;
+            return 0;
+        }
+    }
+    uint64_t result = 0;
+    unsigned shift = 0;
+    while (p < end) {
+        uint8_t b = *p++;
+        if (shift < 64u) {
+            result |= ((uint64_t)(b & 0x7Fu)) << shift;
+        }
+        if (b < 0x80u) {
+            *out = result;
+            *pp = p;
+            return 0;
+        }
+        shift += 7u;
+        if (shift > 112u) return -1;
+    }
+    return -1;
+}
+
+static inline int bbx_pb_skip_field(
+        const uint8_t** pp, const uint8_t* end, uint32_t wire_type, int* bad_wt) {
+    const uint8_t* p = *pp;
+    if (wire_type == 0u) {
+        while (p < end) {
+            uint8_t b = *p++;
+            if (b < 0x80u) {
+                *pp = p;
+                return 0;
+            }
+        }
+        return -1;
+    }
+    if (wire_type == 1u) {
+        if ((size_t)(end - p) < 8u) return -1;
+        *pp = p + 8;
+        return 0;
+    }
+    if (wire_type == 2u) {
+        uint64_t flen = 0;
+        if (bbx_pb_read_varint(&p, end, &flen) != 0) return -1;
+        if (flen > (uint64_t)(end - p)) return -1;
+        *pp = p + (size_t)flen;
+        return 0;
+    }
+    if (wire_type == 5u) {
+        if ((size_t)(end - p) < 4u) return -1;
+        *pp = p + 4;
+        return 0;
+    }
+    *bad_wt = (int)wire_type;
+    return -2;
+}
+
+typedef struct {
+    int64_t* data;
+    size_t len;
+    size_t cap;
+    int64_t inline_buf[16];
+} BbxSmallI64Vec;
+
+static inline void bbx_si64_init(BbxSmallI64Vec* v) {
+    v->data = v->inline_buf;
+    v->len = 0;
+    v->cap = 16;
+}
+
+static inline void bbx_si64_clear(BbxSmallI64Vec* v) {
+    v->len = 0;
+}
+
+static inline void bbx_si64_free(BbxSmallI64Vec* v) {
+    if (v->data != v->inline_buf) free(v->data);
+}
+
+static inline int bbx_si64_push(BbxSmallI64Vec* v, int64_t val) {
+    if (v->len >= v->cap) {
+        size_t ncap = v->cap * 2;
+        int64_t* nd = (int64_t*)malloc(ncap * sizeof(int64_t));
+        if (!nd) return -3;
+        memcpy(nd, v->data, v->len * sizeof(int64_t));
+        if (v->data != v->inline_buf) free(v->data);
+        v->data = nd;
+        v->cap = ncap;
+    }
+    v->data[v->len++] = val;
+    return 0;
+}
+
+static int bbx_pb_parse_packed_i64(const uint8_t* p, const uint8_t* end, BbxSmallI64Vec* out) {
+    while (p < end) {
+        uint64_t v = 0;
+        if (bbx_pb_read_varint(&p, end, &v) != 0) return -1;
+        int rc = bbx_si64_push(out, (int64_t)v);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+static int bbx_pb_parse_lane_center(
+        const uint8_t* p, const uint8_t* end,
+        BbxSmallI64Vec* entry_v, BbxSmallI64Vec* exit_v, int* bad_wt) {
+    bbx_si64_clear(entry_v);
+    bbx_si64_clear(exit_v);
+    while (p < end) {
+        uint64_t tag = 0;
+        if (bbx_pb_read_varint(&p, end, &tag) != 0) return -1;
+        uint64_t fnum = tag >> 3;
+        uint32_t wt = (uint32_t)(tag & 7u);
+        if (fnum == 9u) {
+            if (wt == 2u) {
+                uint64_t flen = 0;
+                if (bbx_pb_read_varint(&p, end, &flen) != 0) return -1;
+                if (flen > (uint64_t)(end - p)) return -1;
+                int rc = bbx_pb_parse_packed_i64(p, p + (size_t)flen, entry_v);
+                if (rc != 0) return rc;
+                p += (size_t)flen;
+            } else if (wt == 0u) {
+                uint64_t v = 0;
+                if (bbx_pb_read_varint(&p, end, &v) != 0) return -1;
+                int rc = bbx_si64_push(entry_v, (int64_t)v);
+                if (rc != 0) return rc;
+            } else {
+                int rc = bbx_pb_skip_field(&p, end, wt, bad_wt);
+                if (rc != 0) return rc;
+            }
+        } else if (fnum == 10u) {
+            if (wt == 2u) {
+                uint64_t flen = 0;
+                if (bbx_pb_read_varint(&p, end, &flen) != 0) return -1;
+                if (flen > (uint64_t)(end - p)) return -1;
+                int rc = bbx_pb_parse_packed_i64(p, p + (size_t)flen, exit_v);
+                if (rc != 0) return rc;
+                p += (size_t)flen;
+            } else if (wt == 0u) {
+                uint64_t v = 0;
+                if (bbx_pb_read_varint(&p, end, &v) != 0) return -1;
+                int rc = bbx_si64_push(exit_v, (int64_t)v);
+                if (rc != 0) return rc;
+            } else {
+                int rc = bbx_pb_skip_field(&p, end, wt, bad_wt);
+                if (rc != 0) return rc;
+            }
+        } else {
+            int rc = bbx_pb_skip_field(&p, end, wt, bad_wt);
+            if (rc != 0) return rc;
+        }
+    }
+    return 0;
+}
+
+static int bbx_parse_scenario_connectivity_c(
+        const uint8_t* buf, size_t len, BbxScenarioConn* sc) {
+    bbx_sconn_reset(sc);
+    const uint8_t* p = buf;
+    const uint8_t* end = buf + len;
+
+    BbxSmallI64Vec entry_v, exit_v;
+    bbx_si64_init(&entry_v);
+    bbx_si64_init(&exit_v);
+    int rc = 0;
+
+    while (p < end) {
+        uint64_t tag = 0;
+        if (bbx_pb_read_varint(&p, end, &tag) != 0) { rc = -1; break; }
+        uint64_t fnum = tag >> 3;
+        uint32_t wt = (uint32_t)(tag & 7u);
+        if (fnum == 5u && wt == 2u) {
+            uint64_t flen = 0;
+            if (bbx_pb_read_varint(&p, end, &flen) != 0) { rc = -1; break; }
+            if (flen > (uint64_t)(end - p)) { rc = -1; break; }
+            sc->sid_ptr = p;
+            sc->sid_len = (size_t)flen;
+            p += (size_t)flen;
+        } else if (fnum == 8u && wt == 2u) {
+            uint64_t flen = 0;
+            if (bbx_pb_read_varint(&p, end, &flen) != 0) { rc = -1; break; }
+            if (flen > (uint64_t)(end - p)) { rc = -1; break; }
+            const uint8_t* mp = p;
+            const uint8_t* mend = p + (size_t)flen;
+            p = mend;
+
+            int has_id = 0;
+            int has_lane = 0;
+            int64_t fid = 0;
+            while (mp < mend) {
+                uint64_t mtag = 0;
+                if (bbx_pb_read_varint(&mp, mend, &mtag) != 0) { rc = -1; break; }
+                uint64_t mfnum = mtag >> 3;
+                uint32_t mwt = (uint32_t)(mtag & 7u);
+                if (mfnum == 1u && mwt == 0u) {
+                    uint64_t v = 0;
+                    if (bbx_pb_read_varint(&mp, mend, &v) != 0) { rc = -1; break; }
+                    fid = (int64_t)v;
+                    has_id = 1;
+                } else if (mfnum == 3u && mwt == 2u) {
+                    uint64_t llen = 0;
+                    if (bbx_pb_read_varint(&mp, mend, &llen) != 0) { rc = -1; break; }
+                    if (llen > (uint64_t)(mend - mp)) { rc = -1; break; }
+                    rc = bbx_pb_parse_lane_center(mp, mp + (size_t)llen, &entry_v, &exit_v, &sc->bad_wire_type);
+                    if (rc != 0) break;
+                    mp += (size_t)llen;
+                    has_lane = 1;
+                } else {
+                    rc = bbx_pb_skip_field(&mp, mend, mwt, &sc->bad_wire_type);
+                    if (rc != 0) break;
+                }
+            }
+            if (rc != 0) break;
+            if (has_id && has_lane) {
+                int32_t e_off = (int32_t)sc->n_pool;
+                for (size_t i = 0; i < entry_v.len; i++) {
+                    rc = bbx_sconn_push_pool(sc, entry_v.data[i]);
+                    if (rc != 0) break;
+                }
+                if (rc != 0) break;
+                int32_t x_off = (int32_t)sc->n_pool;
+                for (size_t i = 0; i < exit_v.len; i++) {
+                    rc = bbx_sconn_push_pool(sc, exit_v.data[i]);
+                    if (rc != 0) break;
+                }
+                if (rc != 0) break;
+                BbxLaneConn lc = {fid, e_off, (int32_t)entry_v.len, x_off, (int32_t)exit_v.len};
+                rc = bbx_sconn_push_lane(sc, lc);
+                if (rc != 0) break;
+            }
+        } else {
+            rc = bbx_pb_skip_field(&p, end, wt, &sc->bad_wire_type);
+            if (rc != 0) break;
+        }
+    }
+
+    bbx_si64_free(&entry_v);
+    bbx_si64_free(&exit_v);
+    return rc;
+}
+
+static PyObject* bbx_sconn_to_py_dict(const BbxScenarioConn* sc) {
+    static PyObject* k_entry = NULL;
+    static PyObject* k_exit = NULL;
+    if (!k_entry) {
+        k_entry = PyUnicode_InternFromString("entry_lanes");
+        k_exit = PyUnicode_InternFromString("exit_lanes");
+        if (!k_entry || !k_exit) return NULL;
+    }
+
+    PyObject* conn = PyDict_New();
+    if (!conn) return NULL;
+
+    for (size_t i = 0; i < sc->n_lanes; i++) {
+        const BbxLaneConn* lc = &sc->lanes[i];
+        PyObject* py_fid = PyLong_FromLongLong((long long)lc->lane_id);
+        PyObject* entry_list = PyList_New((Py_ssize_t)lc->entry_len);
+        PyObject* exit_list = PyList_New((Py_ssize_t)lc->exit_len);
+        PyObject* lane_dict = PyDict_New();
+        if (!py_fid || !entry_list || !exit_list || !lane_dict) {
+            Py_XDECREF(py_fid); Py_XDECREF(entry_list); Py_XDECREF(exit_list); Py_XDECREF(lane_dict);
+            Py_DECREF(conn);
+            return NULL;
+        }
+        for (int32_t j = 0; j < lc->entry_len; j++) {
+            PyObject* v = PyLong_FromLongLong((long long)sc->id_pool[lc->entry_off + j]);
+            if (!v) {
+                Py_DECREF(py_fid); Py_DECREF(entry_list); Py_DECREF(exit_list); Py_DECREF(lane_dict);
+                Py_DECREF(conn);
+                return NULL;
+            }
+            PyList_SET_ITEM(entry_list, j, v);
+        }
+        for (int32_t j = 0; j < lc->exit_len; j++) {
+            PyObject* v = PyLong_FromLongLong((long long)sc->id_pool[lc->exit_off + j]);
+            if (!v) {
+                Py_DECREF(py_fid); Py_DECREF(entry_list); Py_DECREF(exit_list); Py_DECREF(lane_dict);
+                Py_DECREF(conn);
+                return NULL;
+            }
+            PyList_SET_ITEM(exit_list, j, v);
+        }
+        if (PyDict_SetItem(lane_dict, k_entry, entry_list) < 0 ||
+            PyDict_SetItem(lane_dict, k_exit, exit_list) < 0 ||
+            PyDict_SetItem(conn, py_fid, lane_dict) < 0) {
+            Py_DECREF(py_fid); Py_DECREF(entry_list); Py_DECREF(exit_list); Py_DECREF(lane_dict);
+            Py_DECREF(conn);
+            return NULL;
+        }
+        Py_DECREF(py_fid);
+        Py_DECREF(entry_list);
+        Py_DECREF(exit_list);
+        Py_DECREF(lane_dict);
+    }
+    return conn;
+}
+
+static void bbx_set_pb_error(int rc, int bad_wt) {
+    if (rc == -3) {
+        PyErr_NoMemory();
+    } else if (rc == -2) {
+        PyErr_Format(PyExc_ValueError, "Unsupported protobuf wire type: %d", bad_wt);
+    } else {
+        PyErr_SetString(PyExc_ValueError, "Truncated or malformed protobuf payload");
+    }
+}
+
+static PyObject* parse_scenario_connectivity_bytes(PyObject* self, PyObject* args) {
+    (void)self;
+    Py_buffer view;
+    if (!PyArg_ParseTuple(args, "y*", &view)) {
+        return NULL;
+    }
+    const uint8_t* ptr = (const uint8_t*)view.buf;
+    const size_t len = (size_t)view.len;
+
+    BbxScenarioConn sc;
+    bbx_sconn_init(&sc);
+    int rc;
+    if (len >= 4096) {
+        Py_BEGIN_ALLOW_THREADS
+        rc = bbx_parse_scenario_connectivity_c(ptr, len, &sc);
+        Py_END_ALLOW_THREADS
+    } else {
+        rc = bbx_parse_scenario_connectivity_c(ptr, len, &sc);
+    }
+
+    if (rc != 0) {
+        int bwt = sc.bad_wire_type;
+        bbx_sconn_free(&sc);
+        PyBuffer_Release(&view);
+        bbx_set_pb_error(rc, bwt);
+        return NULL;
+    }
+
+    PyObject* py_sid = sc.sid_ptr
+        ? PyUnicode_DecodeUTF8((const char*)sc.sid_ptr, (Py_ssize_t)sc.sid_len, NULL)
+        : PyUnicode_FromStringAndSize("", 0);
+    if (!py_sid) {
+        bbx_sconn_free(&sc);
+        PyBuffer_Release(&view);
+        return NULL;
+    }
+    PyObject* py_conn = bbx_sconn_to_py_dict(&sc);
+    bbx_sconn_free(&sc);
+    PyBuffer_Release(&view);
+    if (!py_conn) {
+        Py_DECREF(py_sid);
+        return NULL;
+    }
+    PyObject* ret = PyTuple_New(2);
+    if (!ret) {
+        Py_DECREF(py_sid);
+        Py_DECREF(py_conn);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(ret, 0, py_sid);
+    PyTuple_SET_ITEM(ret, 1, py_conn);
+    return ret;
+}
+
+static PyObject* extract_tfrecord_connectivity_file(PyObject* self, PyObject* args) {
+    (void)self;
+    const char* path = NULL;
+    int verify_crc = 1;
+    if (!PyArg_ParseTuple(args, "s|p", &path, &verify_crc)) {
+        return NULL;
+    }
+
+    // Ensure CRC tables/CPU probe are ready under GIL before releasing GIL
+    if (verify_crc) {
+        uint8_t dummy = 0;
+        (void)bbx_crc32c_compute(&dummy, 0);
+    }
+
+    FILE* fp = fopen(path, "rb");
+    if (!fp) {
+        return PyErr_SetFromErrnoWithFilename(PyExc_OSError, path);
+    }
+
+    // Query total file size to reject absurd/corrupt length prefixes before malloc
+    long long file_size = -1;
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        long sz = ftell(fp);
+        if (sz >= 0) file_size = (long long)sz;
+        rewind(fp);
+    }
+
+    PyObject* result = PyDict_New();
+    if (!result) {
+        fclose(fp);
+        return NULL;
+    }
+
+    uint8_t* buf = NULL;
+    size_t buf_cap = 0;
+    BbxScenarioConn sc;
+    bbx_sconn_init(&sc);
+    long long record_idx = 0;
+    long long file_pos = 0;
+
+    while (1) {
+        uint8_t header[12];
+        size_t n_hdr = 0;
+        int err_kind = 0;  // 1=EOF_hdr, 2=len_crc, 3=EOF_pay, 4=EOF_ftr, 5=data_crc, 6=pb_err, 7=oom
+        uint32_t got_crc = 0, exp_crc = 0;
+        int pb_rc = 0, pb_wt = -1;
+
+        Py_BEGIN_ALLOW_THREADS
+        n_hdr = fread(header, 1, 12, fp);
+        if (n_hdr == 0) {
+            err_kind = -1;  // clean EOF
+        } else if (n_hdr < 12) {
+            err_kind = 1;
+        } else {
+            file_pos += 12;
+            uint64_t length = 0;
+            uint32_t len_crc = 0;
+            memcpy(&length, header, 8);
+            memcpy(&len_crc, header + 8, 4);
+            if (verify_crc) {
+                uint32_t expected_len_crc = bbx_masked_crc32c_compute(header, 8);
+                if (len_crc != expected_len_crc) {
+                    err_kind = 2;
+                    got_crc = len_crc;
+                    exp_crc = expected_len_crc;
+                }
+            }
+            if (err_kind == 0) {
+                if (file_size >= 0 && length > (uint64_t)(file_size - file_pos)) {
+                    err_kind = 3;
+                } else {
+                    if (length > buf_cap) {
+                        size_t ncap = (size_t)length;
+                        if (ncap < 65536u) ncap = 65536u;
+                        uint8_t* nb = (uint8_t*)realloc(buf, ncap);
+                        if (!nb) {
+                            err_kind = 7;
+                        } else {
+                            buf = nb;
+                            buf_cap = ncap;
+                        }
+                    }
+                    if (err_kind == 0) {
+                        size_t n_pay = (length > 0) ? fread(buf, 1, (size_t)length, fp) : 0;
+                        if (n_pay < (size_t)length) {
+                            err_kind = 3;
+                        } else {
+                            file_pos += (long long)length;
+                            uint8_t footer[4];
+                            size_t n_ftr = fread(footer, 1, 4, fp);
+                            if (n_ftr < 4) {
+                                err_kind = 4;
+                            } else {
+                                file_pos += 4;
+                                if (verify_crc) {
+                                    uint32_t data_crc = 0;
+                                    memcpy(&data_crc, footer, 4);
+                                    uint32_t expected_data_crc = bbx_masked_crc32c_compute(buf, (size_t)length);
+                                    if (data_crc != expected_data_crc) {
+                                        err_kind = 5;
+                                        got_crc = data_crc;
+                                        exp_crc = expected_data_crc;
+                                    }
+                                }
+                                if (err_kind == 0) {
+                                    pb_rc = bbx_parse_scenario_connectivity_c(buf, (size_t)length, &sc);
+                                    if (pb_rc != 0) {
+                                        err_kind = 6;
+                                        pb_wt = sc.bad_wire_type;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Py_END_ALLOW_THREADS
+
+        if (err_kind == -1) break;
+        if (err_kind != 0) {
+            bbx_sconn_free(&sc);
+            free(buf);
+            fclose(fp);
+            Py_DECREF(result);
+            if (err_kind == 1) {
+                PyErr_Format(PyExc_EOFError, "Truncated TFRecord header in %s", path);
+            } else if (err_kind == 2) {
+                PyErr_Format(PyExc_ValueError,
+                    "TFRecord length CRC32C mismatch at record %lld in %s: got 0x%08x, expected 0x%08x",
+                    record_idx, path, got_crc, exp_crc);
+            } else if (err_kind == 3) {
+                PyErr_Format(PyExc_EOFError, "Truncated TFRecord payload in %s", path);
+            } else if (err_kind == 4) {
+                PyErr_Format(PyExc_EOFError, "Truncated TFRecord footer in %s", path);
+            } else if (err_kind == 5) {
+                PyErr_Format(PyExc_ValueError,
+                    "TFRecord payload CRC32C mismatch at record %lld in %s: got 0x%08x, expected 0x%08x",
+                    record_idx, path, got_crc, exp_crc);
+            } else if (err_kind == 6) {
+                bbx_set_pb_error(pb_rc, pb_wt);
+            } else {
+                PyErr_NoMemory();
+            }
+            return NULL;
+        }
+
+        // Validate UTF-8 even when sc.n_lanes == 0 for exact parity with parse_scenario_connectivity
+        PyObject* py_sid = sc.sid_ptr
+            ? PyUnicode_DecodeUTF8((const char*)sc.sid_ptr, (Py_ssize_t)sc.sid_len, NULL)
+            : PyUnicode_FromStringAndSize("", 0);
+        if (!py_sid) {
+            bbx_sconn_free(&sc);
+            free(buf);
+            fclose(fp);
+            Py_DECREF(result);
+            return NULL;
+        }
+        if (sc.n_lanes > 0) {
+            PyObject* py_conn = bbx_sconn_to_py_dict(&sc);
+            if (!py_conn || PyDict_SetItem(result, py_sid, py_conn) < 0) {
+                Py_DECREF(py_sid);
+                Py_XDECREF(py_conn);
+                bbx_sconn_free(&sc);
+                free(buf);
+                fclose(fp);
+                Py_DECREF(result);
+                return NULL;
+            }
+            Py_DECREF(py_conn);
+        }
+        Py_DECREF(py_sid);
+        record_idx++;
+    }
+
+    bbx_sconn_free(&sc);
+    free(buf);
+    fclose(fp);
+    return result;
+}
+
+// ============================================================================
+// Fast C Binary Scenario Reader (exact parity with prediction/binary_reader.py)
+// ============================================================================
+static PyObject* bbx_make_f32_row_view(PyObject* base_2d, int row, npy_intp cols) {
+    PyArrayObject* base_arr = (PyArrayObject*)base_2d;
+    float* row_ptr = ((float*)PyArray_DATA(base_arr)) + (size_t)row * (size_t)cols;
+    npy_intp dim = cols;
+    PyArray_Descr* descr = PyArray_DescrFromType(NPY_FLOAT32);
+    if (!descr) return NULL;
+    PyObject* view = PyArray_NewFromDescr(
+        &PyArray_Type, descr, 1, &dim, NULL, row_ptr,
+        NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_WRITEABLE, NULL);
+    if (!view) return NULL;
+    Py_INCREF(base_2d);
+    if (PyArray_SetBaseObject((PyArrayObject*)view, base_2d) < 0) {
+        Py_DECREF(view);
+        return NULL;
+    }
+    return view;
+}
+
+static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
+    (void)self;
+    const char* filepath = NULL;
+    if (!PyArg_ParseTuple(args, "s", &filepath)) {
+        return NULL;
+    }
+
+    static struct {
+        int ready;
+        PyObject *sdc_track_index, *tracks_to_predict, *objects, *roads;
+        PyObject *scenario_id, *type, *id;
+        PyObject *traj_x, *traj_y, *traj_z, *traj_vx, *traj_vy, *traj_vz, *traj_heading, *traj_valid;
+        PyObject *width, *length, *height, *goal_position, *mark_as_expert;
+        PyObject *polyline_x, *polyline_y, *polyline_z, *exit_lanes;
+    } K = {0};
+
+    if (!K.ready) {
+        K.sdc_track_index = PyUnicode_InternFromString("sdc_track_index");
+        K.tracks_to_predict = PyUnicode_InternFromString("tracks_to_predict");
+        K.objects = PyUnicode_InternFromString("objects");
+        K.roads = PyUnicode_InternFromString("roads");
+        K.scenario_id = PyUnicode_InternFromString("scenario_id");
+        K.type = PyUnicode_InternFromString("type");
+        K.id = PyUnicode_InternFromString("id");
+        K.traj_x = PyUnicode_InternFromString("traj_x");
+        K.traj_y = PyUnicode_InternFromString("traj_y");
+        K.traj_z = PyUnicode_InternFromString("traj_z");
+        K.traj_vx = PyUnicode_InternFromString("traj_vx");
+        K.traj_vy = PyUnicode_InternFromString("traj_vy");
+        K.traj_vz = PyUnicode_InternFromString("traj_vz");
+        K.traj_heading = PyUnicode_InternFromString("traj_heading");
+        K.traj_valid = PyUnicode_InternFromString("traj_valid");
+        K.width = PyUnicode_InternFromString("width");
+        K.length = PyUnicode_InternFromString("length");
+        K.height = PyUnicode_InternFromString("height");
+        K.goal_position = PyUnicode_InternFromString("goal_position");
+        K.mark_as_expert = PyUnicode_InternFromString("mark_as_expert");
+        K.polyline_x = PyUnicode_InternFromString("polyline_x");
+        K.polyline_y = PyUnicode_InternFromString("polyline_y");
+        K.polyline_z = PyUnicode_InternFromString("polyline_z");
+        K.exit_lanes = PyUnicode_InternFromString("exit_lanes");
+        if (!K.exit_lanes) return NULL;
+        K.ready = 1;
+    }
+
+    FILE* fp = fopen(filepath, "rb");
+    if (!fp) {
+        return PyErr_SetFromErrnoWithFilename(PyExc_OSError, filepath);
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return PyErr_SetFromErrnoWithFilename(PyExc_OSError, filepath);
+    }
+    long fsize_l = ftell(fp);
+    if (fsize_l < 16) {
+        fclose(fp);
+        PyErr_Format(PyExc_ValueError, "Truncated or empty binary scenario file: %s", filepath);
+        return NULL;
+    }
+    rewind(fp);
+    size_t fsize = (size_t)fsize_l;
+    uint8_t* buf = (uint8_t*)malloc(fsize);
+    if (!buf) {
+        fclose(fp);
+        return PyErr_NoMemory();
+    }
+    size_t nread;
+    Py_BEGIN_ALLOW_THREADS
+    nread = fread(buf, 1, fsize, fp);
+    fclose(fp);
+    Py_END_ALLOW_THREADS
+    if (nread != fsize) {
+        free(buf);
+        PyErr_Format(PyExc_OSError, "Short read on binary scenario file: %s", filepath);
+        return NULL;
+    }
+
+    const uint8_t* p = buf;
+    const uint8_t* end = buf + fsize;
+    PyObject *py_tracks = NULL, *py_objects = NULL, *py_roads = NULL, *ret = NULL;
+
+    #define BBX_BIN_CHECK(n) do { \
+        if ((size_t)(end - p) < (size_t)(n)) { \
+            PyErr_Format(PyExc_ValueError, "Truncated binary scenario file: %s", filepath); \
+            goto fail; \
+        } \
+    } while (0)
+
+    int32_t hdr2[2];
+    BBX_BIN_CHECK(8);
+    memcpy(hdr2, p, 8);
+    p += 8;
+    int32_t sdc_track_index = hdr2[0];
+    int32_t num_tracks = hdr2[1];
+    if (num_tracks < 0) {
+        PyErr_SetString(PyExc_ValueError, "Negative num_tracks in binary scenario");
+        goto fail;
+    }
+    BBX_BIN_CHECK((size_t)num_tracks * 4u);
+    py_tracks = PyList_New((Py_ssize_t)num_tracks);
+    if (!py_tracks) goto fail;
+    for (int32_t i = 0; i < num_tracks; i++) {
+        int32_t tid;
+        memcpy(&tid, p + (size_t)i * 4u, 4);
+        PyObject* v = PyLong_FromLong((long)tid);
+        if (!v) goto fail;
+        PyList_SET_ITEM(py_tracks, i, v);
+    }
+    p += (size_t)num_tracks * 4u;
+
+    BBX_BIN_CHECK(8);
+    memcpy(hdr2, p, 8);
+    p += 8;
+    int32_t num_objects = hdr2[0];
+    int32_t num_roads = hdr2[1];
+    if (num_objects < 0 || num_roads < 0) {
+        PyErr_SetString(PyExc_ValueError, "Negative entity counts in binary scenario");
+        goto fail;
+    }
+
+    py_objects = PyList_New((Py_ssize_t)num_objects);
+    if (!py_objects) goto fail;
+    for (int32_t i = 0; i < num_objects; i++) {
+        int32_t ohdr[4];
+        BBX_BIN_CHECK(16);
+        memcpy(ohdr, p, 16);
+        p += 16;
+        int32_t scenario_id = ohdr[0], obj_type = ohdr[1], obj_id = ohdr[2], array_size = ohdr[3];
+        if (array_size < 0) {
+            PyErr_SetString(PyExc_ValueError, "Negative object array_size in binary scenario");
+            goto fail;
+        }
+        size_t nbytes = (size_t)array_size * 4u;
+        BBX_BIN_CHECK(8u * nbytes + 32u);
+
+        npy_intp fdims[2] = {7, (npy_intp)array_size};
+        PyObject* floats_2d = PyArray_SimpleNew(2, fdims, NPY_FLOAT32);
+        if (!floats_2d) goto fail;
+        if (nbytes > 0) memcpy(PyArray_DATA((PyArrayObject*)floats_2d), p, 7u * nbytes);
+        p += 7u * nbytes;
+
+        npy_intp vdim = (npy_intp)array_size;
+        PyObject* traj_valid = PyArray_SimpleNew(1, &vdim, NPY_INT32);
+        if (!traj_valid) { Py_DECREF(floats_2d); goto fail; }
+        if (nbytes > 0) memcpy(PyArray_DATA((PyArrayObject*)traj_valid), p, nbytes);
+        p += nbytes;
+
+        float f6[6];
+        int32_t i2[2];
+        memcpy(f6, p, 24);
+        memcpy(i2, p + 24, 8);
+        p += 32;
+        int32_t mark_as_expert = i2[0];
+        int32_t num_exit_lanes = i2[1];
+        if (num_exit_lanes < 0) {
+            Py_DECREF(floats_2d); Py_DECREF(traj_valid);
+            PyErr_SetString(PyExc_ValueError, "Negative num_exit_lanes in binary scenario");
+            goto fail;
+        }
+        if ((size_t)(end - p) < (size_t)num_exit_lanes * 4u) {
+            Py_DECREF(floats_2d); Py_DECREF(traj_valid);
+            PyErr_Format(PyExc_ValueError, "Truncated binary scenario file: %s", filepath);
+            goto fail;
+        }
+        p += (size_t)num_exit_lanes * 4u;
+
+        npy_intp gdim = 3;
+        PyObject* goal_pos = PyArray_SimpleNew(1, &gdim, NPY_FLOAT32);
+        if (!goal_pos) { Py_DECREF(floats_2d); Py_DECREF(traj_valid); goto fail; }
+        memcpy(PyArray_DATA((PyArrayObject*)goal_pos), f6 + 3, 12);
+
+        PyObject* od = PyDict_New();
+        PyObject* rows[7] = {0};
+        int ok = (od != NULL);
+        for (int r = 0; r < 7 && ok; r++) {
+            rows[r] = bbx_make_f32_row_view(floats_2d, r, (npy_intp)array_size);
+            if (!rows[r]) ok = 0;
+        }
+        Py_DECREF(floats_2d);
+
+        PyObject *p_sid = NULL, *p_typ = NULL, *p_oid = NULL, *p_w = NULL, *p_l = NULL, *p_h = NULL, *p_mae = NULL;
+        if (ok) {
+            p_sid = PyLong_FromLong((long)scenario_id);
+            p_typ = PyLong_FromLong((long)obj_type);
+            p_oid = PyLong_FromLong((long)obj_id);
+            p_w = PyFloat_FromDouble((double)f6[0]);
+            p_l = PyFloat_FromDouble((double)f6[1]);
+            p_h = PyFloat_FromDouble((double)f6[2]);
+            p_mae = PyLong_FromLong((long)mark_as_expert);
+            ok = (p_sid && p_typ && p_oid && p_w && p_l && p_h && p_mae);
+        }
+        if (ok) {
+            ok = (PyDict_SetItem(od, K.scenario_id, p_sid) == 0 &&
+                  PyDict_SetItem(od, K.type, p_typ) == 0 &&
+                  PyDict_SetItem(od, K.id, p_oid) == 0 &&
+                  PyDict_SetItem(od, K.traj_x, rows[0]) == 0 &&
+                  PyDict_SetItem(od, K.traj_y, rows[1]) == 0 &&
+                  PyDict_SetItem(od, K.traj_z, rows[2]) == 0 &&
+                  PyDict_SetItem(od, K.traj_vx, rows[3]) == 0 &&
+                  PyDict_SetItem(od, K.traj_vy, rows[4]) == 0 &&
+                  PyDict_SetItem(od, K.traj_vz, rows[5]) == 0 &&
+                  PyDict_SetItem(od, K.traj_heading, rows[6]) == 0 &&
+                  PyDict_SetItem(od, K.traj_valid, traj_valid) == 0 &&
+                  PyDict_SetItem(od, K.width, p_w) == 0 &&
+                  PyDict_SetItem(od, K.length, p_l) == 0 &&
+                  PyDict_SetItem(od, K.height, p_h) == 0 &&
+                  PyDict_SetItem(od, K.goal_position, goal_pos) == 0 &&
+                  PyDict_SetItem(od, K.mark_as_expert, p_mae) == 0);
+        }
+        for (int r = 0; r < 7; r++) Py_XDECREF(rows[r]);
+        Py_DECREF(traj_valid);
+        Py_DECREF(goal_pos);
+        Py_XDECREF(p_sid); Py_XDECREF(p_typ); Py_XDECREF(p_oid);
+        Py_XDECREF(p_w); Py_XDECREF(p_l); Py_XDECREF(p_h); Py_XDECREF(p_mae);
+        if (!ok) { Py_XDECREF(od); goto fail; }
+        PyList_SET_ITEM(py_objects, i, od);
+    }
+
+    py_roads = PyList_New((Py_ssize_t)num_roads);
+    if (!py_roads) goto fail;
+    for (int32_t i = 0; i < num_roads; i++) {
+        int32_t rhdr[4];
+        BBX_BIN_CHECK(16);
+        memcpy(rhdr, p, 16);
+        p += 16;
+        int32_t scenario_id = rhdr[0], road_type = rhdr[1], road_id = rhdr[2], array_size = rhdr[3];
+        if (array_size < 0) {
+            PyErr_SetString(PyExc_ValueError, "Negative road array_size in binary scenario");
+            goto fail;
+        }
+        size_t nbytes = (size_t)array_size * 4u;
+        BBX_BIN_CHECK(3u * nbytes + 32u);
+
+        PyObject *px = NULL, *py = NULL, *pz = NULL;
+        if (array_size > 0) {
+            npy_intp cdims[2] = {3, (npy_intp)array_size};
+            PyObject* coords_2d = PyArray_SimpleNew(2, cdims, NPY_FLOAT32);
+            if (!coords_2d) goto fail;
+            memcpy(PyArray_DATA((PyArrayObject*)coords_2d), p, 3u * nbytes);
+            p += 3u * nbytes;
+            px = bbx_make_f32_row_view(coords_2d, 0, (npy_intp)array_size);
+            py = bbx_make_f32_row_view(coords_2d, 1, (npy_intp)array_size);
+            pz = bbx_make_f32_row_view(coords_2d, 2, (npy_intp)array_size);
+            Py_DECREF(coords_2d);
+        } else {
+            npy_intp zdim = 0;
+            px = PyArray_SimpleNew(1, &zdim, NPY_FLOAT32);
+            py = PyArray_SimpleNew(1, &zdim, NPY_FLOAT32);
+            pz = PyArray_SimpleNew(1, &zdim, NPY_FLOAT32);
+        }
+        if (!px || !py || !pz) { Py_XDECREF(px); Py_XDECREF(py); Py_XDECREF(pz); goto fail; }
+
+        int32_t num_exit_lanes = 0;
+        memcpy(&num_exit_lanes, p + 28, 4);
+        p += 32;
+        if (num_exit_lanes < 0 || (size_t)(end - p) < (size_t)num_exit_lanes * 4u) {
+            Py_DECREF(px); Py_DECREF(py); Py_DECREF(pz);
+            PyErr_Format(PyExc_ValueError, "Invalid or truncated road exit_lanes in: %s", filepath);
+            goto fail;
+        }
+        PyObject* exit_list = PyList_New((Py_ssize_t)num_exit_lanes);
+        if (!exit_list) { Py_DECREF(px); Py_DECREF(py); Py_DECREF(pz); goto fail; }
+        for (int32_t j = 0; j < num_exit_lanes; j++) {
+            int32_t el;
+            memcpy(&el, p + (size_t)j * 4u, 4);
+            PyObject* v = PyLong_FromLong((long)el);
+            if (!v) { Py_DECREF(px); Py_DECREF(py); Py_DECREF(pz); Py_DECREF(exit_list); goto fail; }
+            PyList_SET_ITEM(exit_list, j, v);
+        }
+        p += (size_t)num_exit_lanes * 4u;
+
+        PyObject* rd = PyDict_New();
+        PyObject* p_sid = PyLong_FromLong((long)scenario_id);
+        PyObject* p_typ = PyLong_FromLong((long)road_type);
+        PyObject* p_rid = PyLong_FromLong((long)road_id);
+        int ok = (rd && p_sid && p_typ && p_rid &&
+                  PyDict_SetItem(rd, K.scenario_id, p_sid) == 0 &&
+                  PyDict_SetItem(rd, K.type, p_typ) == 0 &&
+                  PyDict_SetItem(rd, K.id, p_rid) == 0 &&
+                  PyDict_SetItem(rd, K.polyline_x, px) == 0 &&
+                  PyDict_SetItem(rd, K.polyline_y, py) == 0 &&
+                  PyDict_SetItem(rd, K.polyline_z, pz) == 0 &&
+                  PyDict_SetItem(rd, K.exit_lanes, exit_list) == 0);
+        Py_DECREF(px); Py_DECREF(py); Py_DECREF(pz); Py_DECREF(exit_list);
+        Py_XDECREF(p_sid); Py_XDECREF(p_typ); Py_XDECREF(p_rid);
+        if (!ok) { Py_XDECREF(rd); goto fail; }
+        PyList_SET_ITEM(py_roads, i, rd);
+    }
+
+    #undef BBX_BIN_CHECK
+
+    ret = PyDict_New();
+    if (!ret) goto fail;
+    {
+        PyObject* p_sdc = PyLong_FromLong((long)sdc_track_index);
+        if (!p_sdc ||
+            PyDict_SetItem(ret, K.sdc_track_index, p_sdc) < 0 ||
+            PyDict_SetItem(ret, K.tracks_to_predict, py_tracks) < 0 ||
+            PyDict_SetItem(ret, K.objects, py_objects) < 0 ||
+            PyDict_SetItem(ret, K.roads, py_roads) < 0) {
+            Py_XDECREF(p_sdc);
+            goto fail;
+        }
+        Py_DECREF(p_sdc);
+    }
+    Py_DECREF(py_tracks);
+    Py_DECREF(py_objects);
+    Py_DECREF(py_roads);
+    free(buf);
+    return ret;
+
+fail:
+    Py_XDECREF(py_tracks);
+    Py_XDECREF(py_objects);
+    Py_XDECREF(py_roads);
+    Py_XDECREF(ret);
+    free(buf);
+    return NULL;
 }
 
 // ============================================================================
