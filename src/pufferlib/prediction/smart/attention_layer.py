@@ -8,6 +8,22 @@ from torch import nn
 from pufferlib.prediction.smart.utils import weight_init
 
 
+_CPU_EDGE_ATTN_OP = None
+_CPU_EDGE_ATTN_PROBED = False
+
+
+def _get_cpu_edge_attn_op():
+    global _CPU_EDGE_ATTN_OP, _CPU_EDGE_ATTN_PROBED
+    if not _CPU_EDGE_ATTN_PROBED:
+        _CPU_EDGE_ATTN_PROBED = True
+        try:
+            import pufferlib._C  # noqa: F401
+            _CPU_EDGE_ATTN_OP = torch.ops.pufferlib.smart_edge_attn_cpu
+        except (ImportError, AttributeError, RuntimeError):
+            _CPU_EDGE_ATTN_OP = None
+    return _CPU_EDGE_ATTN_OP
+
+
 class AttentionLayer(nn.Module):
 
     def __init__(self,
@@ -55,12 +71,46 @@ class AttentionLayer(nn.Module):
         self._eval_weights_key = None
         self._eval_weights_cache = None
         self._eval_weights_refs = None
+        self._cpu_r_key = None
+        self._cpu_r_cache = None
+        self._cpu_r_refs = None
 
     def _apply(self, fn, recurse=True):
         self._eval_weights_key = None
         self._eval_weights_cache = None
         self._eval_weights_refs = None
+        self._cpu_r_key = None
+        self._cpu_r_cache = None
+        self._cpu_r_refs = None
         return super()._apply(fn, recurse=recurse)
+
+    def _pack_cpu_r_weights(self):
+        """Pack and cache contiguous (pr_w, pr_b, w_krvr_t, b_krvr) for CPU eval fused edge attention."""
+        refs = (
+            self.attn_prenorm_r.weight,
+            self.attn_prenorm_r.bias,
+            self.to_k_r.weight,
+            self.to_v_r.weight,
+            self.to_v_r.bias,
+        )
+        key = tuple((id(t), t.data_ptr(), t.device, t.dtype, t._version) for t in refs)
+        if self._cpu_r_cache is not None and self._cpu_r_key == key:
+            return self._cpu_r_cache
+        with torch.no_grad():
+            hd = self.num_heads * self.head_dim
+            zeros_hd = self.to_v_r.bias.new_zeros((hd,))
+            w_krvr_t = torch.cat((self.to_k_r.weight, self.to_v_r.weight), dim=0).transpose(0, 1).contiguous()
+            b_krvr = torch.cat((zeros_hd, self.to_v_r.bias), dim=0).contiguous()
+            packed = (
+                self.attn_prenorm_r.weight.contiguous(),
+                self.attn_prenorm_r.bias.contiguous(),
+                w_krvr_t,
+                b_krvr,
+            )
+        self._cpu_r_key = key
+        self._cpu_r_cache = packed
+        self._cpu_r_refs = refs
+        return packed
 
     def pack_eval_weights(self):
         """Pack and cache contiguous fused weights for C++/CUDA eval kernels."""
@@ -219,10 +269,18 @@ class AttentionLayer(nn.Module):
             x_src = self.attn_prenorm_x_src(x_src)
             x_dst = self.attn_prenorm_x_dst(x_dst)
             x = x[1]
-        if self.has_pos_emb and r is not None and r.shape[0] > 0:
+        use_cpu_fast = (
+            not self.training
+            and not torch.is_grad_enabled()
+            and x_dst.device.type == "cpu"
+            and x_dst.dtype == torch.float32
+            and _get_cpu_edge_attn_op() is not None
+        )
+        if not use_cpu_fast and self.has_pos_emb and r is not None and r.shape[0] > 0:
             r = self.attn_prenorm_r(r)
         attn_out, kv = self._attn_block_fast(
-            x_src, x_dst, r, edge_index, precomputed_kv=precomputed_kv, return_kv=return_kv
+            x_src, x_dst, r, edge_index, precomputed_kv=precomputed_kv, return_kv=return_kv,
+            use_cpu_fast=use_cpu_fast,
         )
         x = x + self.attn_postnorm(attn_out)
         x = x + self.ff_postnorm(self._ff_block(self.ff_prenorm(x)))
@@ -236,7 +294,8 @@ class AttentionLayer(nn.Module):
                          r: torch.Tensor | None,
                          edge_index: torch.Tensor,
                          precomputed_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
-                         return_kv: bool = False):
+                         return_kv: bool = False,
+                         use_cpu_fast: bool | None = None):
         n_dst = x_dst.size(0)
         h = self.num_heads
         d = self.head_dim
@@ -252,6 +311,30 @@ class AttentionLayer(nn.Module):
 
         if num_edges == 0:
             agg = x_dst.new_zeros((n_dst, h * d))
+        elif use_cpu_fast:
+            q_flat = self.to_q(x_dst)
+            if self.has_pos_emb and r is not None:
+                pr_w, pr_b, w_krvr_t, b_krvr = self._pack_cpu_r_weights()
+                pr_eps = float(self.attn_prenorm_r.eps)
+                r_arg = r
+            else:
+                r_arg = pr_w = pr_b = w_krvr_t = b_krvr = None
+                pr_eps = 1e-5
+            agg = _get_cpu_edge_attn_op()(
+                q_flat,
+                k.reshape(-1, h * d),
+                v.reshape(-1, h * d),
+                r_arg,
+                pr_w,
+                pr_b,
+                pr_eps,
+                w_krvr_t,
+                b_krvr,
+                edge_index,
+                h,
+                d,
+                float(self.scale),
+            )
         else:
             q = self.to_q(x_dst).view(n_dst, h, d)
             src = edge_index[0]

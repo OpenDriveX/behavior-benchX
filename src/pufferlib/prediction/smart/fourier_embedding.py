@@ -12,6 +12,8 @@ from pufferlib.prediction.smart.utils import weight_init
 
 _FOURIER_CUDA_OP = None
 _FOURIER_CUDA_PROBED = False
+_FOURIER_CPU_OP = None
+_FOURIER_CPU_PROBED = False
 
 
 def _get_fourier_cuda_op():
@@ -24,6 +26,18 @@ def _get_fourier_cuda_op():
         except (ImportError, AttributeError, RuntimeError):
             _FOURIER_CUDA_OP = None
     return _FOURIER_CUDA_OP
+
+
+def _get_fourier_cpu_op():
+    global _FOURIER_CPU_OP, _FOURIER_CPU_PROBED
+    if not _FOURIER_CPU_PROBED:
+        _FOURIER_CPU_PROBED = True
+        try:
+            import pufferlib._C  # noqa: F401
+            _FOURIER_CPU_OP = torch.ops.pufferlib.fourier_embed_eval_cpu
+        except (ImportError, AttributeError, RuntimeError):
+            _FOURIER_CPU_OP = None
+    return _FOURIER_CPU_OP
 
 
 class FourierEmbedding(nn.Module):
@@ -96,19 +110,20 @@ class FourierEmbedding(nn.Module):
         else:
             if continuous_inputs.shape[0] == 0:
                 return continuous_inputs.new_empty((0, self.hidden_dim))
-            if not self.training and not torch.is_grad_enabled() and self.input_dim > 1:
+            if not self.training and not torch.is_grad_enabled() and self.input_dim >= 1:
                 freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = self._get_eval_packed()
                 if (
                     categorical_embs is None
-                    and continuous_inputs.is_cuda
                     and continuous_inputs.dtype == torch.float32
                     and freq_2pi.dtype == torch.float32
                 ):
-                    cuda_op = _get_fourier_cuda_op()
-                    if cuda_op is not None:
+                    fused_op = _get_fourier_cuda_op() if continuous_inputs.is_cuda else (
+                        _get_fourier_cpu_op() if continuous_inputs.device.type == "cpu" else None
+                    )
+                    if fused_op is not None:
                         ln_out = self.to_out[0]
                         lin_out = self.to_out[2]
-                        return cuda_op(
+                        return fused_op(
                             continuous_inputs,
                             freq_2pi,
                             w0,

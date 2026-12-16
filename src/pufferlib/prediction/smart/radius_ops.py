@@ -19,6 +19,8 @@ import torch
 
 _CUDA_RADIUS_OP = None
 _CUDA_RADIUS_PROBED = False
+_CPU_RADIUS_OP = None
+_CPU_RADIUS_PROBED = False
 
 
 def _get_cuda_radius_op():
@@ -31,6 +33,18 @@ def _get_cuda_radius_op():
         except (ImportError, AttributeError, RuntimeError):
             _CUDA_RADIUS_OP = None
     return _CUDA_RADIUS_OP
+
+
+def _get_cpu_radius_op():
+    global _CPU_RADIUS_OP, _CPU_RADIUS_PROBED
+    if not _CPU_RADIUS_PROBED:
+        _CPU_RADIUS_PROBED = True
+        try:
+            import pufferlib._C  # noqa: F401
+            _CPU_RADIUS_OP = torch.ops.pufferlib.radius_2d_cpu
+        except (ImportError, AttributeError, RuntimeError):
+            _CPU_RADIUS_OP = None
+    return _CPU_RADIUS_OP
 
 
 def _build_batch_ptrs(
@@ -335,8 +349,8 @@ def radius(
 ) -> torch.Tensor:
     """Find for each point in ``y`` all points in ``x`` within distance ``< r``."""
     if (
-        x.is_cuda
-        and y.is_cuda
+        (x.is_cuda or x.device.type == "cpu")
+        and x.device == y.device
         and x.dtype == torch.float32
         and y.dtype == torch.float32
         and x.ndim == 2
@@ -344,7 +358,7 @@ def radius(
         and y.ndim == 2
         and y.shape[1] == 2
     ):
-        op = _get_cuda_radius_op()
+        op = _get_cuda_radius_op() if x.is_cuda else _get_cpu_radius_op()
         if op is not None:
             if x.shape[0] == 0 or y.shape[0] == 0:
                 return torch.empty((2, 0), dtype=torch.long, device=x.device)
@@ -382,12 +396,12 @@ def radius_graph(
         raise ValueError(f"Unsupported flow: {flow}")
     swap_out = (flow == "source_to_target")
     if (
-        x.is_cuda
+        (x.is_cuda or x.device.type == "cpu")
         and x.dtype == torch.float32
         and x.ndim == 2
         and x.shape[1] == 2
     ):
-        op = _get_cuda_radius_op()
+        op = _get_cuda_radius_op() if x.is_cuda else _get_cpu_radius_op()
         if op is not None:
             if x.shape[0] == 0:
                 return torch.empty((2, 0), dtype=torch.long, device=x.device)
