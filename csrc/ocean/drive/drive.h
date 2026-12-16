@@ -233,6 +233,7 @@ struct Log {
 typedef struct RouteData {
     int refcount;
     int size;
+    int num_blks;
     float *x;
     float *y;
     float *heading;
@@ -240,6 +241,8 @@ typedef struct RouteData {
     float *sin_h;
     float *seg_len;
     float *curv;
+    float *blk_aabb;  // [num_blks * 4]: minx, maxx, miny, maxy for 8-point blocks
+    int *end_k_50m;   // [size]: exact 50m lookahead end index from each start
 } RouteData;
 
 static inline RouteData *route_data_retain(RouteData *rd) {
@@ -467,6 +470,14 @@ typedef struct CellGeomBounds {
     int total_cnt;
 } CellGeomBounds;
 
+typedef struct CellMeta25 {
+    float edge_min_x, edge_max_x, edge_min_y, edge_max_y;
+    uint32_t edge_mask;
+    uint32_t lane_mask;
+    uint8_t total_ok;
+    uint8_t ready;
+} CellMeta25;
+
 typedef struct LazySegSlab {
     struct LazySegSlab *next;
     PrecompRoadSeg *data;
@@ -496,6 +507,7 @@ typedef struct MapAsset {
     CellGeomSeg *cell_geom_segs; // flat per-cell road geometry for exact cap/edge fallback
     int *cell_geom_offset;       // [cell_count + 1]
     CellGeomBounds *cell_bounds; // [cell_count]: per-cell edge/lane AABBs & slice offsets
+    CellMeta25 *cell_meta25;     // [cell_count]: lazy 25-neighbor summary (edge AABB, masks, cap flag)
     CellEdgeSeg *cell_edge_segs; // flat per-cell ROAD_EDGE segments
     CellLaneSeg *cell_lane_segs; // flat per-cell ROAD_LANE segments with precomputed headings
     int *cell_seg_ids;           // flat per-cell indices into uniq_segs
@@ -509,6 +521,7 @@ typedef struct MapAsset {
     int *lane_ht_keys;
     int *lane_ht_vals;
     int num_lanes;
+    int all_lanes_ge2;           // 1 if every ROAD_LANE entity has array_size >= 2
     int *lane_ent_indices;       // ascending entity indices of ROAD_LANE with array_size >= 2
     float *lane_aabb;            // [num_lanes * 4]: minx, maxx, miny, maxy
 } MapAsset;
@@ -1620,6 +1633,59 @@ static inline float _aabb_dist_sq_safe(float ax, float ay, float minx, float max
     return dx * dx + dy * dy;
 }
 
+static const CellMeta25 *map_asset_populate_cell_meta25(MapAsset *asset, int center_index) {
+    pthread_mutex_lock(&asset->lazy_mutex);
+    CellMeta25 *meta = &asset->cell_meta25[center_index];
+    if (__atomic_load_n(&meta->ready, __ATOMIC_RELAXED)) {
+        pthread_mutex_unlock(&asset->lazy_mutex);
+        return meta;
+    }
+    const GridMap *gm = asset->grid_map;
+    const int cols = gm->grid_cols;
+    const int rows = gm->grid_rows;
+    const int gridX = center_index % cols;
+    const int gridY = center_index / cols;
+    const CellGeomBounds *bounds = asset->cell_bounds;
+    float eminx = INFINITY, emaxx = -INFINITY, eminy = INFINITY, emaxy = -INFINITY;
+    uint32_t emask = 0u, lmask = 0u;
+    int total_seen = 0;
+    for (int off = 0; off < 25; off++) {
+        int nx = gridX + collision_offsets[off][0];
+        int ny = gridY + collision_offsets[off][1];
+        if ((unsigned)nx >= (unsigned)cols || (unsigned)ny >= (unsigned)rows) continue;
+        const CellGeomBounds *cb = &bounds[ny * cols + nx];
+        total_seen += cb->total_cnt;
+        if (cb->edge_cnt > 0) {
+            emask |= (1u << off);
+            if (cb->edge_min_x < eminx) eminx = cb->edge_min_x;
+            if (cb->edge_max_x > emaxx) emaxx = cb->edge_max_x;
+            if (cb->edge_min_y < eminy) eminy = cb->edge_min_y;
+            if (cb->edge_max_y > emaxy) emaxy = cb->edge_max_y;
+        }
+        if (cb->lane_cnt > 0) {
+            lmask |= (1u << off);
+        }
+    }
+    meta->edge_min_x = eminx;
+    meta->edge_max_x = emaxx;
+    meta->edge_min_y = eminy;
+    meta->edge_max_y = emaxy;
+    meta->edge_mask = emask;
+    meta->lane_mask = lmask;
+    meta->total_ok = (total_seen <= MAX_ENTITIES_PER_CELL * 25) ? 1u : 0u;
+    __atomic_store_n(&meta->ready, 1u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&asset->lazy_mutex);
+    return meta;
+}
+
+static inline const CellMeta25 *map_asset_get_cell_meta25(MapAsset *asset, int center_index) {
+    const CellMeta25 *meta = &asset->cell_meta25[center_index];
+    if (__builtin_expect(__atomic_load_n(&meta->ready, __ATOMIC_ACQUIRE) != 0u, 1)) {
+        return meta;
+    }
+    return map_asset_populate_cell_meta25(asset, center_index);
+}
+
 // Fast exact offroad-only check for non-ego active agents during vec_rollout_pdm
 // when lane/reward fields are unread (only stopped/removed physics matter).
 static int check_offroad_only_fast(Drive *env, int agent_idx) {
@@ -1635,19 +1701,6 @@ static int check_offroad_only_fast(Drive *env, int agent_idx) {
     float half_width = agent->width * 0.5f;
     float cos_heading = agent->heading_x;
     float sin_heading = agent->heading_y;
-    float corners[4][2];
-    float car_min_x = INFINITY, car_max_x = -INFINITY;
-    float car_min_y = INFINITY, car_max_y = -INFINITY;
-    for (int i = 0; i < 4; i++) {
-        float cx = ax + (offsets[i][0] * half_length * cos_heading - offsets[i][1] * half_width * sin_heading);
-        float cy = ay + (offsets[i][0] * half_length * sin_heading + offsets[i][1] * half_width * cos_heading);
-        corners[i][0] = cx;
-        corners[i][1] = cy;
-        if (cx < car_min_x) car_min_x = cx;
-        if (cx > car_max_x) car_max_x = cx;
-        if (cy < car_min_y) car_min_y = cy;
-        if (cy > car_max_y) car_max_y = cy;
-    }
 
     GridMap *gm = env->grid_map;
     int cols = gm->grid_cols;
@@ -1655,39 +1708,42 @@ static int check_offroad_only_fast(Drive *env, int agent_idx) {
     int gridX = center_index % cols;
     int gridY = center_index / cols;
     const int max_seen = MAX_ENTITIES_PER_CELL * 25;
-    const MapAsset *asset = env->map_asset;
+    MapAsset *asset = env->map_asset;
 
-    if (asset != NULL && asset->cell_bounds != NULL) {
-        const CellGeomBounds *bounds = asset->cell_bounds;
-        int n_idx[25];
-        int total_seen = 0;
-        int any_edge_overlap = 0;
-        for (int off = 0; off < 25; off++) {
-            int nx = gridX + collision_offsets[off][0];
-            int ny = gridY + collision_offsets[off][1];
-            if ((unsigned)nx >= (unsigned)cols || (unsigned)ny >= (unsigned)rows) {
-                n_idx[off] = -1;
-                continue;
-            }
-            int ni = ny * cols + nx;
-            n_idx[off] = ni;
-            const CellGeomBounds *cb = &bounds[ni];
-            total_seen += cb->total_cnt;
-            if (cb->edge_cnt > 0 &&
-                !(cb->edge_max_x < car_min_x || cb->edge_min_x > car_max_x ||
-                  cb->edge_max_y < car_min_y || cb->edge_min_y > car_max_y)) {
-                any_edge_overlap = 1;
-            }
+    if (asset != NULL && asset->cell_bounds != NULL && asset->cell_meta25 != NULL) {
+        const CellMeta25 *meta = map_asset_get_cell_meta25(asset, center_index);
+        if (meta->edge_mask == 0u) return 0;
+        float ex_pad = half_length * fabsf(cos_heading) + half_width * fabsf(sin_heading) + 1e-4f;
+        float ey_pad = half_length * fabsf(sin_heading) + half_width * fabsf(cos_heading) + 1e-4f;
+        if (meta->edge_max_x < ax - ex_pad || meta->edge_min_x > ax + ex_pad ||
+            meta->edge_max_y < ay - ey_pad || meta->edge_min_y > ay + ey_pad) {
+            return 0;
         }
-        if (!any_edge_overlap) return 0;
-        if (total_seen <= max_seen) {
+
+        float corners[4][2];
+        float car_min_x = INFINITY, car_max_x = -INFINITY;
+        float car_min_y = INFINITY, car_max_y = -INFINITY;
+        for (int i = 0; i < 4; i++) {
+            float cx = ax + (offsets[i][0] * half_length * cos_heading - offsets[i][1] * half_width * sin_heading);
+            float cy = ay + (offsets[i][0] * half_length * sin_heading + offsets[i][1] * half_width * cos_heading);
+            corners[i][0] = cx;
+            corners[i][1] = cy;
+            if (cx < car_min_x) car_min_x = cx;
+            if (cx > car_max_x) car_max_x = cx;
+            if (cy < car_min_y) car_min_y = cy;
+            if (cy > car_max_y) car_max_y = cy;
+        }
+
+        const CellGeomBounds *bounds = asset->cell_bounds;
+        if (meta->total_ok) {
             const CellEdgeSeg *epool = asset->cell_edge_segs;
-            for (int off = 0; off < 25; off++) {
-                int ni = n_idx[off];
-                if (ni < 0) continue;
+            uint32_t em = meta->edge_mask;
+            while (em) {
+                int off = __builtin_ctz(em);
+                em &= em - 1u;
+                int ni = (gridY + collision_offsets[off][1]) * cols + (gridX + collision_offsets[off][0]);
                 const CellGeomBounds *cb = &bounds[ni];
-                if (cb->edge_cnt == 0 ||
-                    cb->edge_max_x < car_min_x || cb->edge_min_x > car_max_x ||
+                if (cb->edge_max_x < car_min_x || cb->edge_min_x > car_max_x ||
                     cb->edge_max_y < car_min_y || cb->edge_min_y > car_max_y) {
                     continue;
                 }
@@ -1716,8 +1772,10 @@ static int check_offroad_only_fast(Drive *env, int agent_idx) {
         const int *geom_off = asset->cell_geom_offset;
         int seen = 0;
         for (int off = 0; off < 25 && seen < max_seen; off++) {
-            int ni = n_idx[off];
-            if (ni < 0) continue;
+            int nx = gridX + collision_offsets[off][0];
+            int ny = gridY + collision_offsets[off][1];
+            if ((unsigned)nx >= (unsigned)cols || (unsigned)ny >= (unsigned)rows) continue;
+            int ni = ny * cols + nx;
             int s0 = geom_off[ni];
             int s1 = geom_off[ni + 1];
             int count = s1 - s0;
@@ -1739,6 +1797,20 @@ static int check_offroad_only_fast(Drive *env, int agent_idx) {
             }
         }
         return 0;
+    }
+
+    float corners[4][2];
+    float car_min_x = INFINITY, car_max_x = -INFINITY;
+    float car_min_y = INFINITY, car_max_y = -INFINITY;
+    for (int i = 0; i < 4; i++) {
+        float cx = ax + (offsets[i][0] * half_length * cos_heading - offsets[i][1] * half_width * sin_heading);
+        float cy = ay + (offsets[i][0] * half_length * sin_heading + offsets[i][1] * half_width * cos_heading);
+        corners[i][0] = cx;
+        corners[i][1] = cy;
+        if (cx < car_min_x) car_min_x = cx;
+        if (cx > car_max_x) car_max_x = cx;
+        if (cy < car_min_y) car_min_y = cy;
+        if (cy > car_max_y) car_max_y = cy;
     }
 
     // Fallback when no MapAsset
@@ -1800,21 +1872,8 @@ static void compute_agent_metrics_ex(
     float best_lane_h = 0.0f;
     float best_lane_align_h = 0.0f;
 
-    float corners[4][2];
-    float car_min_x = INFINITY, car_max_x = -INFINITY;
-    float car_min_y = INFINITY, car_max_y = -INFINITY;
     float ax = agent->x;
     float ay = agent->y;
-    for (int i = 0; i < 4; i++) {
-        float cx = ax + (offsets[i][0] * half_length * cos_heading - offsets[i][1] * half_width * sin_heading);
-        float cy = ay + (offsets[i][0] * half_length * sin_heading + offsets[i][1] * half_width * cos_heading);
-        corners[i][0] = cx;
-        corners[i][1] = cy;
-        if (cx < car_min_x) car_min_x = cx;
-        if (cx > car_max_x) car_max_x = cx;
-        if (cy < car_min_y) car_min_y = cy;
-        if (cy > car_max_y) car_max_y = cy;
-    }
 
     // Iterate the 25 neighbor grid cells directly (zero stack copy, exact same traversal order & 750-item cap)
     int center_index = getGridIndex(env, ax, ay);
@@ -1826,68 +1885,101 @@ static void compute_agent_metrics_ex(
         int gridY = center_index / cols;
         int seen = 0;
         const int max_seen = MAX_ENTITIES_PER_CELL * 25;
-        const MapAsset *asset = env->map_asset;
+        MapAsset *asset = env->map_asset;
 
-        if (asset != NULL && asset->cell_bounds != NULL) {
+        if (asset != NULL && asset->cell_bounds != NULL && asset->cell_meta25 != NULL) {
+            const CellMeta25 *meta = map_asset_get_cell_meta25(asset, center_index);
             const CellGeomBounds *bounds = asset->cell_bounds;
-            int n_idx[25];
-            int total_seen = 0;
+            float corners[4][2];
+            float car_min_x = 0.0f, car_max_x = 0.0f, car_min_y = 0.0f, car_max_y = 0.0f;
+            int have_corners = 0;
             int any_edge_overlap = 0;
-            for (int off = 0; off < 25; off++) {
-                int nx = gridX + collision_offsets[off][0];
-                int ny = gridY + collision_offsets[off][1];
-                if ((unsigned)nx >= (unsigned)cols || (unsigned)ny >= (unsigned)rows) {
-                    n_idx[off] = -1;
-                    continue;
-                }
-                int ni = ny * cols + nx;
-                n_idx[off] = ni;
-                const CellGeomBounds *cb = &bounds[ni];
-                total_seen += cb->total_cnt;
-                if (cb->edge_cnt > 0 &&
-                    !(cb->edge_max_x < car_min_x || cb->edge_min_x > car_max_x ||
-                      cb->edge_max_y < car_min_y || cb->edge_min_y > car_max_y)) {
-                    any_edge_overlap = 1;
+
+            if (meta->edge_mask != 0u) {
+                float ex_pad = half_length * fabsf(cos_heading) + half_width * fabsf(sin_heading) + 1e-4f;
+                float ey_pad = half_length * fabsf(sin_heading) + half_width * fabsf(cos_heading) + 1e-4f;
+                if (!(meta->edge_max_x < ax - ex_pad || meta->edge_min_x > ax + ex_pad ||
+                      meta->edge_max_y < ay - ey_pad || meta->edge_min_y > ay + ey_pad)) {
+                    car_min_x = INFINITY; car_max_x = -INFINITY;
+                    car_min_y = INFINITY; car_max_y = -INFINITY;
+                    for (int i = 0; i < 4; i++) {
+                        float cx = ax + (offsets[i][0] * half_length * cos_heading - offsets[i][1] * half_width * sin_heading);
+                        float cy = ay + (offsets[i][0] * half_length * sin_heading + offsets[i][1] * half_width * cos_heading);
+                        corners[i][0] = cx;
+                        corners[i][1] = cy;
+                        if (cx < car_min_x) car_min_x = cx;
+                        if (cx > car_max_x) car_max_x = cx;
+                        if (cy < car_min_y) car_min_y = cy;
+                        if (cy > car_max_y) car_max_y = cy;
+                    }
+                    have_corners = 1;
+                    uint32_t em = meta->edge_mask;
+                    while (em) {
+                        int off = __builtin_ctz(em);
+                        em &= em - 1u;
+                        int ni = (gridY + collision_offsets[off][1]) * cols + (gridX + collision_offsets[off][0]);
+                        const CellGeomBounds *cb = &bounds[ni];
+                        if (!(cb->edge_max_x < car_min_x || cb->edge_min_x > car_max_x ||
+                              cb->edge_max_y < car_min_y || cb->edge_min_y > car_max_y)) {
+                            any_edge_overlap = 1;
+                            break;
+                        }
+                    }
                 }
             }
 
-            if (total_seen <= max_seen && !any_edge_overlap) {
+            if (meta->total_ok && !any_edge_overlap) {
                 // Fast bit-exact path (~99% of steps): no ROAD_EDGE overlaps car_aabb and all 25 cells
-                // fit within max_seen. Seed a strict upper bound from center cell (0,0), then traverse
-                // off=0..24 in exact original order skipping cells/segments strictly farther than prune_sq.
+                // fit within max_seen. Scan center cell (off=12) once to seed min_dist_sq AND record
+                // its winner, then iterate ONLY non-empty remaining lane cells via lane_mask bitmask,
+                // breaking exact ties with (off < best_off) to match original off=0..24 order bit-for-bit.
                 const CellLaneSeg *lpool = asset->cell_lane_segs;
-                float prune_sq = min_dist_sq;
-                const CellGeomBounds *ccb = &bounds[center_index];
-                if (ccb->lane_cnt > 0) {
+                int best_off = 25;
+                uint32_t lmask = meta->lane_mask;
+                if (lmask & (1u << 12)) {
+                    const CellGeomBounds *ccb = &bounds[center_index];
                     const CellLaneSeg *ls = lpool + ccb->lane_off;
                     int lc = ccb->lane_cnt;
                     for (int j = 0; j < lc; j++, ls++) {
                         if (ls->e_idx == agent_idx) continue;
-                        if (_aabb_dist_sq_safe(ax, ay, ls->minx, ls->maxx, ls->miny, ls->maxy) > prune_sq) continue;
-                        float d_sq = point_to_segment_dist_sq_2d(ax, ay, ls->sx, ls->sy, ls->ex, ls->ey);
-                        if (d_sq < prune_sq) prune_sq = d_sq;
-                    }
-                }
-                for (int off = 0; off < 25; off++) {
-                    int ni = n_idx[off];
-                    if (ni < 0) continue;
-                    const CellGeomBounds *cb = &bounds[ni];
-                    if (cb->lane_cnt == 0) continue;
-                    if (_aabb_dist_sq_safe(ax, ay, cb->lane_min_x, cb->lane_max_x, cb->lane_min_y, cb->lane_max_y) > prune_sq) {
-                        continue;
-                    }
-                    const CellLaneSeg *ls = lpool + cb->lane_off;
-                    int lc = cb->lane_cnt;
-                    for (int j = 0; j < lc; j++, ls++) {
-                        if (ls->e_idx == agent_idx) continue;
-                        if (_aabb_dist_sq_safe(ax, ay, ls->minx, ls->maxx, ls->miny, ls->maxy) > prune_sq) continue;
+                        if (_aabb_dist_sq_safe(ax, ay, ls->minx, ls->maxx, ls->miny, ls->maxy) > min_dist_sq) continue;
                         float d_sq = point_to_segment_dist_sq_2d(ax, ay, ls->sx, ls->sy, ls->ex, ls->ey);
                         if (d_sq < min_dist_sq) {
                             float lx = ls->ex - ls->sx;
                             float ly = ls->ey - ls->sy;
                             float cross = (ax - ls->sx) * ly - (ay - ls->sy) * lx;
                             min_dist_sq = d_sq;
-                            if (d_sq < prune_sq) prune_sq = d_sq;
+                            best_off = 12;
+                            best_cross_nonneg = (cross >= 0.0f);
+                            closest_lane_entity_idx = ls->e_idx;
+                            closest_lane_geometry_idx = ls->g_idx;
+                            best_lane_h = ls->lane_h;
+                            best_lane_align_h = ls->lane_align_h;
+                            have_precomp_lane_h = 1;
+                        }
+                    }
+                    lmask &= ~(1u << 12);
+                }
+                while (lmask) {
+                    int off = __builtin_ctz(lmask);
+                    lmask &= lmask - 1u;
+                    int ni = (gridY + collision_offsets[off][1]) * cols + (gridX + collision_offsets[off][0]);
+                    const CellGeomBounds *cb = &bounds[ni];
+                    if (_aabb_dist_sq_safe(ax, ay, cb->lane_min_x, cb->lane_max_x, cb->lane_min_y, cb->lane_max_y) > min_dist_sq) {
+                        continue;
+                    }
+                    const CellLaneSeg *ls = lpool + cb->lane_off;
+                    int lc = cb->lane_cnt;
+                    for (int j = 0; j < lc; j++, ls++) {
+                        if (ls->e_idx == agent_idx) continue;
+                        if (_aabb_dist_sq_safe(ax, ay, ls->minx, ls->maxx, ls->miny, ls->maxy) > min_dist_sq) continue;
+                        float d_sq = point_to_segment_dist_sq_2d(ax, ay, ls->sx, ls->sy, ls->ex, ls->ey);
+                        if (d_sq < min_dist_sq || (d_sq == min_dist_sq && off < best_off)) {
+                            float lx = ls->ex - ls->sx;
+                            float ly = ls->ey - ls->sy;
+                            float cross = (ax - ls->sx) * ly - (ay - ls->sy) * lx;
+                            min_dist_sq = d_sq;
+                            best_off = off;
                             best_cross_nonneg = (cross >= 0.0f);
                             closest_lane_entity_idx = ls->e_idx;
                             closest_lane_geometry_idx = ls->g_idx;
@@ -1900,11 +1992,27 @@ static void compute_agent_metrics_ex(
             } else {
                 // Exact fallback when a ROAD_EDGE AABB overlaps car or total_seen > max_seen:
                 // preserves exact offroad early-break and 750-segment cap semantics.
+                if (!have_corners) {
+                    car_min_x = INFINITY; car_max_x = -INFINITY;
+                    car_min_y = INFINITY; car_max_y = -INFINITY;
+                    for (int i = 0; i < 4; i++) {
+                        float cx = ax + (offsets[i][0] * half_length * cos_heading - offsets[i][1] * half_width * sin_heading);
+                        float cy = ay + (offsets[i][0] * half_length * sin_heading + offsets[i][1] * half_width * cos_heading);
+                        corners[i][0] = cx;
+                        corners[i][1] = cy;
+                        if (cx < car_min_x) car_min_x = cx;
+                        if (cx > car_max_x) car_max_x = cx;
+                        if (cy < car_min_y) car_min_y = cy;
+                        if (cy > car_max_y) car_max_y = cy;
+                    }
+                }
                 const CellGeomSeg *geom_pool = asset->cell_geom_segs;
                 const int *geom_off = asset->cell_geom_offset;
                 for (int off = 0; off < 25 && seen < max_seen && collided != OFFROAD; off++) {
-                    int neighborIndex = n_idx[off];
-                    if (neighborIndex < 0) continue;
+                    int nx = gridX + collision_offsets[off][0];
+                    int ny = gridY + collision_offsets[off][1];
+                    if ((unsigned)nx >= (unsigned)cols || (unsigned)ny >= (unsigned)rows) continue;
+                    int neighborIndex = ny * cols + nx;
                     int s0 = geom_off[neighborIndex];
                     int s1 = geom_off[neighborIndex + 1];
                     int count = s1 - s0;
@@ -1947,6 +2055,19 @@ static void compute_agent_metrics_ex(
                 }
             }
         } else {
+            float corners[4][2];
+            float car_min_x = INFINITY, car_max_x = -INFINITY;
+            float car_min_y = INFINITY, car_max_y = -INFINITY;
+            for (int i = 0; i < 4; i++) {
+                float cx = ax + (offsets[i][0] * half_length * cos_heading - offsets[i][1] * half_width * sin_heading);
+                float cy = ay + (offsets[i][0] * half_length * sin_heading + offsets[i][1] * half_width * cos_heading);
+                corners[i][0] = cx;
+                corners[i][1] = cy;
+                if (cx < car_min_x) car_min_x = cx;
+                if (cx > car_max_x) car_max_x = cx;
+                if (cy < car_min_y) car_min_y = cy;
+                if (cy > car_max_y) car_max_y = cy;
+            }
             Entity *entities = env->entities;
             for (int off = 0; off < 25 && seen < max_seen && collided != OFFROAD; off++) {
                 int nx = gridX + collision_offsets[off][0];
@@ -2426,6 +2547,7 @@ static void _map_asset_destroy(MapAsset *asset) {
     free(asset->cell_geom_segs);
     free(asset->cell_geom_offset);
     free(asset->cell_bounds);
+    free(asset->cell_meta25);
     free(asset->cell_edge_segs);
     free(asset->cell_lane_segs);
     free(asset->cell_seg_ids);
@@ -2869,9 +2991,10 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
     free(uniq_lane_align_h);
     free(ent_seg_base);
 
+    asset->cell_meta25 = (CellMeta25 *)calloc((size_t)(cell_count > 0 ? cell_count : 1), sizeof(CellMeta25));
     asset->lazy_cell_count_p1 = (int *)calloc((size_t)cell_count, sizeof(int));
     asset->lazy_cell_segs = (PrecompRoadSeg **)calloc((size_t)cell_count, sizeof(PrecompRoadSeg *));
-    if (!asset->lazy_cell_count_p1 || !asset->lazy_cell_segs) {
+    if (!asset->cell_meta25 || !asset->lazy_cell_count_p1 || !asset->lazy_cell_segs) {
         goto fail;
     }
     pthread_mutex_init(&asset->lazy_mutex, NULL);
@@ -2893,6 +3016,7 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
     asset->lane_ht_keys = (int *)malloc((size_t)ht_cap * sizeof(int));
     asset->lane_ht_vals = (int *)malloc((size_t)ht_cap * sizeof(int));
     asset->num_lanes = n_valid_lanes;
+    asset->all_lanes_ge2 = (n_lanes == n_valid_lanes) ? 1 : 0;
     asset->lane_ent_indices = (int *)malloc((size_t)(n_valid_lanes > 0 ? n_valid_lanes : 1) * sizeof(int));
     asset->lane_aabb = (float *)malloc((size_t)(n_valid_lanes > 0 ? n_valid_lanes : 1) * 4 * sizeof(float));
     if (!asset->lane_ht_keys || !asset->lane_ht_vals || !asset->lane_ent_indices || !asset->lane_aabb) {
@@ -2942,9 +3066,10 @@ static MapAsset *_map_asset_build(const char *filename) {
     return _map_asset_build_ex(filename, NULL);
 }
 
-#define MAP_ASSET_CACHE_SIZE 128
+#define MAP_ASSET_CACHE_SIZE 1024
 typedef struct MapCacheSlot {
     char *path;
+    uint64_t path_hash;
     dev_t dev;
     ino_t ino;
     off_t fsize;
@@ -2965,6 +3090,7 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
     struct stat st;
     if (stat(filename, &st) != 0) return NULL;
     long mtime_nsec = _stat_mtime_nsec(&st);
+    uint64_t p_hash = _fnv1a_64((const unsigned char *)filename, strlen(filename));
 
     int racy_cand = -1;
     uint64_t racy_hash = 0;
@@ -2972,6 +3098,7 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
     pthread_mutex_lock(&g_map_cache_mutex);
     for (int i = 0; i < MAP_ASSET_CACHE_SIZE; i++) {
         if (g_map_cache[i].asset &&
+            g_map_cache[i].path_hash == p_hash &&
             g_map_cache[i].dev == st.st_dev &&
             g_map_cache[i].ino == st.st_ino &&
             g_map_cache[i].fsize == st.st_size &&
@@ -3000,6 +3127,7 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
             time_t now_sec = time(NULL);
             pthread_mutex_lock(&g_map_cache_mutex);
             if (g_map_cache[racy_cand].asset &&
+                g_map_cache[racy_cand].path_hash == p_hash &&
                 g_map_cache[racy_cand].dev == st.st_dev &&
                 g_map_cache[racy_cand].ino == st.st_ino &&
                 g_map_cache[racy_cand].fsize == st.st_size &&
@@ -3024,13 +3152,16 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
         built_st = st;
     }
     long built_mtime_nsec = _stat_mtime_nsec(&built_st);
+    time_t pre_sec = time(NULL);
+    long long pre_dt = (long long)pre_sec - (long long)built_st.st_mtime;
+    int need_hash = (pre_dt >= -2 && pre_dt <= 2) ? 1 : 0;
     uint64_t built_hash = 0;
-    MapAsset *built = _map_asset_build_ex(filename, &built_hash);
+    MapAsset *built = _map_asset_build_ex(filename, need_hash ? &built_hash : NULL);
     if (!built) return NULL;
 
     time_t now_sec = time(NULL);
     long long dt_sec = (long long)now_sec - (long long)built_st.st_mtime;
-    int built_racy = (dt_sec >= -1 && dt_sec <= 1) ? 1 : 0;
+    int built_racy = (need_hash && dt_sec >= -1 && dt_sec <= 1) ? 1 : 0;
 
     pthread_mutex_lock(&g_map_cache_mutex);
     // Double-check if another thread inserted the exact same version while building;
@@ -3041,13 +3172,15 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
     uint64_t oldest = UINT64_MAX;
     for (int i = 0; i < MAP_ASSET_CACHE_SIZE; i++) {
         if (g_map_cache[i].asset) {
-            if (strcmp(g_map_cache[i].path, filename) == 0) {
+            if (g_map_cache[i].path_hash == p_hash && strcmp(g_map_cache[i].path, filename) == 0) {
+                int hash_ok = (!built_racy && !g_map_cache[i].racy_mtime) ||
+                              (g_map_cache[i].content_hash == built_hash);
                 if (g_map_cache[i].dev == built_st.st_dev &&
                     g_map_cache[i].ino == built_st.st_ino &&
                     g_map_cache[i].fsize == built_st.st_size &&
                     g_map_cache[i].mtime == built_st.st_mtime &&
                     g_map_cache[i].mtime_nsec == built_mtime_nsec &&
-                    g_map_cache[i].content_hash == built_hash) {
+                    hash_ok) {
                     g_map_cache[i].lru_tick = ++g_map_cache_clock;
                     MapAsset *hit = map_asset_retain(g_map_cache[i].asset);
                     pthread_mutex_unlock(&g_map_cache_mutex);
@@ -3072,6 +3205,7 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
             free(g_map_cache[victim].path);
         }
         g_map_cache[victim].path = path_copy;
+        g_map_cache[victim].path_hash = p_hash;
         g_map_cache[victim].dev = built_st.st_dev;
         g_map_cache[victim].ino = built_st.st_ino;
         g_map_cache[victim].fsize = built_st.st_size;
@@ -3684,17 +3818,24 @@ void compute_observations(Drive *env) {
     float actor_speed_norm[MAX_AGENTS];
     float actor_type_f[MAX_AGENTS];
     int actor_indices[MAX_AGENTS];
+    int active_actor_slot[MAX_AGENTS];
     int valid_actor_count = 0;
+    const int act_cnt = env->active_agent_count;
     for (int j = 0; j < env->num_actors && j < MAX_AGENTS; j++) {
-        int index = (j < env->active_agent_count)
+        if (j < act_cnt) active_actor_slot[j] = -1;
+        int index = (j < act_cnt)
                         ? env->active_agent_indices[j]
-                        : env->static_agent_indices[j - env->active_agent_count];
+                        : env->static_agent_indices[j - act_cnt];
         if (index == -1) continue;
         Entity *e = &env->entities[index];
-        if (e->type > 3) break;
+        if (e->type > 3) {
+            for (int r = j + 1; r < act_cnt && r < MAX_AGENTS; r++) active_actor_slot[r] = -1;
+            break;
+        }
         if (e->x == INVALID_POSITION || e->removed || e->respawn_timestep != -1) continue;
         float smag = sqrtf(e->vx * e->vx + e->vy * e->vy);
         float vdot = e->vx * e->heading_x + e->vy * e->heading_y;
+        if (j < act_cnt) active_actor_slot[j] = valid_actor_count;
         actor_indices[valid_actor_count] = index;
         actor_x[valid_actor_count] = e->x;
         actor_y[valid_actor_count] = e->y;
@@ -3707,23 +3848,31 @@ void compute_observations(Drive *env) {
         valid_actor_count++;
     }
 
-    for (int i = 0; i < env->active_agent_count; i++) {
+    for (int i = 0; i < act_cnt; i++) {
         float *obs = &observations[i][0];
-        Entity *ego_entity = &env->entities[env->active_agent_indices[i]];
+        int ego_ent_idx = env->active_agent_indices[i];
+        Entity *ego_entity = &env->entities[ego_ent_idx];
         if (ego_entity->type > 3) {
-            memset(&observations[i][0], 0, (size_t)(env->active_agent_count - i) * max_obs * sizeof(float));
+            memset(&observations[i][0], 0, (size_t)(act_cnt - i) * max_obs * sizeof(float));
             break;
         }
 
         float cos_heading = ego_entity->heading_x;
         float sin_heading = ego_entity->heading_y;
-        float speed_magnitude = sqrtf(ego_entity->vx * ego_entity->vx + ego_entity->vy * ego_entity->vy);
-        float v_dot_heading = ego_entity->vx * ego_entity->heading_x + ego_entity->vy * ego_entity->heading_y;
-        float signed_speed = copysignf(speed_magnitude, v_dot_heading);
+        float ego_speed_norm;
+        if (i < MAX_AGENTS && active_actor_slot[i] >= 0) {
+            ego_speed_norm = actor_speed_norm[active_actor_slot[i]];
+        } else {
+            float speed_magnitude = sqrtf(ego_entity->vx * ego_entity->vx + ego_entity->vy * ego_entity->vy);
+            float v_dot_heading = ego_entity->vx * cos_heading + ego_entity->vy * sin_heading;
+            ego_speed_norm = copysignf(speed_magnitude, v_dot_heading) / MAX_SPEED;
+        }
 
         // Set goal distances
-        float goal_x = ego_entity->goal_position_x - ego_entity->x;
-        float goal_y = ego_entity->goal_position_y - ego_entity->y;
+        float ex0 = ego_entity->x;
+        float ey0 = ego_entity->y;
+        float goal_x = ego_entity->goal_position_x - ex0;
+        float goal_y = ego_entity->goal_position_y - ey0;
 
         // Rotate to ego vehicle's frame
         float rel_goal_x = goal_x * cos_heading + goal_y * sin_heading;
@@ -3731,7 +3880,7 @@ void compute_observations(Drive *env) {
 
         obs[0] = rel_goal_x * 0.005f;
         obs[1] = rel_goal_y * 0.005f;
-        obs[2] = signed_speed / MAX_SPEED;
+        obs[2] = ego_speed_norm;
         obs[3] = ego_entity->width / MAX_VEH_WIDTH;
         obs[4] = ego_entity->length / MAX_VEH_LEN;
         obs[5] = (ego_entity->collision_state > 0) ? 1.0f : 0.0f;
@@ -3753,13 +3902,10 @@ void compute_observations(Drive *env) {
         struct { int actor_slot; float dist_sq; } candidates[MAX_AGENTS];
 
         if (ego_entity->respawn_timestep == -1) {
-            int ego_ent_idx = env->active_agent_indices[i];
-            float ex = ego_entity->x;
-            float ey = ego_entity->y;
             for (int a_slot = 0; a_slot < valid_actor_count; a_slot++) {
                 if (actor_indices[a_slot] == ego_ent_idx) continue;
-                float dx = actor_x[a_slot] - ex;
-                float dy = actor_y[a_slot] - ey;
+                float dx = actor_x[a_slot] - ex0;
+                float dy = actor_y[a_slot] - ey0;
                 float dist_sq = dx * dx + dy * dy;
                 if (!(dist_sq <= 2500.0f)) continue;
                 candidates[num_candidates].actor_slot = a_slot;
@@ -3784,8 +3930,6 @@ void compute_observations(Drive *env) {
         // Write the closest max_obs_partners into observation
         int cars_seen = 0;
         int limit = (num_candidates < env->max_obs_partners) ? num_candidates : env->max_obs_partners;
-        float ex0 = ego_entity->x;
-        float ey0 = ego_entity->y;
         for (int c = 0; c < limit; c++) {
             int slot = candidates[c].actor_slot;
             float dx = actor_x[slot] - ex0;
@@ -3806,19 +3950,19 @@ void compute_observations(Drive *env) {
             obs_idx += PARTNER_FEATURES;
         }
         int remaining_partner_obs = (env->max_obs_partners - cars_seen) * PARTNER_FEATURES;
-        memset(&obs[obs_idx], 0, remaining_partner_obs * sizeof(float));
+        if (remaining_partner_obs > 0) {
+            memset(&obs[obs_idx], 0, (size_t)remaining_partner_obs * sizeof(float));
+        }
         obs_idx += remaining_partner_obs;
         // map observations
-        int grid_idx = getGridIndex(env, ego_entity->x, ego_entity->y);
+        int grid_idx = getGridIndex(env, ex0, ey0);
         int list_size = 0;
 
         if (asset != NULL && grid_idx >= 0 && grid_idx < num_cells) {
             const PrecompRoadSeg *s = map_asset_get_cell_segs(asset, grid_idx, &list_size);
-            const float ex = ego_entity->x;
-            const float ey = ego_entity->y;
             for (int k = 0; k < list_size; k++, s++) {
-                float rel_x = s->mid_x - ex;
-                float rel_y = s->mid_y - ey;
+                float rel_x = s->mid_x - ex0;
+                float rel_y = s->mid_y - ey0;
                 obs[obs_idx]     = (rel_x * cos_heading + rel_y * sin_heading) * 0.02f;
                 obs[obs_idx + 1] = (-rel_x * sin_heading + rel_y * cos_heading) * 0.02f;
                 obs[obs_idx + 2] = s->len_norm;
@@ -3899,42 +4043,86 @@ void compute_observations(Drive *env) {
 }
 
 void sample_new_goal(Drive *env, int agent_idx) {
-    // Samples a new goal position based on the existing road lane points
+    // Samples a new goal position based on the existing road lane points (exact)
     Entity *agent = &env->entities[agent_idx];
-    float best_x = agent->x;
-    float best_y = agent->y;
+    float ax = agent->x;
+    float ay = agent->y;
+    float hx = agent->heading_x;
+    float hy = agent->heading_y;
+    float target = env->goal_target_distance;
+    float best_x = ax;
+    float best_y = ay;
     float best_distance_error = 1e30f;
+    float min_d2_ok = 0.0f;
+    float max_d2_ok = INFINITY;
 
-    // Sample points from all road lanes
-    for (int i = env->num_objects; i < env->num_entities; i++) {
-        if (env->entities[i].type != ROAD_LANE)
-            continue;
-
-        Entity *lane = &env->entities[i];
-
-        // Check every point in the lane
-        for (int j = 0; j < lane->array_size; j++) {
-            float point_x = lane->traj_x[j];
-            float point_y = lane->traj_y[j];
-
-            // Calculate vector from agent to point
-            float to_point_x = point_x - agent->x;
-            float to_point_y = point_y - agent->y;
-
-            // Check if point is ahead of agent
-            float dot = to_point_x * agent->heading_x + to_point_y * agent->heading_y;
-            if (dot <= 0.0f)
-                continue;
-
-            // Calculate distance to point
-            float distance = sqrtf(to_point_x * to_point_x + to_point_y * to_point_y);
-
-            // Find point closest to target distance
-            float distance_error = fabsf(distance - env->goal_target_distance);
-            if (distance_error < best_distance_error) {
-                best_distance_error = distance_error;
-                best_x = point_x;
-                best_y = point_y;
+    const MapAsset *asset = env->map_asset;
+    if (asset != NULL && asset->all_lanes_ge2 && asset->lane_ent_indices != NULL) {
+        const int n_lanes = asset->num_lanes;
+        const int *l_idx = asset->lane_ent_indices;
+        const float *l_bb = asset->lane_aabb;
+        for (int li = 0; li < n_lanes; li++) {
+            if (best_distance_error < 1e29f) {
+                const float *bb = l_bb + li * 4;
+                // Quick reject if entire lane AABB is behind agent or outside distance annulus
+                float cx_max = (hx >= 0.0f) ? (bb[1] - ax) : (bb[0] - ax);
+                float cy_max = (hy >= 0.0f) ? (bb[3] - ay) : (bb[2] - ay);
+                if (cx_max * hx + cy_max * hy <= 0.0f) continue;
+                float dmin_x = (ax < bb[0]) ? (bb[0] - ax) : ((ax > bb[1]) ? (ax - bb[1]) : 0.0f);
+                float dmin_y = (ay < bb[2]) ? (bb[2] - ay) : ((ay > bb[3]) ? (ay - bb[3]) : 0.0f);
+                if (dmin_x * dmin_x + dmin_y * dmin_y > max_d2_ok) continue;
+                float dmax_x = fmaxf(fabsf(bb[0] - ax), fabsf(bb[1] - ax));
+                float dmax_y = fmaxf(fabsf(bb[2] - ay), fabsf(bb[3] - ay));
+                if (dmax_x * dmax_x + dmax_y * dmax_y < min_d2_ok) continue;
+            }
+            Entity *lane = &env->entities[l_idx[li]];
+            const float *tx = lane->traj_x;
+            const float *ty = lane->traj_y;
+            const int asz = lane->array_size;
+            for (int j = 0; j < asz; j++) {
+                float to_point_x = tx[j] - ax;
+                float to_point_y = ty[j] - ay;
+                float dot = to_point_x * hx + to_point_y * hy;
+                if (dot <= 0.0f) continue;
+                float d2 = to_point_x * to_point_x + to_point_y * to_point_y;
+                if (d2 < min_d2_ok || d2 > max_d2_ok) continue;
+                float distance = sqrtf(d2);
+                float distance_error = fabsf(distance - target);
+                if (distance_error < best_distance_error) {
+                    best_distance_error = distance_error;
+                    best_x = tx[j];
+                    best_y = ty[j];
+                    float d_lo = target - best_distance_error - 1e-3f;
+                    float d_hi = target + best_distance_error + 1e-3f;
+                    min_d2_ok = (d_lo > 0.0f) ? (d_lo * d_lo) : 0.0f;
+                    max_d2_ok = (d_hi > 0.0f) ? (d_hi * d_hi) : 0.0f;
+                }
+            }
+        }
+    } else {
+        for (int i = env->num_objects; i < env->num_entities; i++) {
+            if (env->entities[i].type != ROAD_LANE) continue;
+            Entity *lane = &env->entities[i];
+            for (int j = 0; j < lane->array_size; j++) {
+                float point_x = lane->traj_x[j];
+                float point_y = lane->traj_y[j];
+                float to_point_x = point_x - ax;
+                float to_point_y = point_y - ay;
+                float dot = to_point_x * hx + to_point_y * hy;
+                if (dot <= 0.0f) continue;
+                float d2 = to_point_x * to_point_x + to_point_y * to_point_y;
+                if (d2 < min_d2_ok || d2 > max_d2_ok) continue;
+                float distance = sqrtf(d2);
+                float distance_error = fabsf(distance - target);
+                if (distance_error < best_distance_error) {
+                    best_distance_error = distance_error;
+                    best_x = point_x;
+                    best_y = point_y;
+                    float d_lo = target - best_distance_error - 1e-3f;
+                    float d_hi = target + best_distance_error + 1e-3f;
+                    min_d2_ok = (d_lo > 0.0f) ? (d_lo * d_lo) : 0.0f;
+                    max_d2_ok = (d_hi > 0.0f) ? (d_hi * d_hi) : 0.0f;
+                }
             }
         }
     }
@@ -4931,9 +5119,12 @@ static void build_route_for_agent(Drive* env, int agent_idx) {
         return;
     }
 
-    // --- e) Allocate single ref-counted RouteData with precomputed heading/trig/seg_len/curv ---
+    // --- e) Allocate single ref-counted RouteData with precomputed heading/trig/seg_len/curv/block-AABBs ---
+    int num_blks = (count + 7) >> 3;
     size_t rbytes = (size_t)count * sizeof(float);
-    RouteData *rd = (RouteData *)malloc(sizeof(RouteData) + 7 * rbytes);
+    size_t bbytes = (size_t)num_blks * 4 * sizeof(float);
+    size_t ibytes = (size_t)count * sizeof(int);
+    RouteData *rd = (RouteData *)malloc(sizeof(RouteData) + 7 * rbytes + bbytes + ibytes);
     if (!rd) {
         free(tmp_x);
         free(tmp_y);
@@ -4941,14 +5132,17 @@ static void build_route_for_agent(Drive* env, int agent_idx) {
     }
     rd->refcount = 1;
     rd->size = count;
+    rd->num_blks = num_blks;
     float *base = (float *)(rd + 1);
-    rd->x       = base;
-    rd->y       = base + count;
-    rd->heading = base + 2 * count;
-    rd->cos_h   = base + 3 * count;
-    rd->sin_h   = base + 4 * count;
-    rd->seg_len = base + 5 * count;
-    rd->curv    = base + 6 * count;
+    rd->x        = base;
+    rd->y        = base + count;
+    rd->heading  = base + 2 * count;
+    rd->cos_h    = base + 3 * count;
+    rd->sin_h    = base + 4 * count;
+    rd->seg_len  = base + 5 * count;
+    rd->curv     = base + 6 * count;
+    rd->blk_aabb = base + 7 * count;
+    rd->end_k_50m = (int *)(rd->blk_aabb + (size_t)num_blks * 4);
     memcpy(rd->x, tmp_x, rbytes);
     memcpy(rd->y, tmp_y, rbytes);
     free(tmp_x);
@@ -4973,6 +5167,41 @@ static void build_route_for_agent(Drive* env, int agent_idx) {
         rd->curv[k] = (sl >= 0.01f) ? (fabsf(wrap_angle(rd->heading[k] - rd->heading[k - 1])) / sl) : 0.0f;
     }
     rd->curv[count - 1] = 0.0f;
+
+    // Precompute 8-point block AABBs & exact 50m lookahead end indices
+    for (int b = 0; b < num_blks; b++) {
+        int k0 = b << 3;
+        int k1 = k0 + 8;
+        if (k1 > count) k1 = count;
+        float minx = rd->x[k0], maxx = minx;
+        float miny = rd->y[k0], maxy = miny;
+        for (int k = k0 + 1; k < k1; k++) {
+            float px = rd->x[k], py = rd->y[k];
+            if (px < minx) minx = px;
+            if (px > maxx) maxx = px;
+            if (py < miny) miny = py;
+            if (py > maxy) maxy = py;
+        }
+        float *bb = rd->blk_aabb + (size_t)b * 4;
+        bb[0] = minx; bb[1] = maxx; bb[2] = miny; bb[3] = maxy;
+    }
+    {
+        // O(count) two-pointer upper bound for 50m lookahead (+1e-3m margin; exact float32 cum_dist checked on hit)
+        double acc = 0.0;
+        int ek = 0;
+        for (int s = 0; s < count; s++) {
+            if (s > 0) acc -= (double)rd->seg_len[s];
+            if (ek < s) {
+                ek = s;
+                acc = 0.0;
+            }
+            while (ek + 1 < count && acc + (double)rd->seg_len[ek + 1] <= 50.001) {
+                ek++;
+                acc += (double)rd->seg_len[ek];
+            }
+            rd->end_k_50m[s] = ek;
+        }
+    }
 
     agent->route_data = rd;
     agent->route_x = rd->x;
@@ -5002,9 +5231,46 @@ void build_lane_routes(Drive* env) {
 static int find_closest_route_point(Entity* agent, float px, float py, int start_idx) {
     int best = start_idx;
     float best_d2 = INFINITY;
-    for (int k = start_idx; k < agent->route_size; k++) {
-        float dx = agent->route_x[k] - px;
-        float dy = agent->route_y[k] - py;
+    const int rsize = agent->route_size;
+    const float *rx = agent->route_x;
+    const float *ry = agent->route_y;
+    const RouteData *rd = agent->route_data;
+    if (rd != NULL && rd->blk_aabb != NULL && start_idx < rsize) {
+        int b0 = start_idx >> 3;
+        int k_end0 = (b0 + 1) << 3;
+        if (k_end0 > rsize) k_end0 = rsize;
+        for (int k = start_idx; k < k_end0; k++) {
+            float dx = rx[k] - px;
+            float dy = ry[k] - py;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best = k;
+            }
+        }
+        const int nblks = rd->num_blks;
+        const float *baa = rd->blk_aabb;
+        for (int b = b0 + 1; b < nblks; b++) {
+            const float *bb = baa + (size_t)b * 4;
+            if (_aabb_dist_sq_safe(px, py, bb[0], bb[1], bb[2], bb[3]) > best_d2) continue;
+            int k0 = b << 3;
+            int k1 = k0 + 8;
+            if (k1 > rsize) k1 = rsize;
+            for (int k = k0; k < k1; k++) {
+                float dx = rx[k] - px;
+                float dy = ry[k] - py;
+                float d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best = k;
+                }
+            }
+        }
+        return best;
+    }
+    for (int k = start_idx; k < rsize; k++) {
+        float dx = rx[k] - px;
+        float dy = ry[k] - py;
         float d2 = dx * dx + dy * dy;
         if (d2 < best_d2) {
             best_d2 = d2;
@@ -5102,22 +5368,40 @@ static float find_lead_on_route_ex(Drive* env, int agent_idx,
     const float *r_sin = rd ? rd->sin_h : NULL;
     const float *r_slen = rd ? rd->seg_len : NULL;
 
-    // 1. Compute exact [start..end_k] 50m route slice & tight route AABB (L1-resident, <=51 points)
-    float rmin_x = rx[start], rmax_x = rx[start];
-    float rmin_y = ry[start], rmax_y = ry[start];
-    float cum_scan = 0.0f;
+    // 1. Compute exact [start..end_k] 50m route slice & tight route AABB (L1-resident)
+    float rmin_x, rmax_x, rmin_y, rmax_y;
     int end_k = start;
-    for (int k = start + 1; k < rsize; k++) {
-        float sl = r_slen ? r_slen[k] : sqrtf((rx[k] - rx[k - 1]) * (rx[k] - rx[k - 1]) +
-                                              (ry[k] - ry[k - 1]) * (ry[k] - ry[k - 1]));
-        cum_scan += sl;
-        if (cum_scan > 50.0f) break;
-        end_k = k;
-        float px = rx[k], py = ry[k];
-        if (px < rmin_x) rmin_x = px;
-        if (px > rmax_x) rmax_x = px;
-        if (py < rmin_y) rmin_y = py;
-        if (py > rmax_y) rmax_y = py;
+    int use_blks = (rd != NULL && rd->blk_aabb != NULL && rd->end_k_50m != NULL);
+    int b_lo = start >> 3;
+    int b_hi = b_lo;
+    if (use_blks) {
+        end_k = rd->end_k_50m[start];
+        b_hi = end_k >> 3;
+        const float *bb0 = rd->blk_aabb + (size_t)b_lo * 4;
+        rmin_x = bb0[0]; rmax_x = bb0[1]; rmin_y = bb0[2]; rmax_y = bb0[3];
+        for (int b = b_lo + 1; b <= b_hi; b++) {
+            const float *bb = rd->blk_aabb + (size_t)b * 4;
+            if (bb[0] < rmin_x) rmin_x = bb[0];
+            if (bb[1] > rmax_x) rmax_x = bb[1];
+            if (bb[2] < rmin_y) rmin_y = bb[2];
+            if (bb[3] > rmax_y) rmax_y = bb[3];
+        }
+    } else {
+        rmin_x = rmax_x = rx[start];
+        rmin_y = rmax_y = ry[start];
+        float cum_scan = 0.0f;
+        for (int k = start + 1; k < rsize; k++) {
+            float sl = r_slen ? r_slen[k] : sqrtf((rx[k] - rx[k - 1]) * (rx[k] - rx[k - 1]) +
+                                                  (ry[k] - ry[k - 1]) * (ry[k] - ry[k - 1]));
+            cum_scan += sl;
+            if (cum_scan > 50.0f) break;
+            end_k = k;
+            float px = rx[k], py = ry[k];
+            if (px < rmin_x) rmin_x = px;
+            if (px > rmax_x) rmax_x = px;
+            if (py < rmin_y) rmin_y = py;
+            if (py > rmax_y) rmax_y = py;
+        }
     }
 
     float hl1 = agent->length * 0.5f;
@@ -5125,7 +5409,7 @@ static float find_lead_on_route_ex(Drive* env, int agent_idx,
     float r1 = sqrtf(hl1 * hl1 + hw1 * hw1);
 
     typedef struct NearbyActor {
-        float x, y, hl, hw, c, s, vx, vy, mr2;
+        float x, y, hl, hw, c, s, vx, vy, mr, mr2;
     } NearbyActor;
     NearbyActor nearby[MAX_AGENTS];
     int n_nearby = 0;
@@ -5149,6 +5433,7 @@ static float find_lead_on_route_ex(Drive* env, int agent_idx,
             na->s = pa->s;
             na->vx = pa->vx;
             na->vy = pa->vy;
+            na->mr = mr;
             float mr2 = mr * mr;
             na->mr2 = (mr2 > 400.0f) ? 400.0f : mr2;
         }
@@ -5182,11 +5467,35 @@ static float find_lead_on_route_ex(Drive* env, int agent_idx,
             na->s = o->heading_y;
             na->vx = o->vx;
             na->vy = o->vy;
+            na->mr = mr;
             float mr2 = mr * mr;
             na->mr2 = (mr2 > 400.0f) ? 400.0f : mr2;
         }
     }
     if (n_nearby == 0) return 0.0f;
+
+    if (use_blks) {
+        for (int k = start; k <= end_k; k++) {
+            float px = rx[k];
+            float py = ry[k];
+            for (int n = 0; n < n_nearby; n++) {
+                float odx = nearby[n].x - px;
+                float ody = nearby[n].y - py;
+                if (odx * odx + ody * ody > nearby[n].mr2) continue;
+                if (obb_overlap_cs(px, py, hl1, hw1, r_cos[k], r_sin[k],
+                                   nearby[n].x, nearby[n].y, nearby[n].hl, nearby[n].hw,
+                                   nearby[n].c, nearby[n].s)) {
+                    float cum_dist = 0.0f;
+                    for (int j = start + 1; j <= k; j++) cum_dist += r_slen[j];
+                    if (cum_dist > 50.0f) return 0.0f;
+                    *out_has_leader = 1;
+                    *out_lead_speed = sqrtf(nearby[n].vx * nearby[n].vx + nearby[n].vy * nearby[n].vy);
+                    return cum_dist;
+                }
+            }
+        }
+        return 0.0f;
+    }
 
     float cum_dist = 0.0f;
     for (int k = start; k <= end_k; k++) {
@@ -5806,8 +6115,7 @@ void c_step(Drive *env) {
     // Compute rewards and only rewards!! Do not replace agents here, to not break the correct reward calculation for the following agents in the iteration.
     int pdm_ego = env->pdm_ego_only_idx;
     int pdm_fast_non_ego = (pdm_ego >= 0 &&
-                            env->goal_behavior != GOAL_SAMPLE_LANE_AHEAD &&
-                            env->goal_behavior != GOAL_GENERATE_NEW);
+                            env->goal_behavior != GOAL_SAMPLE_LANE_AHEAD);
     for (int i = 0; i < env->active_agent_count; i++) {
         int agent_idx = env->active_agent_indices[i];
         env->entities[agent_idx].collision_state = 0;

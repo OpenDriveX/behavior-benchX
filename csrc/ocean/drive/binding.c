@@ -2397,9 +2397,12 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
         ro_route_progress = ego0->route_progress;
     }
 
-    // OpenMP is 100% deterministic when c_step never calls rand() (standard eval goal_behavior 2/3/4, no creward)
+    // OpenMP is 100% deterministic when c_step never calls rand() (goal_behavior 1/2/3/4, no creward)
     int can_omp = (N >= 4 && !e0->reward_conditioning &&
-                   (e0->goal_behavior == 2 || e0->goal_behavior == 3 || e0->goal_behavior == 4));
+                   (e0->goal_behavior == GOAL_GENERATE_NEW ||
+                    e0->goal_behavior == GOAL_STOP ||
+                    e0->goal_behavior == GOAL_REMOVE ||
+                    e0->goal_behavior == GOAL_CONTINUE));
 
     // Shared-background exact fast path for PDM with constant-velocity non-ego agents:
     // When other_mode == MOVEMENT_DYNAMICS (action=[0,0]) and no static agent uses IDM,
@@ -2417,7 +2420,10 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
         e0->dynamics_model == CLASSIC &&
         e0->entities[bg_ego_ent_idx].respawn_count == 0 &&
         !(e0->termination_mode == 1 && e0->entities[bg_ego_ent_idx].stopped == 1) &&
-        (e0->goal_behavior == GOAL_STOP || e0->goal_behavior == GOAL_REMOVE || e0->goal_behavior == GOAL_CONTINUE)) {
+        (e0->goal_behavior == GOAL_GENERATE_NEW ||
+         e0->goal_behavior == GOAL_STOP ||
+         e0->goal_behavior == GOAL_REMOVE ||
+         e0->goal_behavior == GOAL_CONTINUE)) {
         can_shared_bg = 1;
         for (int s_i = 0; s_i < e0->expert_static_agent_count; s_i++) {
             int ex_idx = e0->expert_static_agent_indices[s_i];
@@ -2428,26 +2434,35 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
         }
     }
 
-    // Heap buffers for shared background pass (only allocated when can_shared_bg == 1)
-    PackedIdmActor* bg_idm = NULL;
-    int* bg_n_idm = NULL;
-    PackedCollActor* bg_coll = NULL;
-    int* bg_n_coll = NULL;
-    unsigned char* bg_is_reset = NULL;
+    // Reusable scratch buffers for shared background pass (GIL-protected, sized tightly to n_act)
+    static PackedIdmActor* s_bg_idm = NULL;
+    static PackedCollActor* s_bg_coll = NULL;
+    static size_t s_bg_slots_cap = 0;
+    int bg_n_idm[128];
+    int bg_n_coll[128];
+    unsigned char bg_is_reset[128];
+    int bg_stride = (e0->num_actors < MAX_AGENTS) ? e0->num_actors : MAX_AGENTS;
+    if (bg_stride < 1) bg_stride = 1;
+    int any_bg_reset = 0;
     int e0_dirty = 0;
     // Save e0's pre-rollout goal_distances[ego_action_idx] before using e0 for background pass
     float e0_saved_init_gd = (e0->goal_distances && bg_ego_ent_idx >= 0) ? e0->goal_distances[ego_action_idx] : 0.0f;
 
     if (can_shared_bg) {
-        size_t Hsz = (size_t)effective_H;
-        bg_idm = (PackedIdmActor*)malloc(Hsz * MAX_AGENTS * sizeof(PackedIdmActor));
-        bg_n_idm = (int*)malloc(Hsz * sizeof(int));
-        bg_coll = (PackedCollActor*)malloc(Hsz * MAX_AGENTS * sizeof(PackedCollActor));
-        bg_n_coll = (int*)malloc(Hsz * sizeof(int));
-        bg_is_reset = (unsigned char*)calloc(Hsz, sizeof(unsigned char));
-        if (!bg_idm || !bg_n_idm || !bg_coll || !bg_n_coll || !bg_is_reset) {
-            can_shared_bg = 0;
-        } else {
+        size_t need_slots = (size_t)effective_H * (size_t)bg_stride;
+        if (need_slots > s_bg_slots_cap) {
+            PackedIdmActor* ni = (PackedIdmActor*)realloc(s_bg_idm, need_slots * sizeof(PackedIdmActor));
+            if (ni) s_bg_idm = ni;
+            PackedCollActor* nc = (PackedCollActor*)realloc(s_bg_coll, need_slots * sizeof(PackedCollActor));
+            if (nc) s_bg_coll = nc;
+            if (ni && nc) {
+                s_bg_slots_cap = need_slots;
+            } else {
+                can_shared_bg = 0;
+            }
+        }
+        if (can_shared_bg) {
+            memset(bg_is_reset, 0, (size_t)effective_H);
             // Prepare e0 from snapshot with non-ego active agents set to MOVEMENT_DYNAMICS (action=[0,0])
             // and ego parked at INVALID_POSITION so it never interferes with background collisions.
             e0_dirty = 1;
@@ -2487,6 +2502,7 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                 }
                 if (e0->timestep == e0->episode_length) {
                     bg_is_reset[t] = 1;
+                    any_bg_reset = 1;
                     bg_n_idm[t] = 0;
                     float* s_rc = e0->reward_components;
                     float* s_rcr = e0->reward_components_raw;
@@ -2502,9 +2518,9 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                         ents[act_idx[a]].movement_mode = MOVEMENT_DYNAMICS;
                     }
                     // Snapshot post-reset non-ego actors for exact ego reset-time metrics check
-                    PackedCollActor* coll_row = bg_coll + (size_t)t * MAX_AGENTS;
+                    PackedCollActor* coll_row = s_bg_coll + (size_t)t * (size_t)bg_stride;
                     int ncoll = 0;
-                    for (int j = 0; j < n_act && ncoll < MAX_AGENTS; j++) {
+                    for (int j = 0; j < n_act && ncoll < bg_stride; j++) {
                         int idx_e = (j < act_cnt) ? act_idx[j] : sta_idx[j - act_cnt];
                         if (idx_e == -1 || idx_e == bg_ego_ent_idx) continue;
                         Entity* e = &ents[idx_e];
@@ -2536,9 +2552,9 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                     move_dynamics(e0, a, ai);
                 }
                 // 3. Snapshot exact actor kinematics visible to ego during move_idm
-                PackedIdmActor* idm_row = bg_idm + (size_t)t * MAX_AGENTS;
+                PackedIdmActor* idm_row = s_bg_idm + (size_t)t * (size_t)bg_stride;
                 int nidm = 0;
-                for (int ii = 0; ii < n_act && nidm < MAX_AGENTS; ii++) {
+                for (int ii = 0; ii < n_act && nidm < bg_stride; ii++) {
                     int idx_e = (ii < act_cnt) ? act_idx[ii] : sta_idx[ii - act_cnt];
                     if (idx_e == -1 || idx_e == bg_ego_ent_idx) continue;
                     Entity* o = &ents[idx_e];
@@ -2561,9 +2577,9 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                     move_dynamics(e0, a, ai);
                 }
                 // 5. Snapshot exact collision actors at post-move step t+1 (excluding ego)
-                PackedCollActor* coll_row = bg_coll + (size_t)t * MAX_AGENTS;
+                PackedCollActor* coll_row = s_bg_coll + (size_t)t * (size_t)bg_stride;
                 int ncoll = 0;
-                for (int j = 0; j < n_act && ncoll < MAX_AGENTS; j++) {
+                for (int j = 0; j < n_act && ncoll < bg_stride; j++) {
                     int idx_e = (j < act_cnt) ? act_idx[j] : sta_idx[j - act_cnt];
                     if (idx_e == -1 || idx_e == bg_ego_ent_idx) continue;
                     Entity* e = &ents[idx_e];
@@ -2729,9 +2745,13 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                         ego->collided_before_goal = 0;
                         ego->current_goal_reached = 0;
                         ego->a_long = ego->a_lat = ego->jerk_long = ego->jerk_lat = ego->steering_angle = 0.0f;
+                        ego->goal_position_x = ego->init_goal_x;
+                        ego->goal_position_y = ego->init_goal_y;
+                        ego->goals_reached_this_episode = 0.0f;
+                        ego->goals_sampled_this_episode = 1.0f;
                         ego->route_progress = 0;
                         compute_agent_metrics_ex(env, ego_ent_idx, ego_action_idx,
-                                                 bg_coll + (size_t)t * MAX_AGENTS, bg_n_coll[t]);
+                                                 s_bg_coll + (size_t)t * (size_t)bg_stride, bg_n_coll[t]);
                         if (ego->collision_state == VEHICLE_COLLISION ||
                             (ego->stopped == 1 && env->termination_mode == 1 && (t + 1 < effective_H))) {
                             need_fallback = 1;
@@ -2768,7 +2788,7 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
 
                 ego->collision_state = 0;
                 float prev_vx = ego->vx, prev_vy = ego->vy;
-                move_idm_ex(env, ego_ent_idx, bg_idm + (size_t)t * MAX_AGENTS, bg_n_idm[t]);
+                move_idm_ex(env, ego_ent_idx, s_bg_idm + (size_t)t * (size_t)bg_stride, bg_n_idm[t]);
 
                 // Classic acceleration / jerk
                 float delta_vx = ego->vx - prev_vx;
@@ -2793,7 +2813,7 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                     term_ego = 1;
                 } else {
                     compute_agent_metrics_ex(env, ego_ent_idx, ego_action_idx,
-                                             bg_coll + (size_t)t * MAX_AGENTS, bg_n_coll[t]);
+                                             s_bg_coll + (size_t)t * (size_t)bg_stride, bg_n_coll[t]);
                     int cstate = ego->collision_state;
                     if (cstate == VEHICLE_COLLISION &&
                         (env->collision_behavior == 0 || env->termination_mode == 1)) {
@@ -2809,7 +2829,11 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                     g_dist = relative_distance_2d(ego->x, ego->y, ego->goal_position_x, ego->goal_position_y);
                     l_dist = ego->metrics_array[LANE_DISTANCE_IDX];
                     if (g_dist < env->goal_radius && cur_spd <= env->goal_speed && !ego->current_goal_reached) {
-                        if (env->goal_behavior == GOAL_REMOVE) {
+                        if (env->goal_behavior == GOAL_GENERATE_NEW) {
+                            sample_new_goal(env, ego_ent_idx);
+                            ego->current_goal_reached = 0;
+                            ego->goals_reached_this_episode += 1.0f;
+                        } else if (env->goal_behavior == GOAL_REMOVE) {
                             if (ego->removed != 1) ego->removed = 1;
                         } else if (env->goal_behavior == GOAL_STOP) {
                             if (ego->stopped != 1) ego->stopped = 1;
@@ -2858,6 +2882,22 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                     }
                 }
                 if (env->goal_distances) env->goal_distances[ego_action_idx] = g_dist;
+                if (done_flag && !any_bg_reset &&
+                    (ego->removed == 1 || (ego->stopped == 1 && env->termination_mode == 0))) {
+                    if (env->goal_distances && t + 1 < effective_H) {
+                        env->goal_distances[ego_action_idx] = 0.0f;
+                    }
+                    if (out_trajs) {
+                        float* tr = out_trajs + (size_t)idx * traj_H1 * 2;
+                        float fx = tr[(t + 1) * 2];
+                        float fy = tr[(t + 1) * 2 + 1];
+                        for (int rem = t + 1; rem < effective_H; rem++) {
+                            tr[(rem + 1) * 2] = fx;
+                            tr[(rem + 1) * 2 + 1] = fy;
+                        }
+                    }
+                    break;
+                }
             }
 
             if (!need_fallback) {
@@ -3013,11 +3053,6 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
         out_final_gd[idx] = final_gd;
     }
 
-    free(bg_idm);
-    free(bg_n_idm);
-    free(bg_coll);
-    free(bg_n_coll);
-    free(bg_is_reset);
     route_data_release(ro_route);
 
     Py_RETURN_NONE;
@@ -3324,8 +3359,7 @@ static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args) {
             env->reward_components = NULL;
             env->reward_components_raw = NULL;
             if ((env->reward_conditioning && !env->creward_deterministic) ||
-                env->goal_behavior == GOAL_SAMPLE_LANE_AHEAD ||
-                env->goal_behavior == GOAL_GENERATE_NEW) {
+                env->goal_behavior == GOAL_SAMPLE_LANE_AHEAD) {
                 is_det = 0;
             }
         }
@@ -3443,4 +3477,3 @@ static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
-// ============================================================================
