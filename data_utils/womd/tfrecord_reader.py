@@ -44,15 +44,40 @@ def _make_crc32c_table() -> tuple[int, ...]:
 
 
 _CRC32C_TABLE = _make_crc32c_table()
+_C_CRC32C = None
+_C_CRC32C_CHECKED = False
 
 
-def crc32c(data: bytes | memoryview) -> int:
-    """Compute standard CRC32C (Castagnoli) checksum."""
+def _get_c_crc32c():
+    global _C_CRC32C, _C_CRC32C_CHECKED
+    if not _C_CRC32C_CHECKED:
+        _C_CRC32C_CHECKED = True
+        try:
+            from pufferlib.ocean.drive import binding as _drive_binding
+
+            _C_CRC32C = getattr(_drive_binding, "crc32c_bytes", None)
+        except Exception:
+            _C_CRC32C = None
+    return _C_CRC32C
+
+
+def _crc32c_python(data: bytes | bytearray | memoryview) -> int:
     crc = 0xFFFFFFFF
     table = _CRC32C_TABLE
     for b in data:
         crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8)
     return crc ^ 0xFFFFFFFF
+
+
+def crc32c(data: bytes | bytearray | memoryview) -> int:
+    """Compute standard CRC32C (Castagnoli) checksum."""
+    fn = _get_c_crc32c()
+    if fn is not None:
+        try:
+            return fn(data)
+        except (TypeError, BufferError):
+            pass
+    return _crc32c_python(data)
 
 
 def masked_crc32c(data: bytes | memoryview) -> int:
@@ -102,14 +127,18 @@ def iter_tfrecord(path: str | Path, verify_crc: bool = True) -> Iterator[bytes]:
             yield payload
 
 
-def _read_varint(buf: memoryview, pos: int, end: int) -> tuple[int, int]:
+def _read_varint(buf: bytes | memoryview, pos: int, end: int) -> tuple[int, int]:
+    if pos < end:
+        b = buf[pos]
+        if b < 0x80:
+            return b, pos + 1
     result = 0
     shift = 0
     while pos < end:
         b = buf[pos]
         pos += 1
         result |= (b & 0x7F) << shift
-        if not (b & 0x80):
+        if b < 0x80:
             return result, pos
         shift += 7
     raise ValueError("Truncated varint in protobuf payload")
@@ -121,10 +150,14 @@ def _to_int64(val: int) -> int:
     return val
 
 
-def _skip_field(buf: memoryview, pos: int, end: int, wire_type: int) -> int:
+def _skip_field(buf: bytes | memoryview, pos: int, end: int, wire_type: int) -> int:
     if wire_type == 0:  # varint
-        _, pos = _read_varint(buf, pos, end)
-        return pos
+        while pos < end:
+            b = buf[pos]
+            pos += 1
+            if b < 0x80:
+                return pos
+        raise ValueError("Truncated varint in protobuf payload")
     if wire_type == 1:  # 64-bit
         return pos + 8
     if wire_type == 2:  # length-delimited
@@ -135,17 +168,38 @@ def _skip_field(buf: memoryview, pos: int, end: int, wire_type: int) -> int:
     raise ValueError(f"Unsupported protobuf wire type: {wire_type}")
 
 
-def _parse_packed_int64(buf: memoryview, pos: int, end: int, out: list[int]) -> None:
+def _parse_packed_int64(buf: bytes | memoryview, pos: int, end: int, out: list[int]) -> None:
+    append = out.append
     while pos < end:
-        val, pos = _read_varint(buf, pos, end)
-        out.append(_to_int64(val))
+        b = buf[pos]
+        pos += 1
+        if b < 0x80:
+            append(b)
+            continue
+        result = b & 0x7F
+        shift = 7
+        while pos < end:
+            b = buf[pos]
+            pos += 1
+            result |= (b & 0x7F) << shift
+            if b < 0x80:
+                append(result - (1 << 64) if result >= (1 << 63) else result)
+                break
+            shift += 7
+        else:
+            raise ValueError("Truncated varint in protobuf payload")
 
 
-def _parse_lane_center(buf: memoryview, pos: int, end: int) -> tuple[list[int], list[int]]:
+def _parse_lane_center(buf: bytes | memoryview, pos: int, end: int) -> tuple[list[int], list[int]]:
     entry_lanes: list[int] = []
     exit_lanes: list[int] = []
     while pos < end:
-        tag, pos = _read_varint(buf, pos, end)
+        b = buf[pos]
+        if b < 0x80:
+            tag = b
+            pos += 1
+        else:
+            tag, pos = _read_varint(buf, pos, end)
         field_num = tag >> 3
         wire_type = tag & 0x07
         if field_num == 9:  # entry_lanes
@@ -173,12 +227,17 @@ def _parse_lane_center(buf: memoryview, pos: int, end: int) -> tuple[list[int], 
     return entry_lanes, exit_lanes
 
 
-def _parse_map_feature(buf: memoryview, pos: int, end: int) -> tuple[int | None, list[int] | None, list[int] | None]:
+def _parse_map_feature(buf: bytes | memoryview, pos: int, end: int) -> tuple[int | None, list[int] | None, list[int] | None]:
     feature_id: int | None = None
     entry_lanes: list[int] | None = None
     exit_lanes: list[int] | None = None
     while pos < end:
-        tag, pos = _read_varint(buf, pos, end)
+        b = buf[pos]
+        if b < 0x80:
+            tag = b
+            pos += 1
+        else:
+            tag, pos = _read_varint(buf, pos, end)
         field_num = tag >> 3
         wire_type = tag & 0x07
         if field_num == 1 and wire_type == 0:
@@ -195,14 +254,19 @@ def _parse_map_feature(buf: memoryview, pos: int, end: int) -> tuple[int | None,
 
 def parse_scenario_connectivity(raw_bytes: bytes) -> tuple[str, dict[int, dict[str, list[int]]]]:
     """Parse a serialized Waymo Scenario protobuf and return ``(scenario_id, connectivity)``."""
-    buf = memoryview(raw_bytes)
+    buf: bytes | memoryview = raw_bytes if isinstance(raw_bytes, bytes) else memoryview(raw_bytes)
     pos = 0
     end = len(buf)
     scenario_id = ""
     connectivity: dict[int, dict[str, list[int]]] = {}
 
     while pos < end:
-        tag, pos = _read_varint(buf, pos, end)
+        b = buf[pos]
+        if b < 0x80:
+            tag = b
+            pos += 1
+        else:
+            tag, pos = _read_varint(buf, pos, end)
         field_num = tag >> 3
         wire_type = tag & 0x07
         if field_num == 5 and wire_type == 2:

@@ -42,6 +42,7 @@ static PyObject* vec_get_ego_collision_info(PyObject* self, PyObject* args);
 static PyObject* vec_get_road_lanes(PyObject* self, PyObject* args);
 static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args);
 static PyObject* shared_with_assets(PyObject* self, PyObject* args, PyObject* kwargs);
+static PyObject* crc32c_bytes(PyObject* self, PyObject* args);
 
 // Define MY_METHODS to include snapshot functions in the method table
 #define MY_METHODS \
@@ -69,7 +70,8 @@ static PyObject* shared_with_assets(PyObject* self, PyObject* args, PyObject* kw
     {"vec_get_ego_collision_info", vec_get_ego_collision_info, METH_VARARGS, "Return ego post-step collision state and contact coordinates"}, \
     {"vec_get_road_lanes", vec_get_road_lanes, METH_VARARGS, "Return minimal ROAD_LANE polyline list for collision classification"}, \
     {"vec_rollout_c_native", vec_rollout_c_native, METH_VARARGS, "Fast C-level multi-rollout stepping for IDM / constant-velocity planners (algo_exact)"}, \
-    {"shared_with_assets", (PyCFunction)shared_with_assets, METH_VARARGS | METH_KEYWORDS, "Scan maps and return retained MapAsset capsule alongside (agent_offsets, map_ids, num_envs)"}
+    {"shared_with_assets", (PyCFunction)shared_with_assets, METH_VARARGS | METH_KEYWORDS, "Scan maps and return retained MapAsset capsule alongside (agent_offsets, map_ids, num_envs)"}, \
+    {"crc32c_bytes", crc32c_bytes, METH_VARARGS, "Compute Castagnoli CRC32C checksum of a contiguous bytes-like buffer"}
 
 #include "../env_binding.h"
 
@@ -3477,3 +3479,134 @@ static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+// ============================================================================
+// Hardware-accelerated / slicing-by-8 Castagnoli CRC32C (TFRecord verification)
+// ============================================================================
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <nmmintrin.h>
+__attribute__((target("sse4.2")))
+static uint32_t bbx_crc32c_sse42(const uint8_t* data, size_t len) {
+    uint64_t crc = 0xFFFFFFFFULL;
+    const uint8_t* p = data;
+    while (len >= 8) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        crc = _mm_crc32_u64(crc, v);
+        p += 8;
+        len -= 8;
+    }
+    uint32_t crc32 = (uint32_t)crc;
+    while (len > 0) {
+        crc32 = _mm_crc32_u8(crc32, *p++);
+        len--;
+    }
+    return crc32 ^ 0xFFFFFFFFu;
+}
+#endif
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+static uint32_t bbx_crc32c_arm64(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    const uint8_t* p = data;
+    while (len >= 8) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        crc = __crc32cd(crc, v);
+        p += 8;
+        len -= 8;
+    }
+    while (len > 0) {
+        crc = __crc32cb(crc, *p++);
+        len--;
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+#endif
+
+static uint32_t g_crc32c_sb8[8][256];
+static volatile int g_crc32c_sb8_ready = 0;
+
+static void bbx_crc32c_init_tables(void) {
+    if (g_crc32c_sb8_ready) return;
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; b++) {
+            c = (c & 1u) ? ((c >> 1) ^ 0x82F63B78u) : (c >> 1);
+        }
+        g_crc32c_sb8[0][i] = c;
+    }
+    for (int t = 1; t < 8; t++) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = g_crc32c_sb8[t - 1][i];
+            g_crc32c_sb8[t][i] = g_crc32c_sb8[0][c & 0xFFu] ^ (c >> 8);
+        }
+    }
+    g_crc32c_sb8_ready = 1;
+}
+
+static uint32_t bbx_crc32c_sw(const uint8_t* data, size_t len) {
+    if (!g_crc32c_sb8_ready) bbx_crc32c_init_tables();
+    uint32_t crc = 0xFFFFFFFFu;
+    const uint8_t* p = data;
+    while (len >= 8) {
+        uint32_t lo, hi;
+        memcpy(&lo, p, 4);
+        memcpy(&hi, p + 4, 4);
+        crc ^= lo;
+        crc = g_crc32c_sb8[7][crc & 0xFFu] ^
+              g_crc32c_sb8[6][(crc >> 8) & 0xFFu] ^
+              g_crc32c_sb8[5][(crc >> 16) & 0xFFu] ^
+              g_crc32c_sb8[4][(crc >> 24) & 0xFFu] ^
+              g_crc32c_sb8[3][hi & 0xFFu] ^
+              g_crc32c_sb8[2][(hi >> 8) & 0xFFu] ^
+              g_crc32c_sb8[1][(hi >> 16) & 0xFFu] ^
+              g_crc32c_sb8[0][(hi >> 24) & 0xFFu];
+        p += 8;
+        len -= 8;
+    }
+    while (len > 0) {
+        crc = g_crc32c_sb8[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
+        len--;
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static uint32_t bbx_crc32c_compute(const uint8_t* data, size_t len) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static int has_sse42 = -1;
+    if (has_sse42 < 0) {
+        has_sse42 = __builtin_cpu_supports("sse4.2") ? 1 : 0;
+    }
+    if (has_sse42) {
+        return bbx_crc32c_sse42(data, len);
+    }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    return bbx_crc32c_arm64(data, len);
+#endif
+    return bbx_crc32c_sw(data, len);
+}
+
+static PyObject* crc32c_bytes(PyObject* self, PyObject* args) {
+    (void)self;
+    Py_buffer view;
+    if (!PyArg_ParseTuple(args, "y*", &view)) {
+        return NULL;
+    }
+    uint32_t result;
+    const uint8_t* ptr = (const uint8_t*)view.buf;
+    const size_t len = (size_t)view.len;
+    if (len >= 4096) {
+        // Ensure tables/CPU feature probe are initialized under GIL before releasing it
+        (void)bbx_crc32c_compute(ptr, 0);
+        Py_BEGIN_ALLOW_THREADS
+        result = bbx_crc32c_compute(ptr, len);
+        Py_END_ALLOW_THREADS
+    } else {
+        result = bbx_crc32c_compute(ptr, len);
+    }
+    PyBuffer_Release(&view);
+    return PyLong_FromUnsignedLong((unsigned long)result);
+}
+
+// ============================================================================
