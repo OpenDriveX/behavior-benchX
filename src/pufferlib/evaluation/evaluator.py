@@ -3,7 +3,9 @@
 
 """Map evaluator for trajectory planners."""
 
+from collections import deque
 import logging
+import math
 import os
 import time
 import glob as globlib
@@ -22,6 +24,8 @@ from rich.table import Table
 from rich.console import Console
 
 from pufferlib.planning.base import BasePlanner
+from pufferlib.planning.idm import IDMPlanner
+from pufferlib.planning.constant_velocity import ConstantVelocityPlanner
 from pufferlib.ocean.drive.drive import Drive
 from pufferlib.ocean.drive import binding
 from pufferlib.viz import plot_simulator_state, VizConfig, compute_axis_limits_for_ego_and_goal
@@ -85,6 +89,46 @@ class MapContext:
     axis_limits: Optional[tuple] = None
 
 
+class _RunningScalarStats:
+    """O(1) incremental Welford mean/std/min/max accumulator (exact float64)."""
+
+    __slots__ = ("count", "mean", "m2", "min_val", "max_val", "nonfinite")
+
+    def __init__(self):
+        self.count = 0
+        self.mean = 0.0
+        self.m2 = 0.0
+        self.min_val = float("inf")
+        self.max_val = float("-inf")
+        self.nonfinite = False
+
+    def add(self, x: float) -> None:
+        v = float(x)
+        if not math.isfinite(v):
+            self.nonfinite = True
+        self.count += 1
+        delta = v - self.mean
+        self.mean += delta / self.count
+        self.m2 += delta * (v - self.mean)
+        if v < self.min_val:
+            self.min_val = v
+        if v > self.max_val:
+            self.max_val = v
+
+    def to_dict(self) -> Dict[str, float]:
+        if self.count == 0:
+            return {"mean": 0, "std": 0, "min": 0, "max": 0}
+        if self.nonfinite:
+            return {"mean": self.mean, "std": float("nan"), "min": self.min_val, "max": self.max_val}
+        var = self.m2 / self.count
+        return {
+            "mean": self.mean,
+            "std": math.sqrt(var) if var > 0.0 else 0.0,
+            "min": self.min_val,
+            "max": self.max_val,
+        }
+
+
 class Evaluator:
     """
     Evaluates planners across multiple maps sequentially.
@@ -110,6 +154,7 @@ class Evaluator:
         self._start_time = 0.0
         self._last_dashboard_render = 0.0
         self._console = Console()
+        self._reset_dashboard_accumulators()
         self._hybrid_map_data: List[Dict[str, Any]] = []  # per-map hybrid diagnostics
         # Step-level uncertainty data (aggregated across all maps)
         self._step_aleatoric_all: List[float] = []
@@ -305,8 +350,8 @@ class Evaluator:
             metrics = MapMetrics(map_id=actual_map_id)
             at_fault_steps = 0
             had_collision = False
-            ego_position_history = []  # last N (x,y) for lane-change detection
             POSITION_HISTORY_LEN = 4
+            ego_position_history = deque(maxlen=POSITION_HISTORY_LEN)  # last N (x,y) for lane-change detection
             collision_snapshots = []  # diagnostic collision data
             collision_info = None  # (collision_type, at_fault) for rendering
             step_aleatoric = []
@@ -333,9 +378,28 @@ class Evaluator:
 
             final_actions = np.zeros((num_agents, 2), dtype=np.float32)
             other_mask = None
+            skip_other_obs_and_plan = False
             if len(planners) > 1 and num_agents > 1:
-                other_mask = np.ones(num_agents, dtype=bool)
-                other_mask[ego_agent_idx] = False
+                other_plan_fn = getattr(type(planners[1]), "plan", None)
+                if other_plan_fn in (IDMPlanner.plan, ConstantVelocityPlanner.plan):
+                    skip_other_obs_and_plan = True
+                else:
+                    other_mask = np.ones(num_agents, dtype=bool)
+                    other_mask[ego_agent_idx] = False
+
+            use_obs_ego_only = (
+                not need_full_state
+                and (len(planners) <= 1 or skip_other_obs_and_plan)
+                and hasattr(env, "c_envs")
+                and hasattr(binding, "vec_set_obs_ego_only")
+            )
+            if use_obs_ego_only:
+                binding.vec_set_obs_ego_only(env.c_envs, ego_agent_idx)
+
+            use_fast_goals_getter = hasattr(env, "c_envs") and hasattr(binding, "vec_get_ego_goals_reached")
+            should_end_on_done = self.config.goal_behavior >= 2  # STOP or REMOVE
+            extract_trajs = bool(self.config.viz or self.config.planner_viz)
+            need_step_components = bool(self.config.viz)
 
             step_idx = 0
             done = False
@@ -361,7 +425,7 @@ class Evaluator:
                 # Plan
                 final_actions.fill(0.0)
                 t0 = time.perf_counter()
-                final_actions[ego_agent_idx, :] = planners[0].plan(current_step=step_idx, obs=obs[ego_agent_idx], extract_trajectories=self.config.viz or self.config.planner_viz)
+                final_actions[ego_agent_idx, :] = planners[0].plan(current_step=step_idx, obs=obs[ego_agent_idx], extract_trajectories=extract_trajs)
                 planning_time_ms = (time.perf_counter() - t0) * 1000
                 metrics.planning_time_ms += planning_time_ms
 
@@ -433,16 +497,18 @@ class Evaluator:
                 step_components_weighted = None
                 if raw_buf is not None and len(component_names) > 0:
                     component_totals_raw += raw_buf[ego_agent_idx]
-                    step_components_raw = raw_buf[ego_agent_idx].copy()
-                if rc_buf is not None and len(component_names) > 0:
+                    if need_step_components:
+                        step_components_raw = raw_buf[ego_agent_idx].copy()
+                if need_step_components and rc_buf is not None and len(component_names) > 0:
                     step_components_weighted = rc_buf[ego_agent_idx].copy()
 
                 # Track goal distance (skip if agent is done/removed — obs may be invalid)
                 if not dones[ego_agent_idx]:
-                    obs = np.atleast_2d(obs)
-                    rel_goal_x = obs[ego_agent_idx, 0]
-                    rel_goal_y = obs[ego_agent_idx, 1]
-                    metrics.final_goal_distance = float(np.hypot(rel_goal_x, rel_goal_y))
+                    if obs.ndim < 2:
+                        obs = np.atleast_2d(obs)
+                    metrics.final_goal_distance = math.hypot(
+                        float(obs[ego_agent_idx, 0]), float(obs[ego_agent_idx, 1])
+                    )
 
                 # Track ego position for lane-change detection
                 if need_full_state:
@@ -453,17 +519,13 @@ class Evaluator:
                             eb = sb_entities[sb_active[ego_agent_idx]]
                             if eb.get("x", -10000) > -9000:
                                 ego_position_history.append((eb["x"], eb["y"]))
-                                if len(ego_position_history) > POSITION_HISTORY_LEN:
-                                    ego_position_history.pop(0)
                                 vx = eb.get("vx", 0.0)
                                 vy = eb.get("vy", 0.0)
-                                ego_speed_sum += float(np.hypot(vx, vy))
+                                ego_speed_sum += math.hypot(vx, vy)
                                 ego_speed_steps += 1
                 elif pre_ego_ent_idx >= 0 and pre_ego_x > -9000.0:
                     ego_position_history.append((float(pre_ego_x), float(pre_ego_y)))
-                    if len(ego_position_history) > POSITION_HISTORY_LEN:
-                        ego_position_history.pop(0)
-                    ego_speed_sum += float(np.hypot(pre_ego_vx, pre_ego_vy))
+                    ego_speed_sum += math.hypot(pre_ego_vx, pre_ego_vy)
                     ego_speed_steps += 1
 
                 # Render / post-step collision classification
@@ -503,7 +565,7 @@ class Evaluator:
                                     fault = is_at_fault(
                                         ctype, ego_col, other_col,
                                         entities=before_entities,
-                                        ego_position_history=ego_position_history,
+                                        ego_position_history=list(ego_position_history),
                                     )
                                     collision_info = {
                                         "type": ctype,
@@ -528,7 +590,7 @@ class Evaluator:
                                         "other": {k: other_col.get(k, 0) for k in _keys},
                                         "collision_type": ctype.name if hasattr(ctype, 'name') else str(ctype),
                                         "at_fault": fault,
-                                        "ego_position_history": list(ego_position_history[-4:]),
+                                        "ego_position_history": list(ego_position_history),
                                     }
                                     ego_planner = planners[0]
                                     if hasattr(ego_planner, '_using_pdm'):
@@ -567,7 +629,7 @@ class Evaluator:
                             fault = is_at_fault(
                                 ctype, ego_col, other_col,
                                 entities=road_lanes,
-                                ego_position_history=ego_position_history,
+                                ego_position_history=list(ego_position_history),
                             )
                             collision_info = {
                                 "type": ctype,
@@ -592,7 +654,7 @@ class Evaluator:
                                 "other": {k: other_col.get(k, 0) for k in _keys},
                                 "collision_type": ctype.name if hasattr(ctype, 'name') else str(ctype),
                                 "at_fault": fault,
-                                "ego_position_history": list(ego_position_history[-4:]),
+                                "ego_position_history": list(ego_position_history),
                             }
                             ego_planner = planners[0]
                             if hasattr(ego_planner, '_using_pdm'):
@@ -632,16 +694,14 @@ class Evaluator:
 
                 step_idx += 1
 
-                # Check done condition based on goal_behavior:
-                # - goal_behavior 0 (RESPAWN) or 1 (GENERATE_NEW): continue on ego done, only end on truncation/step limit
-                # - goal_behavior 2 (STOP) or 3 (REMOVE): end when ego is done (reached goal/stopped/removed)
-                should_end_on_done = self.config.goal_behavior >= 2  # STOP or REMOVE
                 # Under non-terminating goal_behavior (RESPAWN / GENERATE_NEW) the env
                 # keeps the ego alive after reaching its goal, but the benchmark
                 # episode should still end at first ego goal-reach. Detect via the
-                # monotonic counter on the ego agent log.
+                # monotonic counter on the ego agent entity (fast scalar getter).
                 ego_reached_goal = False
-                if hasattr(env, 'get_agent_log'):
+                if use_fast_goals_getter:
+                    ego_reached_goal = binding.vec_get_ego_goals_reached(env.c_envs, ego_agent_idx) > 0.0
+                elif hasattr(env, 'get_agent_log'):
                     try:
                         _ego_log = env.get_agent_log(ego_agent_idx)
                         if isinstance(_ego_log, dict) and _ego_log.get("goals_reached_this_episode", 0) > 0:
@@ -1593,44 +1653,73 @@ class Evaluator:
         fig.savefig(os.path.join(output_dir, "hybrid_timeline.png"), dpi=120)
         plt.close(fig)
 
+    def _reset_dashboard_accumulators(self):
+        self._dash_n = 0
+        self._dash_coll_sum = 0.0
+        self._dash_coll_cnt = 0
+        self._dash_offr_sum = 0.0
+        self._dash_offr_cnt = 0
+        self._dash_fault_sum = 0.0
+        self._dash_fault_cnt = 0
+        self._dash_lane_sum = 0.0
+        self._dash_lane_cnt = 0
+        self._dash_goal_reached = 0
+        self._dash_map_time_sum = 0.0
+        self._dash_reward = _RunningScalarStats()
+        self._dash_goal_dist = _RunningScalarStats()
+        self._dash_plan_time = _RunningScalarStats()
+
+    def _accumulate_dashboard_metric(self, m: MapMetrics):
+        if m.collision_rate >= 0:
+            self._dash_coll_sum += m.collision_rate
+            self._dash_coll_cnt += 1
+        if m.offroad_rate >= 0:
+            self._dash_offr_sum += m.offroad_rate
+            self._dash_offr_cnt += 1
+        if m.at_fault_collision_rate >= 0:
+            self._dash_fault_sum += m.at_fault_collision_rate
+            self._dash_fault_cnt += 1
+        if m.lane_alignment_rate > 0:
+            self._dash_lane_sum += m.lane_alignment_rate
+            self._dash_lane_cnt += 1
+        if m.goal_reached:
+            self._dash_goal_reached += 1
+        self._dash_map_time_sum += m.total_time_s
+        self._dash_reward.add(m.total_reward)
+        if m.final_goal_distance < float("inf"):
+            self._dash_goal_dist.add(m.final_goal_distance)
+        if m.num_steps > 0:
+            self._dash_plan_time.add(m.avg_planning_time_ms)
+        self._dash_n += 1
+
     def _compute_dashboard_stats(self):
-        """Compute aggregated stats for the dashboard. Returns None if no metrics yet."""
+        """Compute aggregated stats for the dashboard in O(1) incremental time."""
         metrics = self.all_metrics
         n = len(metrics)
         if n == 0:
             return None
         elapsed = time.perf_counter() - self._start_time
 
-        collision_rates = [m.collision_rate for m in metrics if m.collision_rate >= 0]
-        offroad_rates = [m.offroad_rate for m in metrics if m.offroad_rate >= 0]
-        at_fault_rates = [m.at_fault_collision_rate for m in metrics if m.at_fault_collision_rate >= 0]
-        goal_reached = sum(1 for m in metrics if m.goal_reached)
-        rewards = [m.total_reward for m in metrics]
-        goal_dists = [m.final_goal_distance for m in metrics if m.final_goal_distance < float("inf")]
-        plan_times = [m.avg_planning_time_ms for m in metrics if m.num_steps > 0]
-        map_times = [m.total_time_s for m in metrics]
-        lane_rates = [m.lane_alignment_rate for m in metrics if m.lane_alignment_rate > 0]
-
-        def _stat(vals):
-            if not vals:
-                return {"mean": 0, "std": 0, "min": 0, "max": 0}
-            a = np.asarray(vals, dtype=np.float64)
-            std_val = float(a.std()) if np.all(np.isfinite(a)) else float("nan")
-            return {"mean": float(a.mean()), "std": std_val, "min": float(a.min()), "max": float(a.max())}
+        if n == self._dash_n + 1:
+            self._accumulate_dashboard_metric(metrics[-1])
+        elif n != self._dash_n:
+            self._reset_dashboard_accumulators()
+            for m in metrics:
+                self._accumulate_dashboard_metric(m)
 
         return {
             "n": n,
             "total_maps": self._total_maps,
             "elapsed": elapsed,
-            "goal_reached": goal_reached,
-            "avg_coll": np.mean(collision_rates) * 100 if collision_rates else 0,
-            "avg_offr": np.mean(offroad_rates) * 100 if offroad_rates else 0,
-            "avg_fault": np.mean(at_fault_rates) * 100 if at_fault_rates else 0,
-            "avg_lane": np.mean(lane_rates) * 100 if lane_rates else 0,
-            "reward": _stat(rewards),
-            "goal_dist": _stat(goal_dists),
-            "plan_time": _stat(plan_times),
-            "avg_map_time": np.mean(map_times) if map_times else 0,
+            "goal_reached": self._dash_goal_reached,
+            "avg_coll": (self._dash_coll_sum / self._dash_coll_cnt) * 100.0 if self._dash_coll_cnt else 0,
+            "avg_offr": (self._dash_offr_sum / self._dash_offr_cnt) * 100.0 if self._dash_offr_cnt else 0,
+            "avg_fault": (self._dash_fault_sum / self._dash_fault_cnt) * 100.0 if self._dash_fault_cnt else 0,
+            "avg_lane": (self._dash_lane_sum / self._dash_lane_cnt) * 100.0 if self._dash_lane_cnt else 0,
+            "reward": self._dash_reward.to_dict(),
+            "goal_dist": self._dash_goal_dist.to_dict(),
+            "plan_time": self._dash_plan_time.to_dict(),
+            "avg_map_time": self._dash_map_time_sum / n if n else 0,
             "maps_per_min": n / elapsed * 60 if elapsed > 0 else 0,
             "last": metrics[-1],
         }
@@ -1694,6 +1783,9 @@ class Evaluator:
 
         # Log plain-text to eval.log on every map
         self._log_dashboard(stats)
+
+        if not force and not self._console.is_terminal:
+            return
 
         now = time.perf_counter()
         if not force and self._last_dashboard_render > 0.0 and (now - self._last_dashboard_render) < 0.25:

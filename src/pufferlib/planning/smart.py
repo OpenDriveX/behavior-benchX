@@ -199,37 +199,38 @@ class SMARTPlanner(BasePlanner):
         self._center_pos = None  # Scene center used for centering/un-centering
         self._valid_agent_map = None  # Mapping: filtered idx -> full idx
         self._map_loaded = False
+        self._loaded_bin_path = None
 
     def reset(self):
-        """Reset state for new episode."""
+        """Reset episode state while preserving immutable cached map data for the same map."""
         self.history.clear()
         self._predicted_positions = None
         self._predicted_headings = None
         self._prediction_step = -1
         self._center_pos = None
         self._valid_agent_map = None
-        self._map_loaded = False
-        self.map_data = None
 
     def _load_map(self):
-        """Load and tokenize map data from .bin file."""
-        if self._map_loaded:
-            return
-
+        """Load and tokenize map data from .bin file (cached across rollouts on same map)."""
         env = self.env
         idx = self.map_env_index
         map_id = env.map_ids[idx] if hasattr(env, "map_ids") and len(env.map_ids) > idx else 0
         bin_path = os.path.join(env.data_root, env.split, f"map_{map_id:06d}.bin")
 
+        if self._map_loaded and self._loaded_bin_path == bin_path:
+            return
+
         if not os.path.isfile(bin_path):
             log.warning("Map .bin file not found: %s", bin_path)
             self._map_loaded = True
+            self._loaded_bin_path = bin_path
             return
 
         scenario = read_binary_scenario(bin_path)
         self.map_data = tokenize_roads(scenario["roads"], self.map_codebook)
         self._scenario_objects = scenario["objects"]  # cache for history bootstrap
         self._map_loaded = True
+        self._loaded_bin_path = bin_path
         log.debug("Loaded map tokens from %s", bin_path)
 
     def _bootstrap_speeds_from_state(self, cur_speeds, num_agents):
@@ -239,6 +240,12 @@ class SMARTPlanner(BasePlanner):
         all agents, not just the ego. Without this, backward extrapolation
         creates static histories for non-ego agents.
         """
+        from pufferlib.ocean.drive import binding
+        if hasattr(self.env, "c_envs") and hasattr(binding, "vec_get_active_agent_speeds"):
+            buf = cur_speeds[:num_agents]
+            if buf.dtype == np.float32 and buf.flags.c_contiguous:
+                binding.vec_get_active_agent_speeds(self.env.c_envs, self.map_env_index, buf)
+                return
         state = self.env.get_state()
         if isinstance(state, list):
             state = state[self.map_env_index] if state else {}
@@ -586,7 +593,7 @@ class SMARTPlanner(BasePlanner):
 
         return data
 
-    def prepare_step(self, current_step: int) -> bool:
+    def prepare_step(self, current_step: int, prefetched_state=None) -> bool:
         """Prepare for inference: load map, get states, append to history.
 
         Returns True if this planner needs a new prediction this step.
@@ -594,7 +601,10 @@ class SMARTPlanner(BasePlanner):
         self._load_map()
         if self.history.num_steps == 0:
             self._load_ground_truth_history()
-        x, y, heading, width, length, num_agents, agent_type = self._get_agent_states()
+        if prefetched_state is not None:
+            x, y, heading, width, length, num_agents, agent_type = prefetched_state
+        else:
+            x, y, heading, width, length, num_agents, agent_type = self._get_agent_states()
         self.history.append(x, y, heading, width, length, num_agents, agent_type)
 
         should_predict = (
@@ -709,7 +719,7 @@ class SMARTPlanner(BasePlanner):
         n = len(agent_indices)
         actions = np.zeros((n, 2), dtype=np.float32)
 
-        if self._predicted_positions is None:
+        if self._predicted_positions is None or n == 0:
             return actions
 
         # Which sub-step of the prediction to use
@@ -717,43 +727,45 @@ class SMARTPlanner(BasePlanner):
         pred_idx = max(0, min(steps_since_prediction, self._predicted_positions.shape[1] - 1))
 
         cfg = self.config
-        for i, agent_i in enumerate(agent_indices):
-            if agent_i >= self._predicted_positions.shape[0]:
-                continue
+        n_pred = self._predicted_positions.shape[0]
+        idx_arr = np.asarray(agent_indices, dtype=np.intp)
+        in_bounds = idx_arr < n_pred
+        if not np.any(in_bounds):
+            return actions
 
-            cur_x = cur_positions[agent_i, 0]
-            cur_y = cur_positions[agent_i, 1]
-            cur_h = cur_headings[agent_i]
-            cur_spd = cur_speeds[agent_i]
+        valid_slots = np.nonzero(in_bounds)[0]
+        ai = idx_arr[valid_slots]
+        cur_x = cur_positions[ai, 0]
+        cur_y = cur_positions[ai, 1]
+        cur_h = cur_headings[ai]
+        cur_spd = cur_speeds[ai]
+        tgt_x = self._predicted_positions[ai, pred_idx, 0]
+        tgt_y = self._predicted_positions[ai, pred_idx, 1]
 
-            # Target position from prediction (skip invalid targets)
-            tgt_x = self._predicted_positions[agent_i, pred_idx, 0]
-            tgt_y = self._predicted_positions[agent_i, pred_idx, 1]
-            if tgt_x < -9000 or tgt_y < -9000:
-                continue
+        dx = tgt_x - cur_x
+        dy = tgt_y - cur_y
+        dist = np.sqrt(dx * dx + dy * dy)
+        active = (tgt_x >= -9000.0) & (tgt_y >= -9000.0) & (dist >= 1e-4)
+        if not np.any(active):
+            return actions
 
-            dx = tgt_x - cur_x
-            dy = tgt_y - cur_y
-            dist = np.sqrt(dx**2 + dy**2)
+        act_slots = valid_slots[active]
+        adx = dx[active]
+        ady = dy[active]
+        adist = dist[active]
+        acur_h = cur_h[active]
+        acur_spd = cur_spd[active]
 
-            if dist < 1e-4:
-                continue
+        desired_heading = np.arctan2(ady, adx)
+        heading_error = (desired_heading - acur_h + np.pi) % (2.0 * np.pi) - np.pi
+        steering = np.clip(heading_error * 2.0, -1.0, 1.0)
 
-            # Heading
-            desired_heading = np.arctan2(dy, dx)
-            heading_error = desired_heading - cur_h
-            heading_error = (heading_error + np.pi) % (2 * np.pi) - np.pi
-            steering = np.clip(heading_error * 2.0, -1.0, 1.0)
+        desired_speed = adist / cfg.dt
+        required_accel = (desired_speed - acur_spd) / cfg.dt
+        acceleration = np.clip(required_accel / cfg.max_accel, -1.0, 1.0)
 
-            # Acceleration (speed_error / dt / max_accel)
-            desired_speed = dist / cfg.dt
-            speed_error = desired_speed - cur_spd
-            required_accel = speed_error / cfg.dt  # m/s²
-            acceleration = np.clip(required_accel / cfg.max_accel, -1.0, 1.0)
-
-            actions[i, 0] = acceleration
-            actions[i, 1] = steering
-
+        actions[act_slots, 0] = acceleration
+        actions[act_slots, 1] = steering
         return actions
 
     def plan(
@@ -929,6 +941,27 @@ class BatchSMARTController:
         self.greedy = greedy
         self.temperature = temperature
         self.inference_chunk_size = inference_chunk_size
+        self._state_cap = 0
+        self._all_x = None
+        self._all_y = None
+        self._all_z = None
+        self._all_h = None
+        self._all_ids = None
+        self._all_len = None
+        self._all_wid = None
+        self._all_type = None
+
+    def _ensure_state_buffers(self, total_agents: int):
+        if self._state_cap != total_agents:
+            self._state_cap = total_agents
+            self._all_x = np.empty(total_agents, dtype=np.float32)
+            self._all_y = np.empty(total_agents, dtype=np.float32)
+            self._all_z = np.empty(total_agents, dtype=np.float32)
+            self._all_h = np.empty(total_agents, dtype=np.float32)
+            self._all_ids = np.empty(total_agents, dtype=np.int32)
+            self._all_len = np.empty(total_agents, dtype=np.float32)
+            self._all_wid = np.empty(total_agents, dtype=np.float32)
+            self._all_type = np.empty(total_agents, dtype=np.int32)
 
     def reset(self):
         for p in self.planners:
@@ -940,15 +973,37 @@ class BatchSMARTController:
         Returns:
             actions: np.ndarray (total_agents, 2)
         """
+        from pufferlib.ocean.drive import binding
         total_agents = env.num_agents
         actions = np.zeros((total_agents, 2), dtype=np.float32)
 
-        # Phase 1: Prepare all planners (get states, append history)
+        # Fetch global agent state ONCE for all maps (reused in Phase 1 and Phase 4)
+        self._ensure_state_buffers(total_agents)
+        all_x = self._all_x
+        all_y = self._all_y
+        all_z = self._all_z
+        all_h = self._all_h
+        all_ids = self._all_ids
+        all_len = self._all_len
+        all_wid = self._all_wid
+        all_type = self._all_type
+        binding.vec_get_global_agent_state(
+            env.c_envs, all_x, all_y, all_z, all_h, all_ids, all_len, all_wid, all_type)
+
+        # Phase 1: Prepare all planners (append history using pre-fetched slice)
         ready_indices = []
         data_list = []
+        offsets = env.agent_offsets
 
         for i, planner in enumerate(self.planners):
-            needs_prediction = planner.prepare_step(current_step)
+            cur = offsets[i]
+            nxt = offsets[i + 1]
+            n_agents = nxt - cur
+            prefetched = (
+                all_x[cur:nxt], all_y[cur:nxt], all_h[cur:nxt],
+                all_wid[cur:nxt], all_len[cur:nxt], n_agents, all_type[cur:nxt],
+            )
+            needs_prediction = planner.prepare_step(current_step, prefetched_state=prefetched)
             if needs_prediction:
                 data = planner._build_hetero_data()
                 if data is not None:
@@ -1003,22 +1058,10 @@ class BatchSMARTController:
                     )
                     offset += count
 
-        # Phase 4: Convert predictions to actions (per-planner)
-        from pufferlib.ocean.drive import binding
-        all_x = np.zeros(total_agents, dtype=np.float32)
-        all_y = np.zeros(total_agents, dtype=np.float32)
-        all_z = np.zeros(total_agents, dtype=np.float32)
-        all_h = np.zeros(total_agents, dtype=np.float32)
-        all_ids = np.zeros(total_agents, dtype=np.int32)
-        all_len = np.zeros(total_agents, dtype=np.float32)
-        all_wid = np.zeros(total_agents, dtype=np.float32)
-        all_type = np.zeros(total_agents, dtype=np.int32)
-        binding.vec_get_global_agent_state(
-            env.c_envs, all_x, all_y, all_z, all_h, all_ids, all_len, all_wid, all_type)
-
+        # Phase 4: Convert predictions to actions (reusing pre-fetched global state)
         for i, planner in enumerate(self.planners):
-            cur = env.agent_offsets[i]
-            nxt = env.agent_offsets[i + 1]
+            cur = offsets[i]
+            nxt = offsets[i + 1]
             n_agents = nxt - cur
             agent_indices = np.arange(n_agents, dtype=np.int32)
             cur_positions = np.stack([all_x[cur:nxt], all_y[cur:nxt]], axis=-1)

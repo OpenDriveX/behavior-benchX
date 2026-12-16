@@ -174,17 +174,31 @@ def _point_to_segment_dist_sq(px, py, ax, ay, bx, by):
     return (px - proj_x) ** 2 + (py - proj_y) ** 2
 
 
+def _min_point_to_polyline_dist_sq_np(px: float, py: float, xs: np.ndarray, ys: np.ndarray) -> float:
+    """Vectorized minimum squared distance from point (px, py) to polyline arrays."""
+    ax = xs[:-1]
+    ay = ys[:-1]
+    abx = xs[1:] - ax
+    aby = ys[1:] - ay
+    ab_sq = abx * abx + aby * aby
+    deg = ab_sq < 1e-12
+    safe_ab_sq = np.where(deg, 1.0, ab_sq)
+    t = np.where(deg, 0.0, np.clip(((px - ax) * abx + (py - ay) * aby) / safe_ab_sq, 0.0, 1.0))
+    dx = px - (ax + t * abx)
+    dy = py - (ay + t * aby)
+    return float(np.min(dx * dx + dy * dy))
+
+
 def min_point_to_polyline_dist(px, py, traj_x, traj_y):
     """Minimum distance from a point to a polyline."""
-    best_sq = float("inf")
     n = min(len(traj_x), len(traj_y))
-    for i in range(n - 1):
-        d_sq = _point_to_segment_dist_sq(
-            px, py, traj_x[i], traj_y[i], traj_x[i + 1], traj_y[i + 1]
-        )
-        if d_sq < best_sq:
-            best_sq = d_sq
-    return math.sqrt(best_sq) if best_sq < float("inf") else float("inf")
+    if n < 2:
+        return float("inf")
+    if n == 2:
+        return math.sqrt(_point_to_segment_dist_sq(px, py, traj_x[0], traj_y[0], traj_x[1], traj_y[1]))
+    xs = np.asarray(traj_x[:n], dtype=np.float64)
+    ys = np.asarray(traj_y[:n], dtype=np.float64)
+    return math.sqrt(_min_point_to_polyline_dist_sq_np(px, py, xs, ys))
 
 
 def _position_in_multiple_lanes(
@@ -192,11 +206,21 @@ def _position_in_multiple_lanes(
 ) -> bool:
     """Check if a position overlaps multiple lane centerlines."""
     threshold = width / 2.0 + lane_half_width
+    thresh_sq = threshold * threshold
     count = 0
-    for traj_x, traj_y in lanes:
-        dist = min_point_to_polyline_dist(x, y, traj_x, traj_y)
-        if dist < threshold:
-            count += 1
+    for lane in lanes:
+        if len(lane) == 6:
+            xs, ys, minx, maxx, miny, maxy = lane
+            if x < minx - threshold or x > maxx + threshold or y < miny - threshold or y > maxy + threshold:
+                continue
+            d_sq = _min_point_to_polyline_dist_sq_np(x, y, xs, ys)
+            if d_sq < thresh_sq:
+                count += 1
+        else:
+            traj_x, traj_y = lane
+            dist = min_point_to_polyline_dist(x, y, traj_x, traj_y)
+            if dist < threshold:
+                count += 1
         if count >= 2:
             return True
     return False
@@ -219,7 +243,16 @@ def ego_crossed_lane_divider(
     Returns:
         True if any position overlaps 2 or more lanes
     """
-    # Extract lane polylines once
+    if not ego_positions:
+        return False
+    # Precompute ego query envelope to skip distant lanes before numpy conversion
+    threshold = ego_width / 2.0 + lane_half_width
+    ex_min = min(p[0] for p in ego_positions) - threshold
+    ex_max = max(p[0] for p in ego_positions) + threshold
+    ey_min = min(p[1] for p in ego_positions) - threshold
+    ey_max = max(p[1] for p in ego_positions) + threshold
+
+    # Extract lane polylines once with precomputed AABBs
     lanes = []
     for e in entities:
         if e.get("type") != ROAD_LANE_TYPE:
@@ -228,7 +261,20 @@ def ego_crossed_lane_divider(
         traj_y = e.get("traj_y")
         if not traj_x or not traj_y:
             continue
-        lanes.append((traj_x, traj_y))
+        n = min(len(traj_x), len(traj_y))
+        if n < 2:
+            continue
+        xs = np.asarray(traj_x[:n], dtype=np.float64)
+        ys = np.asarray(traj_y[:n], dtype=np.float64)
+        minx = float(xs.min())
+        maxx = float(xs.max())
+        if maxx < ex_min or minx > ex_max:
+            continue
+        miny = float(ys.min())
+        maxy = float(ys.max())
+        if maxy < ey_min or miny > ey_max:
+            continue
+        lanes.append((xs, ys, minx, maxx, miny, maxy))
 
     if len(lanes) < 2:
         return False
@@ -258,13 +304,31 @@ def _nearest_lane_heading(
         if not traj_x or not traj_y:
             continue
         n = min(len(traj_x), len(traj_y))
-        for i in range(n - 1):
-            ax, ay = traj_x[i], traj_y[i]
-            bx, by = traj_x[i + 1], traj_y[i + 1]
-            d_sq = _point_to_segment_dist_sq(x, y, ax, ay, bx, by)
-            if d_sq < best_dist_sq:
-                best_dist_sq = d_sq
-                best_heading = math.atan2(by - ay, bx - ax)
+        if n < 2:
+            continue
+        xs = np.asarray(traj_x[:n], dtype=np.float64)
+        ys = np.asarray(traj_y[:n], dtype=np.float64)
+        if best_dist_sq < float("inf"):
+            dx_box = max(float(xs.min()) - x, 0.0, x - float(xs.max()))
+            dy_box = max(float(ys.min()) - y, 0.0, y - float(ys.max()))
+            if dx_box * dx_box + dy_box * dy_box >= best_dist_sq:
+                continue
+        ax = xs[:-1]
+        ay = ys[:-1]
+        abx = xs[1:] - ax
+        aby = ys[1:] - ay
+        ab_sq = abx * abx + aby * aby
+        deg = ab_sq < 1e-12
+        safe_ab_sq = np.where(deg, 1.0, ab_sq)
+        t = np.where(deg, 0.0, np.clip(((x - ax) * abx + (y - ay) * aby) / safe_ab_sq, 0.0, 1.0))
+        dx = x - (ax + t * abx)
+        dy = y - (ay + t * aby)
+        d_sq = dx * dx + dy * dy
+        idx = int(np.argmin(d_sq))
+        cand_sq = float(d_sq[idx])
+        if cand_sq < best_dist_sq:
+            best_dist_sq = cand_sq
+            best_heading = math.atan2(float(aby[idx]), float(abx[idx]))
 
     return best_heading
 

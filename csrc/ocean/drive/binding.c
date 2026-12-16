@@ -39,6 +39,9 @@ static PyObject* vec_get_active_agent_indices(PyObject* self, PyObject* args);
 static PyObject* vec_get_num_objects(PyObject* self, PyObject* args);
 static PyObject* vec_get_eval_step_snapshot(PyObject* self, PyObject* args);
 static PyObject* vec_get_ego_collision_info(PyObject* self, PyObject* args);
+static PyObject* vec_get_ego_goals_reached(PyObject* self, PyObject* args);
+static PyObject* vec_set_obs_ego_only(PyObject* self, PyObject* args);
+static PyObject* vec_get_active_agent_speeds(PyObject* self, PyObject* args);
 static PyObject* vec_get_road_lanes(PyObject* self, PyObject* args);
 static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args);
 static PyObject* shared_with_assets(PyObject* self, PyObject* args, PyObject* kwargs);
@@ -68,6 +71,9 @@ static PyObject* crc32c_bytes(PyObject* self, PyObject* args);
     {"vec_get_num_objects", vec_get_num_objects, METH_VARARGS, "Get num_objects for sub-env 0"}, \
     {"vec_get_eval_step_snapshot", vec_get_eval_step_snapshot, METH_VARARGS, "Fill object kinematics buffer and return ego pre-step kinematics"}, \
     {"vec_get_ego_collision_info", vec_get_ego_collision_info, METH_VARARGS, "Return ego post-step collision state and contact coordinates"}, \
+    {"vec_get_ego_goals_reached", vec_get_ego_goals_reached, METH_VARARGS, "Return ego goals_reached_this_episode float without allocating a dict"}, \
+    {"vec_set_obs_ego_only", vec_set_obs_ego_only, METH_VARARGS, "Restrict compute_observations to a single ego active index (-1 for all)"}, \
+    {"vec_get_active_agent_speeds", vec_get_active_agent_speeds, METH_VARARGS, "Fill active agent speeds for a sub-env into a float32 buffer"}, \
     {"vec_get_road_lanes", vec_get_road_lanes, METH_VARARGS, "Return minimal ROAD_LANE polyline list for collision classification"}, \
     {"vec_rollout_c_native", vec_rollout_c_native, METH_VARARGS, "Fast C-level multi-rollout stepping for IDM / constant-velocity planners (algo_exact)"}, \
     {"shared_with_assets", (PyCFunction)shared_with_assets, METH_VARARGS | METH_KEYWORDS, "Scan maps and return retained MapAsset capsule alongside (agent_offsets, map_ids, num_envs)"}, \
@@ -3325,6 +3331,74 @@ static PyObject* vec_get_ego_collision_info(PyObject* self, PyObject* args) {
         ego->collision_state, ego->collided_with_index,
         ego->collision_x, ego->collision_y,
         ego->collision_other_x, ego->collision_other_y);
+}
+
+// Return ego->goals_reached_this_episode as a Python float (zero dict allocation per step).
+static PyObject* vec_get_ego_goals_reached(PyObject* self, PyObject* args) {
+    if (PyTuple_Size(args) != 2) {
+        PyErr_SetString(PyExc_TypeError, "vec_get_ego_goals_reached requires (vec_handle, ego_action_idx)");
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    int ego_action_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
+    Drive* env = (vec->num_envs > 0) ? (Drive*)vec->envs[0] : NULL;
+    if (!env || ego_action_idx < 0 || ego_action_idx >= env->active_agent_count) {
+        return PyFloat_FromDouble(0.0);
+    }
+    int ego_ent_idx = env->active_agent_indices[ego_action_idx];
+    return PyFloat_FromDouble((double)env->entities[ego_ent_idx].goals_reached_this_episode);
+}
+
+// Restrict compute_observations to ego_action_idx (-1 = compute all active agents).
+static PyObject* vec_set_obs_ego_only(PyObject* self, PyObject* args) {
+    if (PyTuple_Size(args) != 2) {
+        PyErr_SetString(PyExc_TypeError, "vec_set_obs_ego_only requires (vec_handle, ego_action_idx)");
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    int ego_action_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
+    if (PyErr_Occurred()) return NULL;
+    for (int i = 0; i < vec->num_envs; i++) {
+        Drive* env = (Drive*)vec->envs[i];
+        if (env) env->obs_ego_only_idx = ego_action_idx;
+    }
+    Py_RETURN_NONE;
+}
+
+// Fill out_speeds[0..min(active_agent_count, len)-1] with sqrt(vx^2 + vy^2) for sub-env env_idx.
+static PyObject* vec_get_active_agent_speeds(PyObject* self, PyObject* args) {
+    if (PyTuple_Size(args) != 3) {
+        PyErr_SetString(PyExc_TypeError, "vec_get_active_agent_speeds requires (vec_handle, env_idx, out_speeds)");
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    int env_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
+    PyObject* out_obj = PyTuple_GetItem(args, 2);
+    if (!PyArray_Check(out_obj)) {
+        PyErr_SetString(PyExc_TypeError, "out_speeds must be a NumPy array");
+        return NULL;
+    }
+    PyArrayObject* out_arr = (PyArrayObject*)out_obj;
+    if (PyArray_TYPE(out_arr) != NPY_FLOAT32 || !PyArray_ISCONTIGUOUS(out_arr)) {
+        PyErr_SetString(PyExc_ValueError, "out_speeds must be contiguous float32");
+        return NULL;
+    }
+    if (env_idx < 0 || env_idx >= vec->num_envs || !vec->envs[env_idx]) {
+        return PyLong_FromLong(0);
+    }
+    Drive* env = (Drive*)vec->envs[env_idx];
+    float* dst = (float*)PyArray_DATA(out_arr);
+    int cap = (int)PyArray_SIZE(out_arr);
+    int n = (env->active_agent_count < cap) ? env->active_agent_count : cap;
+    for (int i = 0; i < n; i++) {
+        int ent_idx = env->active_agent_indices[i];
+        const Entity* e = &env->entities[ent_idx];
+        dst[i] = sqrtf(e->vx * e->vx + e->vy * e->vy);
+    }
+    return PyLong_FromLong(n);
 }
 
 // Return minimal list of ROAD_LANE dicts [{"type": 4, "traj_x": [...], "traj_y": [...]}]

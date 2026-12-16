@@ -716,6 +716,7 @@ struct Drive {
     MapAsset *map_asset;         // shared ref-counted immutable map asset (NULL if unshared/placeholders)
     int skip_observations;       // 1 during C-level PDM/WOSAC rollouts when obs buffer is unread
     int pdm_ego_only_idx;        // >=0 during vec_rollout_pdm: non-ego agents skip unread lane/reward work
+    int obs_ego_only_idx;        // >=0 during eval with C-native traffic: compute_observations only updates ego row
 };
 
 // Forward declarations for functions defined later
@@ -3671,6 +3672,7 @@ void init(Drive *env) {
     env->idm_decel_max = 2.0f;
     env->skip_observations = 0;
     env->pdm_ego_only_idx = -1;
+    env->obs_ego_only_idx = -1;
 
     if (env->placeholder_agents == 0) {
         if (env->map_asset != NULL) {
@@ -3723,6 +3725,7 @@ static int init_clone_from_env(Drive *env, Drive *src) {
     }
     env->skip_observations = 0;
     env->pdm_ego_only_idx = -1;
+    env->obs_ego_only_idx = -1;
     MapAsset *asset = map_asset_retain(src->map_asset);
     attach_map_asset_to_env(env, asset);
     // Copy post-init entity header state (width/length shrink, init_goal, active_agent, etc.)
@@ -4454,12 +4457,31 @@ void compute_observations(Drive *env) {
         valid_actor_count++;
     }
 
-    for (int i = 0; i < act_cnt; i++) {
+    int i_start = 0;
+    int i_end = act_cnt;
+    if (env->obs_ego_only_idx >= 0 && env->obs_ego_only_idx < act_cnt) {
+        int target_i = env->obs_ego_only_idx;
+        int early_zero = 0;
+        for (int p = 0; p < target_i; p++) {
+            if (env->entities[env->active_agent_indices[p]].type > 3) {
+                early_zero = 1;
+                break;
+            }
+        }
+        if (early_zero) {
+            memset(&observations[target_i][0], 0, (size_t)max_obs * sizeof(float));
+            return;
+        }
+        i_start = target_i;
+        i_end = target_i + 1;
+    }
+
+    for (int i = i_start; i < i_end; i++) {
         float *obs = &observations[i][0];
         int ego_ent_idx = env->active_agent_indices[i];
         Entity *ego_entity = &env->entities[ego_ent_idx];
         if (ego_entity->type > 3) {
-            memset(&observations[i][0], 0, (size_t)(act_cnt - i) * max_obs * sizeof(float));
+            memset(&observations[i][0], 0, (size_t)(i_end - i) * max_obs * sizeof(float));
             break;
         }
 
