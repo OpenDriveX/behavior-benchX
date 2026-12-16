@@ -177,16 +177,27 @@ def _point_to_segment_dist_sq(px, py, ax, ay, bx, by):
 def _min_point_to_polyline_dist_sq_np(px: float, py: float, xs: np.ndarray, ys: np.ndarray) -> float:
     """Vectorized minimum squared distance from point (px, py) to polyline arrays."""
     n = min(xs.size, ys.size)
-    if n == 0:
+    if n == 0 or not (math.isfinite(px) and math.isfinite(py)):
         return float("inf")
     if n == 1:
         dx0 = px - float(xs[0])
         dy0 = py - float(ys[0])
-        return dx0 * dx0 + dy0 * dy0
+        d0 = dx0 * dx0 + dy0 * dy0
+        return d0 if math.isfinite(d0) else float("inf")
     ax = xs[: n - 1]
     ay = ys[: n - 1]
-    abx = xs[1:n] - ax
-    aby = ys[1:n] - ay
+    bx = xs[1:n]
+    by = ys[1:n]
+    finite_seg = np.isfinite(ax) & np.isfinite(ay) & np.isfinite(bx) & np.isfinite(by)
+    if not np.any(finite_seg):
+        return float("inf")
+    if not np.all(finite_seg):
+        ax = ax[finite_seg]
+        ay = ay[finite_seg]
+        bx = bx[finite_seg]
+        by = by[finite_seg]
+    abx = bx - ax
+    aby = by - ay
     ab_sq = abx * abx + aby * aby
     deg = ab_sq < 1e-12
     safe_ab_sq = np.where(deg, 1.0, ab_sq)
@@ -320,10 +331,22 @@ def _nearest_lane_heading(
             dy_box = max(float(ys.min()) - y, 0.0, y - float(ys.max()))
             if dx_box * dx_box + dy_box * dy_box >= best_dist_sq:
                 continue
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
         ax = xs[:-1]
         ay = ys[:-1]
-        abx = xs[1:] - ax
-        aby = ys[1:] - ay
+        bx = xs[1:]
+        by = ys[1:]
+        finite_seg = np.isfinite(ax) & np.isfinite(ay) & np.isfinite(bx) & np.isfinite(by)
+        if not np.any(finite_seg):
+            continue
+        if not np.all(finite_seg):
+            ax = ax[finite_seg]
+            ay = ay[finite_seg]
+            bx = bx[finite_seg]
+            by = by[finite_seg]
+        abx = bx - ax
+        aby = by - ay
         ab_sq = abx * abx + aby * aby
         deg = ab_sq < 1e-12
         safe_ab_sq = np.where(deg, 1.0, ab_sq)

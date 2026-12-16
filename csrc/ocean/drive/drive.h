@@ -3875,15 +3875,10 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         // Update speed with acceleration
         signed_speed = signed_speed + acceleration * env->dt;
         signed_speed = clipSpeed(signed_speed);
-        if (steering == 0.0f && isfinite(signed_speed) && agent->length > 0.0f) {
-            // Exact zero-steering fast path: beta == 0, yaw_rate == 0, heading unchanged
-            // (normalize -0.0f -> +0.0f to match heading + 0.0f bit-for-bit).
-            if (heading == 0.0f) {
-                heading = 0.0f;
-                agent->heading = 0.0f;
-                agent->heading_x = 1.0f;
-                agent->heading_y = 0.0f;
-            }
+        if (steering == 0.0f && isfinite(signed_speed) && agent->length > 0.0f &&
+            !(heading == 0.0f && signbit(heading))) {
+            // Exact zero-steering fast path: beta == 0, yaw_rate == 0, heading unchanged.
+            // (Degenerate heading == -0.0f falls through to preserve IEEE-754 signed-zero bits.)
             float new_vx = signed_speed * agent->heading_x;
             float new_vy = signed_speed * agent->heading_y;
             agent->x = x + (new_vx * env->dt);
@@ -6686,19 +6681,29 @@ static void generate_vmax_trajectory(Entity* agent, float new_speed, float dt,
 
     #define VMAX_BEZ_SAMPLES 20
     #define VMAX_MAX_PATH 200
-    static float s_bez_w[VMAX_BEZ_SAMPLES][4];
-    static int s_bez_ready = 0;
-    if (__builtin_expect(!__atomic_load_n(&s_bez_ready, __ATOMIC_ACQUIRE), 0)) {
-        for (int i = 1; i < VMAX_BEZ_SAMPLES; i++) {
-            float a = (float)i / (float)(VMAX_BEZ_SAMPLES - 1);
-            float b = 1.0f - a;
-            s_bez_w[i][0] = (b * b) * b;
-            s_bez_w[i][1] = ((3.0f * b) * b) * a;
-            s_bez_w[i][2] = ((3.0f * b) * a) * a;
-            s_bez_w[i][3] = (a * a) * a;
-        }
-        __atomic_store_n(&s_bez_ready, 1, __ATOMIC_RELEASE);
-    }
+    // Compile-time exact IEEE-754 float32 Bernstein cubic weights for i = 0..19 (t = i / 19).
+    static const float s_bez_w[VMAX_BEZ_SAMPLES][4] = {
+        {1.0f, 0.0f, 0.0f, 0.0f},
+        {0x1.b3568ep-1f, 0x1.2239b4p-3f, 0x1.01fa68p-7f, 0x1.31c07cp-13f},
+        {0x1.6ebcecp-1f, 0x1.02dfb8p-2f, 0x1.e74ac4p-6f, 0x1.31c07cp-10f},
+        {0x1.31c07cp-1f, 0x1.57f888p-2f, 0x1.01fa64p-4f, 0x1.01fa64p-8f},
+        {0x1.f7dd0ep-2f, 0x1.93174p-2f, 0x1.adf6acp-4f, 0x1.31c07cp-7f},
+        {0x1.99a8e2p-2f, 0x1.b6ebcep-2f, 0x1.3983dcp-3f, 0x1.2a95f8p-6f},
+        {0x1.47ff1cp-2f, 0x1.c62624p-2f, 0x1.a336e6p-3f, 0x1.01fa64p-5f},
+        {0x1.01fa64p-2f, 0x1.c3763p-2f, 0x1.075a48p-2f, 0x1.99a8e2p-5f},
+        {0x1.8d6aeep-3f, 0x1.b18becp-2f, 0x1.3b4e7ep-2f, 0x1.31c07cp-4f},
+        {0x1.2a95f8p-3f, 0x1.931744p-2f, 0x1.6ac822p-2f, 0x1.b3568ep-4f},
+        {0x1.b3568ap-4f, 0x1.6ac82p-2f, 0x1.93174p-2f, 0x1.2a95f8p-3f},
+        {0x1.31c07cp-4f, 0x1.3b4e7cp-2f, 0x1.b18becp-2f, 0x1.8d6aeep-3f},
+        {0x1.99a8eap-5f, 0x1.075a4ap-2f, 0x1.c37634p-2f, 0x1.01fa64p-2f},
+        {0x1.01fa64p-5f, 0x1.a336e4p-3f, 0x1.c62626p-2f, 0x1.47ff1cp-2f},
+        {0x1.2a95f8p-6f, 0x1.3983dep-3f, 0x1.b6ebdp-2f, 0x1.99a8e2p-2f},
+        {0x1.31c072p-7f, 0x1.adf6a6p-4f, 0x1.93173ep-2f, 0x1.f7dd14p-2f},
+        {0x1.01fa64p-8f, 0x1.01fa66p-4f, 0x1.57f888p-2f, 0x1.31c07cp-1f},
+        {0x1.31c082p-10f, 0x1.e74accp-6f, 0x1.02dfbap-2f, 0x1.6ebcecp-1f},
+        {0x1.31c06p-13f, 0x1.01fa5ap-7f, 0x1.2239acp-3f, 0x1.b3568ep-1f},
+        {0x0p+0f, 0x0p+0f, 0x0p+0f, 0x1p+0f}
+    };
     float prev_x = P0x, prev_y = P0y;
     float cum = 0.0f;
     int n_pts = 1;

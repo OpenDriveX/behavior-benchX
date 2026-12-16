@@ -3251,6 +3251,7 @@ static PyObject* vec_get_active_agent_indices(PyObject* self, PyObject* args) {
     VecEnv* vec = unpack_vecenv(args);
     if (!vec) return NULL;
     int env_idx = (PyTuple_Size(args) == 2) ? (int)PyLong_AsLong(PyTuple_GetItem(args, 1)) : 0;
+    if (PyErr_Occurred()) return NULL;
     if (env_idx < 0 || env_idx >= vec->num_envs || !vec->envs[env_idx]) {
         return PyList_New(0);
     }
@@ -3284,6 +3285,7 @@ static PyObject* vec_get_eval_step_snapshot(PyObject* self, PyObject* args) {
     VecEnv* vec = unpack_vecenv(args);
     if (!vec) return NULL;
     int ego_action_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
+    if (PyErr_Occurred()) return NULL;
     PyObject* buf_obj = PyTuple_GetItem(args, 2);
     Drive* env = (vec->num_envs > 0) ? (Drive*)vec->envs[0] : NULL;
     if (!env) {
@@ -3327,6 +3329,7 @@ static PyObject* vec_get_ego_collision_info(PyObject* self, PyObject* args) {
     VecEnv* vec = unpack_vecenv(args);
     if (!vec) return NULL;
     int ego_action_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
+    if (PyErr_Occurred()) return NULL;
     Drive* env = (vec->num_envs > 0) ? (Drive*)vec->envs[0] : NULL;
     if (!env || ego_action_idx < 0 || ego_action_idx >= env->active_agent_count) {
         return Py_BuildValue("(iiffff)", 0, -1, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -3348,6 +3351,7 @@ static PyObject* vec_get_ego_goals_reached(PyObject* self, PyObject* args) {
     VecEnv* vec = unpack_vecenv(args);
     if (!vec) return NULL;
     int ego_action_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
+    if (PyErr_Occurred()) return NULL;
     Drive* env = (vec->num_envs > 0) ? (Drive*)vec->envs[0] : NULL;
     if (!env || ego_action_idx < 0 || ego_action_idx >= env->active_agent_count) {
         return PyFloat_FromDouble(0.0);
@@ -3382,6 +3386,7 @@ static PyObject* vec_get_active_agent_speeds(PyObject* self, PyObject* args) {
     VecEnv* vec = unpack_vecenv(args);
     if (!vec) return NULL;
     int env_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
+    if (PyErr_Occurred()) return NULL;
     PyObject* out_obj = PyTuple_GetItem(args, 2);
     if (!PyArray_Check(out_obj)) {
         PyErr_SetString(PyExc_TypeError, "out_speeds must be a NumPy array");
@@ -3417,6 +3422,7 @@ static PyObject* vec_get_road_lanes(PyObject* self, PyObject* args) {
     VecEnv* vec = unpack_vecenv(args);
     if (!vec) return NULL;
     int env_idx = (PyTuple_Size(args) == 2) ? (int)PyLong_AsLong(PyTuple_GetItem(args, 1)) : 0;
+    if (PyErr_Occurred()) return NULL;
     if (env_idx < 0 || env_idx >= vec->num_envs || !vec->envs[env_idx]) {
         return PyList_New(0);
     }
@@ -4044,19 +4050,18 @@ static inline int bbx_pb_read_varint(const uint8_t** pp, const uint8_t* end, uin
         }
     }
     uint64_t result = 0;
-    unsigned shift = 0;
-    while (p < end) {
+    for (int i = 0; i < 10 && p < end; i++) {
         uint8_t b = *p++;
-        if (shift < 64u) {
-            result |= ((uint64_t)(b & 0x7Fu)) << shift;
+        unsigned shift = (unsigned)(i * 7);
+        if (i == 9 && (b & 0x80u)) {
+            return -1; // 64-bit protobuf varint cannot exceed 10 bytes
         }
+        result |= ((uint64_t)(b & 0x7Fu)) << shift;
         if (b < 0x80u) {
             *out = result;
             *pp = p;
             return 0;
         }
-        shift += 7u;
-        if (shift > 112u) return -1;
     }
     return -1;
 }
@@ -4065,7 +4070,7 @@ static inline int bbx_pb_skip_field(
         const uint8_t** pp, const uint8_t* end, uint32_t wire_type, int* bad_wt) {
     const uint8_t* p = *pp;
     if (wire_type == 0u) {
-        while (p < end) {
+        for (int i = 0; i < 10 && p < end; i++) {
             uint8_t b = *p++;
             if (b < 0x80u) {
                 *pp = p;
@@ -4698,7 +4703,10 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
         PyErr_SetString(PyExc_ValueError, "Negative num_tracks in binary scenario");
         goto fail;
     }
-    BBX_BIN_CHECK((size_t)num_tracks * 4u);
+    if ((size_t)num_tracks > (size_t)(end - p) / 4u) {
+        PyErr_Format(PyExc_ValueError, "Truncated binary scenario file: %s", filepath);
+        goto fail;
+    }
     py_tracks = PyList_New((Py_ssize_t)num_tracks);
     if (!py_tracks) goto fail;
     for (int32_t i = 0; i < num_tracks; i++) {
@@ -4719,6 +4727,15 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
         PyErr_SetString(PyExc_ValueError, "Negative entity counts in binary scenario");
         goto fail;
     }
+    {
+        size_t max_entities = (size_t)(end - p) / 48u;
+        if ((size_t)num_objects > max_entities ||
+            (size_t)num_roads > max_entities ||
+            (size_t)num_objects + (size_t)num_roads > max_entities) {
+            PyErr_Format(PyExc_ValueError, "Truncated binary scenario file (entity count exceeds file size): %s", filepath);
+            goto fail;
+        }
+    }
 
     py_objects = PyList_New((Py_ssize_t)num_objects);
     if (!py_objects) goto fail;
@@ -4732,8 +4749,11 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
             PyErr_SetString(PyExc_ValueError, "Negative object array_size in binary scenario");
             goto fail;
         }
+        if ((size_t)(end - p) < 32u || (size_t)array_size > ((size_t)(end - p) - 32u) / 32u) {
+            PyErr_Format(PyExc_ValueError, "Truncated binary scenario file: %s", filepath);
+            goto fail;
+        }
         size_t nbytes = (size_t)array_size * 4u;
-        BBX_BIN_CHECK(8u * nbytes + 32u);
 
         npy_intp fdims[2] = {7, (npy_intp)array_size};
         PyObject* floats_2d = PyArray_SimpleNew(2, fdims, NPY_FLOAT32);
@@ -4759,7 +4779,7 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
             PyErr_SetString(PyExc_ValueError, "Negative num_exit_lanes in binary scenario");
             goto fail;
         }
-        if ((size_t)(end - p) < (size_t)num_exit_lanes * 4u) {
+        if ((size_t)num_exit_lanes > (size_t)(end - p) / 4u) {
             Py_DECREF(floats_2d); Py_DECREF(traj_valid);
             PyErr_Format(PyExc_ValueError, "Truncated binary scenario file: %s", filepath);
             goto fail;
@@ -4818,6 +4838,10 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
         PyList_SET_ITEM(py_objects, i, od);
     }
 
+    if ((size_t)num_roads > (size_t)(end - p) / 48u) {
+        PyErr_Format(PyExc_ValueError, "Truncated binary scenario file (road count exceeds remaining bytes): %s", filepath);
+        goto fail;
+    }
     py_roads = PyList_New((Py_ssize_t)num_roads);
     if (!py_roads) goto fail;
     for (int32_t i = 0; i < num_roads; i++) {
@@ -4830,8 +4854,11 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
             PyErr_SetString(PyExc_ValueError, "Negative road array_size in binary scenario");
             goto fail;
         }
+        if ((size_t)(end - p) < 32u || (size_t)array_size > ((size_t)(end - p) - 32u) / 12u) {
+            PyErr_Format(PyExc_ValueError, "Truncated binary scenario file: %s", filepath);
+            goto fail;
+        }
         size_t nbytes = (size_t)array_size * 4u;
-        BBX_BIN_CHECK(3u * nbytes + 32u);
 
         PyObject *px = NULL, *py = NULL, *pz = NULL;
         if (array_size > 0) {
@@ -4855,7 +4882,7 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
         int32_t num_exit_lanes = 0;
         memcpy(&num_exit_lanes, p + 28, 4);
         p += 32;
-        if (num_exit_lanes < 0 || (size_t)(end - p) < (size_t)num_exit_lanes * 4u) {
+        if (num_exit_lanes < 0 || (size_t)num_exit_lanes > (size_t)(end - p) / 4u) {
             Py_DECREF(px); Py_DECREF(py); Py_DECREF(pz);
             PyErr_Format(PyExc_ValueError, "Invalid or truncated road exit_lanes in: %s", filepath);
             goto fail;

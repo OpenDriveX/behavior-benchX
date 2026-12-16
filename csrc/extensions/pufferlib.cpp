@@ -2110,12 +2110,12 @@ BBX_NO_FMA static std::shared_ptr<const SegBvh> get_or_build_seg_bvh_from_polyli
     for (int64_t p = 0; p < num_polys; ++p) {
         const int64_t L = len_p[p];
         TORCH_CHECK(L >= 0, "polyline_lengths must be non-negative, got ", L);
+        TORCH_CHECK(L <= num_pts - total_pts,
+                    "Sum of polyline_lengths exceeds polyline_x length (", num_pts, ")");
         total_pts += L;
         if (L > max_len) max_len = L;
         if (L >= 2) total_segs += (L - 1);
     }
-    TORCH_CHECK(total_pts <= num_pts,
-                "Sum of polyline_lengths (", total_pts, ") exceeds polyline_x length (", num_pts, ")");
     if (total_segs == 0) return nullptr;
 
     Hash128 ph = bbx_hash128_bytes(px_p, static_cast<size_t>(total_pts) * sizeof(float));
@@ -3076,10 +3076,14 @@ static torch::Tensor run_wosac_road_edge_boxes(
         const torch::Tensor& h_c,
         const torch::Tensor& v_c,
         const SegBvh& tree) {
+    TORCH_CHECK(cy_c.sizes() == cx_c.sizes() &&
+                h_c.sizes() == cx_c.sizes() &&
+                v_c.sizes() == cx_c.sizes(),
+                "center_y, heading, and valid must match center_x shape");
     auto out = torch::empty_like(cx_c);
     const int64_t total = cx_c.numel();
     const int64_t T = (cx_c.dim() >= 1) ? cx_c.size(cx_c.dim() - 1) : 1;
-    const int64_t B = total / T;
+    const int64_t B = (T > 0) ? (total / T) : 0;
     const bool len_per_step = (len_c.numel() == total);
     const bool wid_per_step = (wid_c.numel() == total);
     TORCH_CHECK(len_per_step || len_c.numel() == B,
@@ -3144,6 +3148,10 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_road_edge_cpu(
                 length.scalar_type() == torch::kFloat32 && width.scalar_type() == torch::kFloat32 &&
                 heading.scalar_type() == torch::kFloat32,
                 "wosac_distance_to_road_edge_cpu expects float32 box tensors");
+    TORCH_CHECK(center_y.sizes() == center_x.sizes() &&
+                heading.sizes() == center_x.sizes() &&
+                valid.sizes() == center_x.sizes(),
+                "wosac_distance_to_road_edge_cpu expects center_y, heading, and valid to match center_x shape");
     auto cx_c = center_x.contiguous();
     auto cy_c = center_y.contiguous();
     auto h_c = heading.contiguous();
@@ -3222,6 +3230,10 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_road_edge_bvh_cpu(
                 length.scalar_type() == torch::kFloat32 && width.scalar_type() == torch::kFloat32 &&
                 heading.scalar_type() == torch::kFloat32,
                 "wosac_distance_to_road_edge_bvh_cpu expects float32 box tensors");
+    TORCH_CHECK(center_y.sizes() == center_x.sizes() &&
+                heading.sizes() == center_x.sizes() &&
+                valid.sizes() == center_x.sizes(),
+                "wosac_distance_to_road_edge_bvh_cpu expects center_y, heading, and valid to match center_x shape");
     auto cx_c = center_x.contiguous();
     auto cy_c = center_y.contiguous();
     auto h_c = heading.contiguous();
@@ -3656,6 +3668,8 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_nearest_object_cpu(
     TORCH_CHECK(center_x.dim() == 3 && center_y.sizes() == center_x.sizes() &&
                 heading.sizes() == center_x.sizes() && valid.sizes() == center_x.sizes(),
                 "wosac_distance_to_nearest_object_cpu expects 3D (N, R, T) tensors");
+    TORCH_CHECK(eval_indices.dim() == 1,
+                "wosac_distance_to_nearest_object_cpu expects 1D eval_indices");
     TORCH_CHECK(center_x.scalar_type() == torch::kFloat32 && center_y.scalar_type() == torch::kFloat32 &&
                 length.scalar_type() == torch::kFloat32 && width.scalar_type() == torch::kFloat32 &&
                 heading.scalar_type() == torch::kFloat32,
@@ -3672,12 +3686,24 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_nearest_object_cpu(
     const int64_t R = cx_c.size(1);
     const int64_t T = cx_c.size(2);
     const int64_t E = ev_c.size(0);
+    auto valid_box_dim_shape = [&](const torch::Tensor& t) {
+        if (t.dim() == 2) return t.size(0) == N && t.size(1) == R;
+        if (t.dim() == 3) return t.size(0) == N && t.size(1) == R && (t.size(2) == T || t.size(2) == 1);
+        return false;
+    };
+    TORCH_CHECK(valid_box_dim_shape(len_c) && valid_box_dim_shape(wid_c),
+                "wosac_distance_to_nearest_object_cpu expects length/width of shape (N, R), (N, R, 1), or (N, R, T)");
+    const int64_t* ev_chk = ev_c.data_ptr<int64_t>();
+    for (int64_t e = 0; e < E; ++e) {
+        TORCH_CHECK(ev_chk[e] >= 0 && ev_chk[e] < N,
+                    "eval_indices out of range: ", ev_chk[e], " for N=", N);
+    }
 
     auto out = torch::full({E, R, T}, 1e10f, torch::TensorOptions().dtype(torch::kFloat32));
     if (E == 0 || N <= 1 || R == 0 || T == 0) return out;
 
-    const bool len_3d = (len_c.dim() == 3 && len_c.size(2) == T);
-    const bool wid_3d = (wid_c.dim() == 3 && wid_c.size(2) == T);
+    const bool len_3d = (len_c.dim() == 3 && len_c.size(2) == T && T > 1);
+    const bool wid_3d = (wid_c.dim() == 3 && wid_c.size(2) == T && T > 1);
     const float crf_half = static_cast<float>(corner_rounding_factor * 0.5);
 
     const float* cx_p = cx_c.data_ptr<float>();
@@ -3998,9 +4024,10 @@ BBX_NO_FMA static inline float wosac_ttc_eval_ego(
 
     float best_ld = 1e10f;
     float best_spd = spd0;
+    int32_t best_k = std::numeric_limits<int32_t>::max();
     for (int32_t ci = 0; ci < nc; ++ci) {
         const WosacTtcCand& c = cand_buf[ci];
-        if (c.lb >= best_ld) break;
+        if (c.lb > best_ld) break;
         const int32_t k = c.k;
         const float ac = std::fabs(std::cos(c.yd));
         const float as = std::fabs(std::sin(c.yd));
@@ -4009,9 +4036,10 @@ BBX_NO_FMA static inline float wosac_ttc_eval_ego(
         const float lat_ov = c.abs_roty - ehw - (vhl[k] * as + vhw[k] * ac);
         if (!(lat_ov < 0.0f)) continue;
         if (!(lat_ov < -kSmallOverlap || c.yd <= kMaxHeadingDiffSmall)) continue;
-        if (long_dist < best_ld) {
+        if (long_dist < best_ld || (long_dist == best_ld && k < best_k)) {
             best_ld = long_dist;
             best_spd = vspd[k];
+            best_k = k;
         }
     }
     const float rel_spd = espd - best_spd;
@@ -4039,6 +4067,8 @@ BBX_NO_FMA torch::Tensor wosac_time_to_collision_cpu(
     TORCH_CHECK(center_x.dim() == 3 && center_y.sizes() == center_x.sizes() &&
                 heading.sizes() == center_x.sizes() && valid.sizes() == center_x.sizes(),
                 "wosac_time_to_collision_cpu expects 3D (N, R, T) tensors");
+    TORCH_CHECK(eval_indices.dim() == 1,
+                "wosac_time_to_collision_cpu expects 1D eval_indices");
     TORCH_CHECK(center_x.scalar_type() == torch::kFloat32 && center_y.scalar_type() == torch::kFloat32 &&
                 length.scalar_type() == torch::kFloat32 && width.scalar_type() == torch::kFloat32 &&
                 heading.scalar_type() == torch::kFloat32,
@@ -4055,13 +4085,25 @@ BBX_NO_FMA torch::Tensor wosac_time_to_collision_cpu(
     const int64_t R = cx_c.size(1);
     const int64_t T = cx_c.size(2);
     const int64_t E = ev_c.size(0);
+    auto valid_box_dim_shape = [&](const torch::Tensor& t) {
+        if (t.dim() == 2) return t.size(0) == N && t.size(1) == R;
+        if (t.dim() == 3) return t.size(0) == N && t.size(1) == R && (t.size(2) == T || t.size(2) == 1);
+        return false;
+    };
+    TORCH_CHECK(valid_box_dim_shape(len_c) && valid_box_dim_shape(wid_c),
+                "wosac_time_to_collision_cpu expects length/width of shape (N, R), (N, R, 1), or (N, R, T)");
+    const int64_t* ev_chk = ev_c.data_ptr<int64_t>();
+    for (int64_t e = 0; e < E; ++e) {
+        TORCH_CHECK(ev_chk[e] >= 0 && ev_chk[e] < N,
+                    "eval_indices out of range: ", ev_chk[e], " for N=", N);
+    }
 
     constexpr float kMaxTTC = 5.0f;
     auto out = torch::full({E, R, T}, kMaxTTC, torch::TensorOptions().dtype(torch::kFloat32));
     if (E == 0 || N == 0 || R == 0 || T <= 2) return out;
 
-    const bool len_3d = (len_c.dim() == 3 && len_c.size(2) == T);
-    const bool wid_3d = (wid_c.dim() == 3 && wid_c.size(2) == T);
+    const bool len_3d = (len_c.dim() == 3 && len_c.size(2) == T && T > 1);
+    const bool wid_3d = (wid_c.dim() == 3 && wid_c.size(2) == T && T > 1);
     const float inv_dt = static_cast<float>(1.0 / seconds_per_step);
     const float kMaxHeadingDiff = static_cast<float>(75.0 * M_PI / 180.0);
     const float kMaxHeadingDiffSmall = static_cast<float>(10.0 * M_PI / 180.0);
@@ -4428,9 +4470,9 @@ static inline double bbx_wrap_angle_py(double angle) {
     return r - kPi;
 }
 
-template <typename TIn>
+template <typename Txy, typename Th>
 BBX_NO_FMA static void wosac_kinematic_features_impl(
-        const TIn* xp, const TIn* yp, const TIn* hp,
+        const Txy* xp, const Txy* yp, const Th* hp,
         double* ls_p, double* la_p, double* dh_p, double* d2h_p,
         int64_t B, int64_t T, double seconds_per_step) {
     const double qnan = std::numeric_limits<double>::quiet_NaN();
@@ -4445,9 +4487,9 @@ BBX_NO_FMA static void wosac_kinematic_features_impl(
         }
         for (int64_t b = b0; b < b1; ++b) {
             const int64_t off = b * T;
-            const TIn* xr = xp + off;
-            const TIn* yr = yp + off;
-            const TIn* hr = hp + off;
+            const Txy* xr = xp + off;
+            const Txy* yr = yp + off;
+            const Th* hr = hp + off;
             double* lsr = ls_p + off;
             double* lar = la_p + off;
             double* dhr = dh_p + off;
@@ -4463,13 +4505,13 @@ BBX_NO_FMA static void wosac_kinematic_features_impl(
             dhr[0] = qnan; dhr[T - 1] = qnan;
             dhs[0] = qnan; dhs[T - 1] = qnan;
             for (int64_t t = 1; t < T - 1; ++t) {
-                const TIn dxt = (xr[t + 1] - xr[t - 1]) / static_cast<TIn>(2);
-                const TIn dyt = (yr[t + 1] - yr[t - 1]) / static_cast<TIn>(2);
+                const Txy dxt = (xr[t + 1] - xr[t - 1]) / static_cast<Txy>(2);
+                const Txy dyt = (yr[t + 1] - yr[t - 1]) / static_cast<Txy>(2);
                 const double dx = static_cast<double>(dxt);
                 const double dy = static_cast<double>(dyt);
                 lsr[t] = std::sqrt(dx * dx + dy * dy) / seconds_per_step;
 
-                const TIn dht = (hr[t + 1] - hr[t - 1]) / static_cast<TIn>(2);
+                const Th dht = (hr[t + 1] - hr[t - 1]) / static_cast<Th>(2);
                 const double dh_step = bbx_wrap_angle_py(static_cast<double>(dht) * 2.0) / 2.0;
                 dhs[t] = dh_step;
                 dhr[t] = dh_step / seconds_per_step;
@@ -4515,9 +4557,24 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> wosac_kin
     if (total == 0 || T == 0) return {ls, la, dh, d2h};
     const int64_t B = total / T;
 
-    if (xc.scalar_type() == torch::kFloat32 && yc.scalar_type() == torch::kFloat32 && hc.scalar_type() == torch::kFloat32) {
+    const bool xy_f32 = (xc.scalar_type() == torch::kFloat32 && yc.scalar_type() == torch::kFloat32);
+    const bool h_f32 = (hc.scalar_type() == torch::kFloat32);
+    if (xy_f32 && h_f32) {
         wosac_kinematic_features_impl(
             xc.data_ptr<float>(), yc.data_ptr<float>(), hc.data_ptr<float>(),
+            ls.data_ptr<double>(), la.data_ptr<double>(), dh.data_ptr<double>(), d2h.data_ptr<double>(),
+            B, T, seconds_per_step);
+    } else if (xy_f32) {
+        auto hd = hc.to(torch::kFloat64).contiguous();
+        wosac_kinematic_features_impl(
+            xc.data_ptr<float>(), yc.data_ptr<float>(), hd.data_ptr<double>(),
+            ls.data_ptr<double>(), la.data_ptr<double>(), dh.data_ptr<double>(), d2h.data_ptr<double>(),
+            B, T, seconds_per_step);
+    } else if (h_f32) {
+        auto xd = xc.to(torch::kFloat64).contiguous();
+        auto yd = yc.to(torch::kFloat64).contiguous();
+        wosac_kinematic_features_impl(
+            xd.data_ptr<double>(), yd.data_ptr<double>(), hc.data_ptr<float>(),
             ls.data_ptr<double>(), la.data_ptr<double>(), dh.data_ptr<double>(), d2h.data_ptr<double>(),
             B, T, seconds_per_step);
     } else {

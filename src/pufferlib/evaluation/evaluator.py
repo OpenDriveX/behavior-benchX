@@ -92,7 +92,7 @@ class MapContext:
 class _RunningScalarStats:
     """O(1) incremental Welford mean/std/min/max accumulator (exact float64)."""
 
-    __slots__ = ("count", "mean", "m2", "min_val", "max_val", "nonfinite")
+    __slots__ = ("count", "mean", "m2", "min_val", "max_val", "has_nan", "has_pos_inf", "has_neg_inf")
 
     def __init__(self):
         self.count = 0
@@ -100,26 +100,47 @@ class _RunningScalarStats:
         self.m2 = 0.0
         self.min_val = float("inf")
         self.max_val = float("-inf")
-        self.nonfinite = False
+        self.has_nan = False
+        self.has_pos_inf = False
+        self.has_neg_inf = False
 
     def add(self, x: float) -> None:
         v = float(x)
-        if not math.isfinite(v):
-            self.nonfinite = True
         self.count += 1
-        delta = v - self.mean
-        self.mean += delta / self.count
-        self.m2 += delta * (v - self.mean)
-        if v < self.min_val:
-            self.min_val = v
-        if v > self.max_val:
-            self.max_val = v
+        if math.isnan(v):
+            self.has_nan = True
+            self.min_val = float("nan")
+            self.max_val = float("nan")
+            return
+        if not self.has_nan:
+            if v < self.min_val:
+                self.min_val = v
+            if v > self.max_val:
+                self.max_val = v
+        if math.isinf(v):
+            if v > 0.0:
+                self.has_pos_inf = True
+            else:
+                self.has_neg_inf = True
+            return
+        if not (self.has_nan or self.has_pos_inf or self.has_neg_inf):
+            delta = v - self.mean
+            self.mean += delta / self.count
+            self.m2 += delta * (v - self.mean)
 
     def to_dict(self) -> Dict[str, float]:
         if self.count == 0:
             return {"mean": 0, "std": 0, "min": 0, "max": 0}
-        if self.nonfinite:
-            return {"mean": self.mean, "std": float("nan"), "min": self.min_val, "max": self.max_val}
+        if self.has_nan:
+            return {"mean": float("nan"), "std": float("nan"), "min": float("nan"), "max": float("nan")}
+        if self.has_pos_inf or self.has_neg_inf:
+            if self.has_pos_inf and self.has_neg_inf:
+                mean_v = float("nan")
+            elif self.has_pos_inf:
+                mean_v = float("inf")
+            else:
+                mean_v = float("-inf")
+            return {"mean": mean_v, "std": float("nan"), "min": self.min_val, "max": self.max_val}
         var = self.m2 / self.count
         return {
             "mean": self.mean,

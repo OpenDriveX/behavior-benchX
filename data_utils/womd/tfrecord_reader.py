@@ -143,14 +143,16 @@ def _read_varint(buf: bytes | memoryview, pos: int, end: int) -> tuple[int, int]
         if b < 0x80:
             return b, pos + 1
     result = 0
-    shift = 0
-    while pos < end:
+    for i in range(10):
+        if pos >= end:
+            break
         b = buf[pos]
         pos += 1
-        result |= (b & 0x7F) << shift
+        if i == 9 and (b & 0x80):
+            raise ValueError("Malformed varint (>10 bytes) in protobuf payload")
+        result |= (b & 0x7F) << (i * 7)
         if b < 0x80:
-            return result, pos
-        shift += 7
+            return result & 0xFFFFFFFFFFFFFFFF, pos
     raise ValueError("Truncated varint in protobuf payload")
 
 
@@ -162,12 +164,14 @@ def _to_int64(val: int) -> int:
 
 def _skip_field(buf: bytes | memoryview, pos: int, end: int, wire_type: int) -> int:
     if wire_type == 0:  # varint
-        while pos < end:
+        for _ in range(10):
+            if pos >= end:
+                break
             b = buf[pos]
             pos += 1
             if b < 0x80:
                 return pos
-        raise ValueError("Truncated varint in protobuf payload")
+        raise ValueError("Truncated or malformed varint in protobuf payload")
     if wire_type == 1:  # 64-bit
         return pos + 8
     if wire_type == 2:  # length-delimited
@@ -187,17 +191,20 @@ def _parse_packed_int64(buf: bytes | memoryview, pos: int, end: int, out: list[i
             append(b)
             continue
         result = b & 0x7F
-        shift = 7
-        while pos < end:
+        for i in range(1, 10):
+            if pos >= end:
+                raise ValueError("Truncated varint in protobuf payload")
             b = buf[pos]
             pos += 1
-            result |= (b & 0x7F) << shift
+            if i == 9 and (b & 0x80):
+                raise ValueError("Malformed varint (>10 bytes) in protobuf payload")
+            result |= (b & 0x7F) << (i * 7)
             if b < 0x80:
+                result &= 0xFFFFFFFFFFFFFFFF
                 append(result - (1 << 64) if result >= (1 << 63) else result)
                 break
-            shift += 7
         else:
-            raise ValueError("Truncated varint in protobuf payload")
+            raise ValueError("Malformed varint (>10 bytes) in protobuf payload")
 
 
 def _parse_lane_center(buf: bytes | memoryview, pos: int, end: int) -> tuple[list[int], list[int]]:

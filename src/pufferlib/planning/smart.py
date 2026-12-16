@@ -12,6 +12,7 @@ Can be used as ego planner or traffic agent controller.
 
 import logging
 import os
+import stat
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
@@ -199,7 +200,7 @@ class SMARTPlanner(BasePlanner):
         self._center_pos = None  # Scene center used for centering/un-centering
         self._valid_agent_map = None  # Mapping: filtered idx -> full idx
         self._map_loaded = False
-        self._loaded_bin_path = None
+        self._loaded_bin_key = None
 
     def reset(self):
         """Reset episode state while preserving immutable cached map data for the same map."""
@@ -211,26 +212,39 @@ class SMARTPlanner(BasePlanner):
         self._valid_agent_map = None
 
     def _load_map(self):
-        """Load and tokenize map data from .bin file (cached across rollouts on same map)."""
+        """Load and tokenize map data from .bin file (cached across rollouts on unchanged map)."""
         env = self.env
         idx = self.map_env_index
         map_id = env.map_ids[idx] if hasattr(env, "map_ids") and len(env.map_ids) > idx else 0
         bin_path = os.path.join(env.data_root, env.split, f"map_{map_id:06d}.bin")
 
-        if self._map_loaded and self._loaded_bin_path == bin_path:
+        try:
+            st = os.stat(bin_path)
+        except OSError:
+            log.warning("Map .bin file not found: %s", bin_path)
+            self.map_data = None
+            self._scenario_objects = None
+            self._map_loaded = False
+            self._loaded_bin_key = None
             return
 
-        if not os.path.isfile(bin_path):
-            log.warning("Map .bin file not found: %s", bin_path)
-            self._map_loaded = True
-            self._loaded_bin_path = bin_path
+        if not stat.S_ISREG(st.st_mode):
+            log.warning("Map .bin path is not a regular file: %s", bin_path)
+            self.map_data = None
+            self._scenario_objects = None
+            self._map_loaded = False
+            self._loaded_bin_key = None
+            return
+
+        bin_key = (bin_path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if self._map_loaded and self._loaded_bin_key == bin_key:
             return
 
         scenario = read_binary_scenario(bin_path)
         self.map_data = tokenize_roads(scenario["roads"], self.map_codebook)
         self._scenario_objects = scenario["objects"]  # cache for history bootstrap
         self._map_loaded = True
-        self._loaded_bin_path = bin_path
+        self._loaded_bin_key = bin_key
         log.debug("Loaded map tokens from %s", bin_path)
 
     def _bootstrap_speeds_from_state(self, cur_speeds, num_agents):
