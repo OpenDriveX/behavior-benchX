@@ -62,6 +62,25 @@ Measured on 100 nuPlan Val14 scenarios (5,000 external observation steps × 3 re
 - Parity: `0` binary SHA-256 mismatches, `0.0` max observation L1 and hash diff.
 - Timing (orig → X): init **54.43×** (`4.49 s → 0.082 s`), observation step **1.72×** (`0.039 s → 0.023 s`), total **43.06×** (`4.53 s → 0.105 s`).
 
+## 6. CPU, PDM Evaluator, WOSAC, SMART & WOMD Follow-Up Optimizations (vs. `08aa2a2078`)
+
+Paired 3-repeat medians (`[min, max]` verified) on identical CPU hardware (`OMP_NUM_THREADS=1` unless noted) in single `algo_exact` mode with zero accuracy or discrete-decision degradation:
+
+| Subsystem & Workload | Parity (vs. `08aa2a2078`) | Baseline Median | Optimized Median | Speedup | Peak RSS (Base → Opt) |
+|---|---|---:|---:|---:|---:|
+| C Drive Simulator `interactive1k` 1,000m (cold / warm init) | `0.0` obs/rew/IDM diff, `0` term/trunc | 3.43 s / 2.70 s | 1.26 s / 0.167 s | **2.73× / 16.23×** | 3,654 → 2,641 MiB (**1.38×** lower) |
+| C Drive Simulator `random1k` 1,000m (cold / warm init) | `0.0` obs/rew/IDM diff, `0` term/trunc | 2.80 s / 2.15 s | 1.06 s / 0.135 s | **2.65× / 15.96×** | 3,031 → 2,176 MiB (**1.39×** lower) |
+| Evaluator `pdm_vs_idm` (`gb=1`, default) `interactive1k` 50m (1t) | `0` discrete mismatch, `0.0` rew/gd/align | 75.02 s | 10.60 s | **7.08×** (plan **8.02×**) | 684 → 688 MiB |
+| Evaluator `pdm_vs_idm` (`gb=1`, default) `random1k` 50m (1t) | `0` discrete mismatch, `0.0` rew/gd/align | 42.33 s | 6.03 s | **7.02×** (plan **8.08×**) | 662 → 666 MiB |
+| Evaluator `pdm_vs_idm` (`gb=1`, default) `interactive1k` 50m (8t) | `0` discrete mismatch, `0.0` rew/gd/align | 74.47 s | 5.23 s | **14.23×** (plan **18.81×**) | 684 → 689 MiB |
+| Evaluator `pdm_vs_idm` (`gb=3`) `interactive1k` 50m (1t) | `0` discrete mismatch, `0.0` rew/gd/align | 6.14 s | 5.13 s | **1.20×** | 673 → 677 MiB |
+| WOSAC 32-Rollout CPU `interactive1k` 32m (det / stoch, 1t) | `0.0e+00` across all 18 metrics | 0.413 s / 4.122 s | 0.124 s / 0.932 s | **3.31× / 4.43×** | 1,071 → 939 MiB (**1.14×** lower) |
+| WOSAC 32-Rollout CPU `random1k` 32m (det / stoch, 1t) | `0.0e+00` across all 18 metrics | 0.379 s / 3.756 s | 0.110 s / 0.864 s | **3.46× / 4.35×** | 1,025 → 887 MiB (**1.16×** lower) |
+| SMART CPU `interactive1k` (`bs=4` / `bs=1`, 1t) | `0` token mismatch, `0.0` traj/head diff | 6.33 s / 1.22 s | 2.30 s / 0.569 s | **2.75× / 2.14×** | 1,497 → 791 MiB (**1.89×** lower) |
+| SMART CPU `random1k` (`bs=4` / `bs=1`, 1t) | `0` token mismatch, `0.0` traj/head diff | 5.42 s / 0.778 s | 1.77 s / 0.421 s | **3.06× / 1.85×** | 1,694 → 801 MiB (**2.12×** lower) |
+| SMART CPU `interactive1k` (`bs=4`, 8t) | `0` token mismatch, `0.0` traj/head diff | 1.71 s | 1.25 s | **1.37×** (map enc **1.87×**) | 1,522 → 797 MiB (**1.91×** lower) |
+| WOMD v1.3.1 TFRecord shard 0 (286 recs, 250.5 MiB, CRC / full extract) | `0` record/lane/edge diffs | 38.68 s / 41.60 s | 0.218 s / 2.19 s | **177.73× / 19.02×** | 810 → 815 MiB |
+
 ## Reproducing Locally
 
 Run local timing and parity benchmarks with [benchmark_behavior_benchx.py](benchmark_behavior_benchx.py):

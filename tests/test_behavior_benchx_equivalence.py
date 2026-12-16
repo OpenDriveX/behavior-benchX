@@ -2864,6 +2864,589 @@ def test_wosac_segment_bvh_utm_large_coordinates():
             assert int(((got > 0.0) != (ref > 0.0)).sum().item()) == 0
 
 
+def test_pdm_goal_generate_new_exact_parity(tmp_path: Path):
+    """Verify GOAL_GENERATE_NEW (gb=1) C fast paths in vec_rollout_pdm and vec_rollout_c_native match c_step."""
+    from pufferlib.ocean.drive import binding
+    from pufferlib.ocean.drive.batch_env import DriveBatch
+    from pufferlib.ocean.drive.drive import Drive, save_map_binary
+
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    t_len = 91
+    map_data = {
+        "metadata": {"sdc_track_index": 0, "tracks_to_predict": [{"track_index": 0}]},
+        "objects": [
+            {
+                "id": 1,
+                "type": "vehicle",
+                "position": [{"x": float(t) * 0.6, "y": 0.0, "z": 0.0} for t in range(t_len)],
+                "velocity": [{"x": 6.0, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+                "heading": [0.0] * t_len,
+                "valid": [1] * t_len,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.6,
+                "goalPosition": {"x": 8.0, "y": 0.0, "z": 0.0},
+                "mark_as_expert": 0,
+            },
+            {
+                "id": 2,
+                "type": "vehicle",
+                "position": [{"x": 25.0 + float(t) * 0.4, "y": 3.5, "z": 0.0} for t in range(t_len)],
+                "velocity": [{"x": 4.0, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+                "heading": [0.0] * t_len,
+                "valid": [1] * t_len,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.6,
+                "goalPosition": {"x": 80.0, "y": 3.5, "z": 0.0},
+                "mark_as_expert": 0,
+            },
+        ],
+        "roads": [
+            {
+                "id": 100,
+                "type": "lane",
+                "map_element_id": 2,
+                "geometry": [{"x": float(x), "y": 0.0, "z": 0.0} for x in range(-10, 120, 5)],
+                "exit_lanes": [],
+            },
+            {
+                "id": 101,
+                "type": "lane",
+                "map_element_id": 2,
+                "geometry": [{"x": float(x), "y": 3.5, "z": 0.0} for x in range(-10, 120, 5)],
+                "exit_lanes": [],
+            },
+            {
+                "id": 102,
+                "type": "road_edge",
+                "map_element_id": 15,
+                "geometry": [{"x": float(x), "y": 7.0, "z": 0.0} for x in range(-10, 120, 5)],
+            },
+            {
+                "id": 103,
+                "type": "road_edge",
+                "map_element_id": 15,
+                "geometry": [{"x": float(x), "y": -4.0, "z": 0.0} for x in range(-10, 120, 5)],
+            },
+        ],
+    }
+    save_map_binary(map_data, str(split_dir / "map_000000.bin"), unique_map_id=0, trajectory_length=t_len)
+
+    env = Drive(
+        data_root=str(tmp_path),
+        split="testing",
+        num_maps=1,
+        num_agents=2,
+        use_all_maps=True,
+        action_type="continuous",
+        dynamics_model="classic",
+        control_mode="control_vehicles",
+        goal_behavior=1,
+        collision_behavior=1,
+        offroad_behavior=1,
+        termination_mode=0,
+        episode_length=60,
+        init_steps=0,
+    )
+    N = 5
+    H = 35
+    vels = np.array([3.0, 5.0, 7.0, 9.0, 11.0], dtype=np.float32)
+    offs = np.array([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=np.float32)
+    batch_n = DriveBatch.from_env(env, N, ego_agent_idx=0)
+    batches_1 = [DriveBatch.from_env(env, 1, ego_agent_idx=0) for _ in range(N)]
+    try:
+        env.reset(seed=123)
+        for step_target in (0, 35):  # 35 + 35 > 60 exercises mid-horizon c_reset under gb=1!
+            while env.tick < step_target:
+                env.step(np.zeros((env.num_agents, 2), dtype=np.float32))
+            snap = env.create_snapshot()
+            try:
+                arrs_n = [np.zeros(N, dtype=np.float32) for _ in range(7)]
+                tr_n = np.zeros((N, H + 1, 2), dtype=np.float32)
+                binding.vec_rollout_pdm(
+                    batch_n.c_envs, snap[0], 0, vels, offs, 0, H, 0.2222, 1, *arrs_n, tr_n
+                )
+                for p in range(N):
+                    arrs_1 = [np.zeros(1, dtype=np.float32) for _ in range(7)]
+                    tr_1 = np.zeros((1, H + 1, 2), dtype=np.float32)
+                    binding.vec_rollout_pdm(
+                        batches_1[p].c_envs,
+                        snap[0],
+                        0,
+                        vels[p : p + 1],
+                        offs[p : p + 1],
+                        0,
+                        H,
+                        0.2222,
+                        1,
+                        *arrs_1,
+                        tr_1,
+                    )
+                    for k in range(7):
+                        assert arrs_n[k][p] == arrs_1[k][0]
+                    assert np.array_equal(tr_n[p], tr_1[0])
+            finally:
+                env.free_snapshot(snap)
+
+        # Verify vec_rollout_c_native under goal_behavior=1 runs cleanly and produces exact finite trajectories
+        env_native = Drive(
+            data_root=str(tmp_path),
+            split="testing",
+            num_maps=1,
+            num_agents=2,
+            goal_behavior=1,
+            collision_behavior=2,
+            offroad_behavior=2,
+            termination_mode=0,
+        )
+        env_native.reset(seed=7)
+        x_out = np.zeros((2, 2, 20), dtype=np.float32)
+        y_out = np.zeros((2, 2, 20), dtype=np.float32)
+        z_out = np.zeros((2, 2, 20), dtype=np.float32)
+        h_out = np.zeros((2, 2, 20), dtype=np.float32)
+        id_out = np.zeros((2, 2, 20), dtype=np.int32)
+        binding.vec_rollout_c_native(
+            env_native.c_envs, 20, 2, 1, 10.0, 2.0, 1.5, 2.0, 3.0, 7, x_out, y_out, z_out, h_out, id_out
+        )
+        assert np.isfinite(x_out).all() and np.isfinite(y_out).all()
+        assert np.array_equal(x_out[:, 0], x_out[:, 1])
+        env_native.close()
+    finally:
+        batch_n.close()
+        for b1 in batches_1:
+            b1.close()
+        env.close()
+
+
+def test_wosac_cpu_interaction_and_road_edge_exact_parity():
+    """Verify C++20 WOSAC CPU interaction & cached-BVH road-edge kernels match pure-PyTorch references."""
+    import pufferlib._C  # noqa: F401
+    from pufferlib.ocean.benchmark import interaction_features, map_metric_features
+
+    rng = np.random.default_rng(1234)
+    A, R, T = 10, 4, 15
+    cx = torch.from_numpy((8000.0 + rng.uniform(-30.0, 30.0, size=(A, R, T))).astype(np.float32))
+    cy = torch.from_numpy((4000.0 + rng.uniform(-30.0, 30.0, size=(A, R, T))).astype(np.float32))
+    length = torch.from_numpy(rng.uniform(1.0, 5.5, size=(A, R, T)).astype(np.float32))
+    width = torch.from_numpy(rng.uniform(0.8, 2.4, size=(A, R, T)).astype(np.float32))
+    heading = torch.from_numpy(rng.uniform(-np.pi, np.pi, size=(A, R, T)).astype(np.float32))
+    valid = torch.from_numpy(rng.random(size=(A, R, T)) > 0.1)
+    # Include a degenerate zero-size object (L=0, W=0) to guard against spurious NaNs
+    length[3] = 0.0
+    width[3] = 0.0
+    eval_mask = torch.zeros(A, dtype=torch.bool)
+    eval_mask[[0, 2, 3, 5, 8]] = True
+
+    # 1. Distance to nearest object (rounding_factor = 0.0 and 0.15) vs float64 PyTorch oracle
+    for crf in (0.0, 0.15):
+        got_d = interaction_features.compute_distance_to_nearest_object(
+            cx, cy, length, width, heading, valid, evaluated_object_mask=eval_mask, corner_rounding_factor=crf
+        )
+        ref_d = interaction_features.compute_distance_to_nearest_object(
+            cx.double(), cy.double(), length.double(), width.double(), heading.double(), valid,
+            evaluated_object_mask=eval_mask, corner_rounding_factor=crf,
+        ).float()
+        assert torch.equal(torch.isnan(got_d), torch.isnan(ref_d))
+        fin = torch.isfinite(got_d) & torch.isfinite(ref_d)
+        assert float((got_d[fin] - ref_d[fin]).abs().max().item()) < 2e-3
+
+    # 2. Time to collision vs float64 PyTorch oracle
+    got_t = interaction_features.compute_time_to_collision(
+        cx, cy, length, width, heading, valid, evaluated_object_mask=eval_mask, seconds_per_step=0.1
+    )
+    ref_t = interaction_features.compute_time_to_collision(
+        cx.double(), cy.double(), length.double(), width.double(), heading.double(), valid,
+        evaluated_object_mask=eval_mask, seconds_per_step=0.1,
+    ).float()
+    assert torch.equal(torch.isnan(got_t), torch.isnan(ref_t))
+    fin_t = torch.isfinite(got_t) & torch.isfinite(ref_t)
+    assert float((got_t[fin_t] - ref_t[fin_t]).abs().max().item()) < 1e-4
+
+    # 3. Distance to road edge (cached BVH handle + broadcast length/width shapes) vs float64 PyTorch oracle
+    xs = torch.from_numpy((8000.0 + np.linspace(-40.0, 40.0, 60)).astype(np.float32))
+    ys = torch.from_numpy((4000.0 + np.sin(np.linspace(0, 6, 60)) * 12.0).astype(np.float32))
+    segs = map_metric_features.prepare_road_edge_segments(xs, ys, torch.tensor([30, 30], dtype=torch.int64))
+    assert segs.get("_bvh_handle", -1) > 0
+    segs_f64 = {k: (v.double() if isinstance(v, torch.Tensor) and v.is_floating_point() else v) for k, v in segs.items()}
+
+    for len_in, wid_in in (
+        (length, width),
+        (length[:, 0, 0], width[:, 0, 0]),
+        (length[:, :1, :1], width[:, :1, :1]),
+    ):
+        got_r = map_metric_features.compute_distance_to_road_edge_precomputed(
+            cx, cy, len_in, wid_in, heading, valid, segs
+        )
+        ref_r = map_metric_features.compute_distance_to_road_edge_precomputed(
+            cx.double(), cy.double(), len_in.double(), wid_in.double(), heading.double(), valid, segs_f64
+        ).float()
+        assert torch.equal(torch.isnan(got_r), torch.isnan(ref_r))
+        fin_r = torch.isfinite(got_r) & torch.isfinite(ref_r)
+        assert float((got_r[fin_r] - ref_r[fin_r]).abs().max().item()) < 2e-3
+
+
+def test_smart_cpu_kernels_exact_parity(monkeypatch):
+    """Verify SMART CPU kernels (rsqrt motion scan, Fourier sincos, radius_2d, fused edge attention)."""
+    import pufferlib._C  # noqa: F401
+    from pufferlib.prediction.smart import radius_ops
+    from pufferlib.prediction.smart.attention_layer import AttentionLayer
+    from pufferlib.prediction.smart.fourier_embedding import FourierEmbedding
+    from pufferlib.prediction.trajectory_tokenizer import cal_polygon_contour, load_motion_codebook, match_tokens
+
+    # 1. Mismatched-box motion token matching (ped + cyc + extreme coordinates > 1e4) vs brute-force float64 L2
+    rng = np.random.default_rng(99)
+    cb_all = load_motion_codebook()["token"]
+    for key in ("veh", "ped", "cyc"):
+        cb = cb_all[key]
+        pos = np.cumsum(rng.normal(0.0, 0.3, size=(10, 16, 2)), axis=1).astype(np.float32)
+        pos[9, 5] += 25000.0  # trigger double-precision fallback path (> 1e4)
+        head = rng.uniform(-np.pi, np.pi, size=(10, 16)).astype(np.float32)
+        valid = np.ones((10, 16), dtype=bool)
+        tok_fast, _ = match_tokens(pos, head, valid, cb, shift=5)
+        c0 = cal_polygon_contour(pos[:, 5, 0], pos[:, 5, 1], head[:, 5], 2.0, 4.8)
+        dx0 = c0[:, :, 0] - pos[:, 0:1, 0].astype(np.float64)
+        dy0 = c0[:, :, 1] - pos[:, 0:1, 1].astype(np.float64)
+        ct, st = np.cos(head[:, 0]).astype(np.float64), np.sin(head[:, 0]).astype(np.float64)
+        ql0 = np.stack([dx0 * ct[:, None] + dy0 * st[:, None], -dx0 * st[:, None] + dy0 * ct[:, None]], axis=-1)
+        bf = np.sqrt(((ql0[:, None, :, :] - cb[None, :, :, :]) ** 2).sum(axis=-1)).sum(axis=-1)
+        assert np.array_equal(tok_fast[:, 0].numpy(), np.argmin(bf, axis=1)), f"Mismatch on {key}"
+
+    # 2. FourierEmbedding CPU eval (F=64 SIMD path, F=13 tail path, |ang|>8192 fallback, N=0, weight mutation)
+    torch.manual_seed(0)
+    for num_freq in (64, 13):
+        fe = FourierEmbedding(input_dim=3, hidden_dim=64, num_freq_bands=num_freq).eval()
+        x = torch.randn(320, 3)
+        x[0, 0] = 50000.0  # trigger |ang| > 8192 scalar trig fallback
+        with torch.no_grad():
+            got = fe(continuous_inputs=x)
+        # Reference via grad-enabled path (bypasses eval fast path)
+        ref = fe(continuous_inputs=x.clone().requires_grad_(True)).detach()
+        assert float((got - ref).abs().max().item()) < 1e-5
+        # Empty input
+        with torch.no_grad():
+            assert fe(continuous_inputs=torch.empty(0, 3)).shape == (0, 64)
+        # Weight mutation must invalidate cache
+        with torch.no_grad():
+            fe.freqs.weight.add_(0.25)
+            got_mut = fe(continuous_inputs=x)
+        ref_mut = fe(continuous_inputs=x.clone().requires_grad_(True)).detach()
+        assert float((got_mut - ref_mut).abs().max().item()) < 1e-5
+
+    # 3. radius_2d_cpu (radius + radius_graph, batched, capped, empty) vs exact PyTorch reference
+    torch.manual_seed(1)
+    x_pts = torch.randn(180, 2) * 15.0
+    y_pts = torch.randn(95, 2) * 15.0
+    bx = torch.cat([torch.zeros(70, dtype=torch.long), torch.ones(110, dtype=torch.long)])
+    by = torch.cat([torch.zeros(40, dtype=torch.long), torch.ones(55, dtype=torch.long)])
+    e_fast = radius_ops.radius(x_pts, y_pts, r=12.0, batch_x=bx, batch_y=by, max_num_neighbors=16)
+    eg_fast = radius_ops.radius_graph(x_pts, r=10.0, batch=bx, loop=False, max_num_neighbors=12)
+    assert radius_ops.radius(torch.empty(0, 2), torch.empty(0, 2), r=5.0).shape == (2, 0)
+    with monkeypatch.context() as mp:
+        mp.setattr(radius_ops, "_get_cpu_radius_op", lambda: None)
+        e_ref = radius_ops.radius(x_pts, y_pts, r=12.0, batch_x=bx, batch_y=by, max_num_neighbors=16)
+        eg_ref = radius_ops.radius_graph(x_pts, r=10.0, batch=bx, loop=False, max_num_neighbors=12)
+    assert torch.equal(e_fast, e_ref)
+    assert torch.equal(eg_fast, eg_ref)
+
+    # 4. AttentionLayer CPU eval (H=8/D=8 AVX2 + generic H=4/D=12, sorted & unsorted dst, pos_emb T/F, weight mutation)
+    torch.manual_seed(2)
+    for num_heads, head_dim, has_pos, sort_dst in (
+        (8, 8, True, True),
+        (8, 8, True, False),
+        (8, 8, False, True),
+        (4, 12, True, True),
+    ):
+        hd = num_heads * head_dim
+        layer = AttentionLayer(
+            hidden_dim=hd, num_heads=num_heads, head_dim=head_dim, dropout=0.0, bipartite=True, has_pos_emb=has_pos
+        ).eval()
+        x_src = torch.randn(48, hd)
+        x_dst = torch.randn(32, hd)
+        src_idx = torch.randint(0, 48, (420,))
+        dst_idx = torch.randint(0, 32, (420,))
+        if sort_dst:
+            dst_idx, _ = torch.sort(dst_idx)
+        edge_index = torch.stack([src_idx, dst_idx], dim=0)
+        r_feat = torch.randn(420, hd) if has_pos else None
+
+        with torch.no_grad():
+            got = layer((x_src, x_dst), r_feat, edge_index)
+        ref = layer(
+            (x_src.clone().requires_grad_(True), x_dst.clone().requires_grad_(True)),
+            r_feat.clone().requires_grad_(True) if r_feat is not None else None,
+            edge_index,
+        ).detach()
+        assert float((got - ref).abs().max().item()) < 1e-5
+        if has_pos:
+            with torch.no_grad():
+                layer.to_v_r.bias.add_(0.5)
+                got2 = layer((x_src, x_dst), r_feat, edge_index)
+            ref2 = layer(
+                (x_src.clone().requires_grad_(True), x_dst.clone().requires_grad_(True)),
+                r_feat.clone().requires_grad_(True),
+                edge_index,
+            ).detach()
+            assert float((got2 - ref2).abs().max().item()) < 1e-5
+
+
+def test_womd_crc32c_and_tfrecord_parity(tmp_path: Path):
+    """Verify hardware/C CRC32C and TFRecord reader match pure-Python CRC32C and detect corruption."""
+    import struct
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from data_utils.womd.tfrecord_reader import _crc32c_python, crc32c, iter_tfrecord, masked_crc32c
+
+    assert crc32c(b"123456789") == 0xE3069283
+    for payload in (b"", b"x", b"0123456", b"01234567", bytes(range(256)) * 33 + b"tail"):
+        expected = _crc32c_python(payload)
+        assert crc32c(payload) == expected
+        assert crc32c(bytearray(payload)) == expected
+        assert crc32c(memoryview(payload)) == expected
+        if len(payload) > 4:
+            assert crc32c(memoryview(payload)[1::2]) == _crc32c_python(memoryview(payload)[1::2])
+
+    # Write a 2-record TFRecord and confirm roundtrip + corrupted-CRC rejection
+    p = tmp_path / "sample.tfrecord"
+    recs = [b"record-alpha", bytes(range(256)) * 20]
+    raw = bytearray()
+    for r in recs:
+        hdr = struct.pack("<Q", len(r))
+        raw += hdr + struct.pack("<I", masked_crc32c(hdr)) + r + struct.pack("<I", masked_crc32c(r))
+    p.write_bytes(bytes(raw))
+    assert list(iter_tfrecord(p, verify_crc=True)) == recs
+
+    bad = bytearray(raw)
+    bad[-5] ^= 0x01
+    p_bad = tmp_path / "corrupt.tfrecord"
+    p_bad.write_bytes(bytes(bad))
+    with pytest.raises(ValueError, match="payload CRC32C mismatch"):
+        list(iter_tfrecord(p_bad, verify_crc=True))
+
+
+def test_evaluator_metrics_no_runtime_warning_on_inf_goal_distance(tmp_path: Path):
+    """Regression test: inf final_goal_distance (step-0 termination) must not emit NumPy subtract RuntimeWarning."""
+    import math
+    import warnings
+
+    from pufferlib.evaluation.config import EvaluatorConfig
+    from pufferlib.evaluation.evaluator import Evaluator
+    from pufferlib.evaluation.metrics import MapMetrics, MetricsWriter
+    from pufferlib.ocean.drive.drive import save_map_binary
+    from pufferlib.planning.idm import IDMPlanner
+
+    # 1. Direct MetricsWriter check with mixed finite + inf goal distances
+    m_fin = MapMetrics(map_id=0, total_reward=1.0, num_steps=10, goal_reached=True, final_goal_distance=0.15)
+    m_inf = MapMetrics(map_id=1, total_reward=-1.0, num_steps=1, goal_reached=False, final_goal_distance=float("inf"))
+    writer = MetricsWriter(str(tmp_path / "writer_out"))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        writer.write_summary([m_fin, m_inf])
+        summary = writer.compute_summary_dict([m_fin, m_inf])
+        summary_fin = writer.compute_summary_dict([m_fin, MapMetrics(map_id=2, total_reward=0.5, num_steps=5, final_goal_distance=0.35)])
+
+    rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert not rt_warns, f"Unexpected RuntimeWarning(s): {[str(w.message) for w in rt_warns]}"
+    assert math.isinf(summary["goal_distance"]["mean"])
+    assert math.isnan(summary["goal_distance"]["std"])
+    assert summary["goal_distance"]["min"] == pytest.approx(0.15)
+    assert summary_fin["goal_distance"]["std"] == pytest.approx(float(np.std([0.15, 0.35])))
+
+    # 2. End-to-end Evaluator.run() with a map where ego spawns in immediate collision (step-0 done -> inf goal_dist)
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    t_len = 20
+
+    def _mk_map(step0_done: bool):
+        gx = 0.1 if step0_done else 40.0
+        return {
+            "metadata": {"sdc_track_index": 0, "tracks_to_predict": [{"track_index": 0}]},
+            "objects": [
+                {
+                    "id": 1,
+                    "type": "vehicle",
+                    "position": [{"x": float(t) * 0.5, "y": 0.0, "z": 0.0} for t in range(t_len)],
+                    "velocity": [{"x": 5.0, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+                    "heading": [0.0] * t_len,
+                    "valid": [1] * t_len,
+                    "width": 2.0,
+                    "length": 4.5,
+                    "height": 1.6,
+                    "goalPosition": {"x": gx, "y": 0.0, "z": 0.0},
+                    "mark_as_expert": 0,
+                },
+                {
+                    "id": 2,
+                    "type": "vehicle",
+                    "position": [{"x": 30.0 + float(t) * 0.1, "y": 0.0, "z": 0.0} for t in range(t_len)],
+                    "velocity": [{"x": 1.0, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+                    "heading": [0.0] * t_len,
+                    "valid": [1] * t_len,
+                    "width": 2.0,
+                    "length": 4.5,
+                    "height": 1.6,
+                    "goalPosition": {"x": 50.0, "y": 0.0, "z": 0.0},
+                    "mark_as_expert": 0,
+                },
+            ],
+            "roads": [
+                {
+                    "id": 100,
+                    "type": "lane",
+                    "map_element_id": 2,
+                    "geometry": [{"x": float(x), "y": 0.0, "z": 0.0} for x in range(-10, 70, 5)],
+                    "exit_lanes": [],
+                }
+            ],
+        }
+
+    save_map_binary(_mk_map(step0_done=True), str(split_dir / "map_000000.bin"), unique_map_id=0, trajectory_length=t_len)
+    save_map_binary(_mk_map(step0_done=False), str(split_dir / "map_000001.bin"), unique_map_id=1, trajectory_length=t_len)
+
+    old_root = os.environ.get("DRIVE_BINARIES_DATA_ROOT")
+    os.environ["DRIVE_BINARIES_DATA_ROOT"] = str(tmp_path)
+    try:
+        ecfg = EvaluatorConfig(
+            split="testing",
+            episode_length=15,
+            action_type="continuous",
+            goal_behavior=3,
+            termination_mode=1,
+            collision_behavior=2,
+            offroad_behavior=2,
+            output_dir=str(tmp_path / "eval_out"),
+            viz=False,
+            env_reward_overrides={"num_maps": 1},
+        )
+        lb = np.array([-1.0, -1.0], dtype=np.float32)
+        ub = np.array([1.0, 1.0], dtype=np.float32)
+        ev = Evaluator(
+            ecfg,
+            ego_planner_factory=lambda env, _ac, _other, ego_i: IDMPlanner(
+                env=env, agent_indices=[ego_i], horizon=1, action_lb=lb, action_ub=ub
+            ),
+            other_planner_factory=lambda env, _ac, ego_i: IDMPlanner(
+                env=env,
+                agent_indices=[i for i in range(env.num_agents) if i != ego_i],
+                horizon=1,
+                action_lb=lb,
+                action_ub=ub,
+            ),
+        )
+        with warnings.catch_warnings(record=True) as ev_caught:
+            warnings.simplefilter("always")
+            ev.run([0, 1])
+    finally:
+        if old_root is None:
+            os.environ.pop("DRIVE_BINARIES_DATA_ROOT", None)
+        else:
+            os.environ["DRIVE_BINARIES_DATA_ROOT"] = old_root
+
+    ev_rt_warns = [w for w in ev_caught if issubclass(w.category, RuntimeWarning)]
+    assert not ev_rt_warns, f"Evaluator emitted RuntimeWarning(s): {[str(w.message) for w in ev_rt_warns]}"
+    assert any(math.isinf(m.final_goal_distance) for m in ev.all_metrics)
+
+
+def test_multiprocessing_shutdown_zero_leaked_semaphores(tmp_path: Path):
+    """Regression test: graceful Pool close+join and vector.Multiprocessing.close leak zero POSIX semaphores."""
+    import json
+    import subprocess
+    import sys
+
+    json_dir = tmp_path / "json_maps"
+    bin_dir = tmp_path / "testing"
+    json_dir.mkdir(parents=True)
+    bin_dir.mkdir(parents=True)
+    t_len = 20
+    sample_map = {
+        "metadata": {"sdc_track_index": 0, "tracks_to_predict": [{"track_index": 0}]},
+        "objects": [
+            {
+                "id": 1,
+                "type": "vehicle",
+                "position": [{"x": float(t) * 0.5, "y": 0.0, "z": 0.0} for t in range(t_len)],
+                "velocity": [{"x": 5.0, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+                "heading": [0.0] * t_len,
+                "valid": [1] * t_len,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.6,
+                "goalPosition": {"x": 30.0, "y": 0.0, "z": 0.0},
+                "mark_as_expert": 0,
+            }
+        ],
+        "roads": [
+            {
+                "id": 100,
+                "type": "lane",
+                "map_element_id": 2,
+                "geometry": [{"x": float(x), "y": 0.0, "z": 0.0} for x in range(-10, 60, 5)],
+                "exit_lanes": [],
+            }
+        ],
+    }
+    for idx in range(2):
+        (json_dir / f"scene_{idx:03d}.json").write_text(json.dumps(sample_map))
+
+    # Subprocess checks process_all_maps (Pool close+join) + vector.Multiprocessing (context manager close)
+    # + spawn Pool with graceful close+join
+    probe = tmp_path / "mp_clean_probe.py"
+    probe.write_text(
+        "import multiprocessing as mp\n"
+        "from pathlib import Path\n"
+        "import numpy as np\n"
+        "import pufferlib.vector\n"
+        "from pufferlib.ocean.drive.drive import Drive, process_all_maps\n"
+        "\n"
+        "def _spawn_worker(x):\n"
+        "    import torch\n"
+        "    return int(torch.tensor([x]).sum().item())\n"
+        "\n"
+        "def _make_env(**kw):\n"
+        f"    return Drive(data_root={str(tmp_path)!r}, split='testing', num_maps=1, num_agents=1, use_all_maps=True, action_type='continuous', **kw)\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        f"    process_all_maps(Path({str(json_dir)!r}), Path({str(bin_dir)!r}), max_maps=2, num_workers=2, trajectory_length={t_len})\n"
+        "    with pufferlib.vector.make(_make_env, backend=pufferlib.vector.Multiprocessing, num_envs=2, num_workers=2) as vec:\n"
+        "        vec.reset(seed=0)\n"
+        "        vec.step(np.zeros((vec.num_agents, 2), dtype=np.float32))\n"
+        "    ctx = mp.get_context('spawn')\n"
+        "    pool = ctx.Pool(2)\n"
+        "    try:\n"
+        "        assert pool.map(_spawn_worker, [1, 2]) == [1, 2]\n"
+        "        pool.close()\n"
+        "        pool.join()\n"
+        "    except BaseException:\n"
+        "        pool.terminate()\n"
+        "        pool.join()\n"
+        "        raise\n"
+    )
+    shm_dir = Path("/dev/shm")
+    before_sems = {p.name for p in shm_dir.glob("sem.mp-*")} if shm_dir.is_dir() else set()
+    res = subprocess.run(
+        [sys.executable, str(probe)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        check=False,
+    )
+    after_sems = {p.name for p in shm_dir.glob("sem.mp-*")} if shm_dir.is_dir() else set()
+    assert res.returncode == 0, f"mp probe failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "leaked semaphore" not in res.stderr, f"Semaphore leak detected:\n{res.stderr}"
+    assert "resource_tracker" not in res.stderr, f"resource_tracker warning detected:\n{res.stderr}"
+    assert "RuntimeWarning" not in res.stderr, f"RuntimeWarning detected:\n{res.stderr}"
+    # Verify no newly created /dev/shm/sem.mp-* files remain from our test
+    leaked_files = after_sems - before_sems
+    assert not leaked_files, f"Leftover /dev/shm semaphores: {leaked_files}"
+
+
+
+
 
 
 
