@@ -4461,4 +4461,508 @@ def test_drive_static_idm_others_soa_exact_parity(tmp_path: Path):
     assert xs.shape[0] >= 1 and np.all(xs > 0.0)
 
 
+def test_wosac_cpu_ops_shape_and_bounds_validation():
+    """Major-1: Ensure WOSAC C++ CPU ops reject mismatched shapes / OOB indices cleanly without SIGSEGV."""
+    import torch
+
+    import pufferlib._C  # noqa: F401
+
+    cx = torch.zeros((2, 3, 5), dtype=torch.float32)
+    cy = torch.zeros((2, 3, 5), dtype=torch.float32)
+    length = torch.full((2, 3, 5), 4.5, dtype=torch.float32)
+    width = torch.full((2, 3, 5), 2.0, dtype=torch.float32)
+    heading = torch.zeros((2, 3, 5), dtype=torch.float32)
+    valid = torch.ones((2, 3, 5), dtype=torch.bool)
+
+    px = torch.tensor([0.0, 10.0, 20.0], dtype=torch.float32)
+    py = torch.tensor([5.0, 5.0, 5.0], dtype=torch.float32)
+    pl = torch.tensor([3], dtype=torch.int64)
+    bvh_h = int(torch.ops.pufferlib.prepare_road_edge_bvh_from_polylines_cpu(px, py, pl, 1e-3))
+
+    # Mismatched center_y, heading, valid shapes on wosac_distance_to_road_edge_bvh_cpu
+    bad_small = torch.zeros((1,), dtype=torch.float32)
+    bad_valid = torch.ones((1,), dtype=torch.bool)
+    for cy_t, h_t, v_t in [
+        (bad_small, heading, valid),
+        (cy, bad_small, valid),
+        (cy, heading, bad_valid),
+        (torch.zeros((2, 3, 4), dtype=torch.float32), heading, valid),
+    ]:
+        with pytest.raises(RuntimeError):
+            torch.ops.pufferlib.wosac_distance_to_road_edge_bvh_cpu(
+                cx, cy_t, length, width, h_t, v_t, px, py, pl, 1e-3, bvh_h
+            )
+
+    # Same shape checks on legacy wosac_distance_to_road_edge_cpu
+    xy_s = torch.tensor([[0.0, 5.0]], dtype=torch.float32)
+    ste = torch.tensor([[10.0, 0.0]], dtype=torch.float32)
+    dot = torch.tensor([100.0], dtype=torch.float32)
+    z_i64 = torch.tensor([0], dtype=torch.int64)
+    f_b = torch.tensor([False], dtype=torch.bool)
+    for cy_t, h_t, v_t in [
+        (bad_small, heading, valid),
+        (cy, bad_small, valid),
+        (cy, heading, bad_valid),
+    ]:
+        with pytest.raises(RuntimeError):
+            torch.ops.pufferlib.wosac_distance_to_road_edge_cpu(
+                cx, cy_t, length, width, h_t, v_t,
+                xy_s, ste, dot, z_i64, z_i64, f_b, f_b, f_b, f_b, -1
+            )
+
+    # Overflowing / negative polyline_lengths
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.prepare_road_edge_bvh_from_polylines_cpu(
+            px, py, torch.tensor([2**62, 2**62], dtype=torch.int64), 1e-3
+        )
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.prepare_road_edge_bvh_from_polylines_cpu(
+            px, py, torch.tensor([-1], dtype=torch.int64), 1e-3
+        )
+
+    # eval_indices dim / OOB and length/width mismatch on nearest_object and TTC
+    for op_call in (
+        lambda ev, lw: torch.ops.pufferlib.wosac_distance_to_nearest_object_cpu(
+            cx, cy, lw, width, heading, valid, ev, 0.1
+        ),
+        lambda ev, lw: torch.ops.pufferlib.wosac_time_to_collision_cpu(
+            cx, cy, lw, width, heading, valid, ev, 0.1
+        ),
+    ):
+        with pytest.raises(RuntimeError):
+            op_call(torch.tensor([[0]], dtype=torch.int64), length)
+        with pytest.raises(RuntimeError):
+            op_call(torch.tensor([-1], dtype=torch.int64), length)
+        with pytest.raises(RuntimeError):
+            op_call(torch.tensor([2], dtype=torch.int64), length)
+        with pytest.raises(RuntimeError):
+            op_call(torch.tensor([0], dtype=torch.int64), torch.full((2, 2, 5), 4.5, dtype=torch.float32))
+
+
+def test_smart_planner_map_cache_stat_invalidation_and_missing_map(tmp_path: Path):
+    """Major-2: Verify SMARTPlanner._load_map invalidates on overwrite and clears state on missing map."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from pufferlib.ocean.drive.drive import save_map_binary
+    from pufferlib.planning.smart import SMARTPlanner
+    from pufferlib.prediction.map_tokenizer import load_map_codebook
+
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+
+    def _make_map(road_y: float, extra_pts: int = 0) -> dict:
+        pts = [{"x": float(x), "y": road_y, "z": 0.0} for x in range(0, 20 + extra_pts * 5, 5)]
+        return {
+            "metadata": {"sdc_track_index": 0, "tracks_to_predict": [{"track_index": 0}]},
+            "objects": [
+                {
+                    "id": 1,
+                    "type": "vehicle",
+                    "position": [{"x": float(t), "y": 0.0, "z": 0.0} for t in range(10)],
+                    "velocity": [{"x": 1.0, "y": 0.0, "z": 0.0} for _ in range(10)],
+                    "heading": [0.0] * 10,
+                    "valid": [1] * 10,
+                    "width": 2.0,
+                    "length": 4.5,
+                    "height": 1.6,
+                    "goalPosition": {"x": 20.0, "y": 0.0, "z": 0.0},
+                    "mark_as_expert": 0,
+                }
+            ],
+            "roads": [{"id": 100, "type": "lane", "map_element_id": 2, "geometry": pts, "exit_lanes": []}],
+        }
+
+    p0 = split_dir / "map_000000.bin"
+    save_map_binary(_make_map(0.0, extra_pts=0), str(p0), unique_map_id=0, trajectory_length=10)
+
+    planner = SMARTPlanner.__new__(SMARTPlanner)
+    planner.env = SimpleNamespace(data_root=str(tmp_path), split="testing", map_ids=[0])
+    planner.map_env_index = 0
+    planner.map_codebook = load_map_codebook()
+    planner.map_data = None
+    planner._scenario_objects = None
+    planner._map_loaded = False
+    planner._loaded_bin_key = None
+
+    planner._load_map()
+    assert planner.map_data is not None and planner._scenario_objects is not None
+    first_pos = planner.map_data["pt_token"]["position"].clone()
+
+    # 1. Overwrite same path in place -> cache must invalidate and reload new geometry
+    save_map_binary(_make_map(25.0, extra_pts=4), str(p0), unique_map_id=0, trajectory_length=10)
+    planner._load_map()
+    assert planner.map_data is not None
+    second_pos = planner.map_data["pt_token"]["position"].clone()
+    assert not torch.equal(first_pos, second_pos)
+
+    # 2. Switch to missing map_id -> must clear stale map_data / _scenario_objects
+    planner.env.map_ids = [1]
+    planner._load_map()
+    assert planner.map_data is None
+    assert planner._scenario_objects is None
+    assert planner._map_loaded is False
+
+    # 3. Create the previously missing map at same path -> must load (no negative-cache lock)
+    p1 = split_dir / "map_000001.bin"
+    save_map_binary(_make_map(-10.0, extra_pts=2), str(p1), unique_map_id=1, trajectory_length=10)
+    planner._load_map()
+    assert planner.map_data is not None
+    assert planner._scenario_objects is not None
+    assert planner._map_loaded is True
+
+
+def test_wosac_ttc_exact_long_dist_tie_breaking_parity(monkeypatch):
+    """Major-3: Verify wosac_time_to_collision_cpu breaks equal long_dist ties by smallest agent index."""
+    import torch
+
+    import pufferlib._C  # noqa: F401
+    from pufferlib.ocean.benchmark import interaction_features
+
+    rng = np.random.default_rng(2026)
+    T = 7
+    N = 4
+    R = 16
+    dt = 0.1
+    cx = torch.zeros((N, R, T), dtype=torch.float32)
+    cy = torch.zeros((N, R, T), dtype=torch.float32)
+    heading = torch.zeros((N, R, T), dtype=torch.float32)
+    length = torch.full((N, R, T), 4.0, dtype=torch.float32)
+    width = torch.full((N, R, T), 2.0, dtype=torch.float32)
+    valid = torch.ones((N, R, T), dtype=torch.bool)
+
+    t_grid = torch.arange(T, dtype=torch.float32)
+    tie_count = 0
+    for r in range(R):
+        cx[0, r] = 10.0 * dt * t_grid
+        # Use exact power-of-two / float32 angles where agent 1 and agent 2 yield bit-identical float32 long_dist
+        # while having different yaw (hence different lower-bound lb ordering!)
+        h1 = np.float32(0.5) if (r % 2 == 0) else np.float32(0.0)
+        h2 = np.float32(0.0) if (r % 2 == 0) else np.float32(0.5)
+        heading[1, r] = float(h1)
+        heading[2, r] = float(h2)
+        ex3 = np.float32(cx[0, r, 3].item())
+        ehl = np.float32(2.0)
+        off1 = np.float32(np.float32(2.0) * np.abs(np.cos(h1)) + np.float32(1.0) * np.abs(np.sin(h1)))
+        off2 = np.float32(np.float32(2.0) * np.abs(np.cos(h2)) + np.float32(1.0) * np.abs(np.sin(h2)))
+        # Solve x1_3 and x2_3 so (x - ex3) - ehl - off == 8.0f bit-for-bit in float32
+        target_ld = np.float32(8.0)
+        x1_3 = np.float32(np.float32(target_ld + off1) + ehl + ex3)
+        x2_3 = np.float32(np.float32(target_ld + off2) + ehl + ex3)
+        # Recompute actual float32 long_dist of agent 1 and set agent 2 (yaw=0 -> off2=2.0 exact) to match it bit-for-bit
+        if h1 != 0.0:
+            ld1 = np.float32(np.float32(x1_3 - ex3) - ehl) - off1
+            x2_3 = np.float32(np.float32(ld1 + off2) + ehl + ex3)
+        else:
+            ld2 = np.float32(np.float32(x2_3 - ex3) - ehl) - off2
+            x1_3 = np.float32(np.float32(ld2 + off1) + ehl + ex3)
+        chk1 = np.float32(np.float32(x1_3 - ex3) - ehl) - off1
+        chk2 = np.float32(np.float32(x2_3 - ex3) - ehl) - off2
+        if chk1 == chk2:
+            tie_count += 1
+        # Distinct speeds so flipping tie winner changes TTC dramatically (~0.8s vs 5.0s)
+        v1 = 0.0 if (r < R // 2) else 10.0
+        v2 = 10.0 if (r < R // 2) else 0.0
+        cx[1, r] = float(x1_3) + v1 * dt * (t_grid - 3.0)
+        cx[2, r] = float(x2_3) + v2 * dt * (t_grid - 3.0)
+        # Force exact float32 coordinate at t=3
+        cx[1, r, 3] = float(x1_3)
+        cx[2, r, 3] = float(x2_3)
+        cy[1, r] = float(rng.uniform(-0.25, 0.25))
+        cy[2, r] = float(rng.uniform(-0.25, 0.25))
+        cx[3, r] = 100.0 + 2.0 * dt * t_grid
+
+    assert tie_count == R, f"Expected all {R} rollouts to have exact float32 long_dist ties, got {tie_count}"
+    ev = torch.tensor([0], dtype=torch.int64)
+    got = torch.ops.pufferlib.wosac_time_to_collision_cpu(
+        cx, cy, length, width, heading, valid, ev, dt
+    )
+    # Run exact pure-PyTorch float32 fallback by temporarily hiding the C++ op
+    orig_op = torch.ops.pufferlib.wosac_time_to_collision_cpu
+    monkeypatch.setattr(torch.ops.pufferlib, "wosac_time_to_collision_cpu", None)
+    try:
+        ref = interaction_features.compute_time_to_collision(
+            center_x=cx,
+            center_y=cy,
+            length=length,
+            width=width,
+            heading=heading,
+            valid=valid,
+            evaluated_object_mask=torch.tensor([True, False, False, False]),
+            seconds_per_step=dt,
+        )
+    finally:
+        monkeypatch.setattr(torch.ops.pufferlib, "wosac_time_to_collision_cpu", orig_op)
+
+    torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_drive_binding_eval_helpers_type_error_not_system_error(tmp_path: Path):
+    """Major-4: Non-integer args to Drive binding eval helpers raise TypeError, never SystemError."""
+    from pufferlib.ocean.drive import binding
+    from pufferlib.ocean.drive.drive import Drive, save_map_binary
+
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    map_data = {
+        "metadata": {"sdc_track_index": 0, "tracks_to_predict": [{"track_index": 0}]},
+        "objects": [
+            {
+                "id": 1,
+                "type": "vehicle",
+                "position": [{"x": float(t), "y": 0.0, "z": 0.0} for t in range(10)],
+                "velocity": [{"x": 1.0, "y": 0.0, "z": 0.0} for _ in range(10)],
+                "heading": [0.0] * 10,
+                "valid": [1] * 10,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.6,
+                "goalPosition": {"x": 20.0, "y": 0.0, "z": 0.0},
+                "mark_as_expert": 0,
+            }
+        ],
+        "roads": [
+            {
+                "id": 100,
+                "type": "lane",
+                "map_element_id": 2,
+                "geometry": [{"x": float(x), "y": 0.0, "z": 0.0} for x in range(0, 40, 5)],
+                "exit_lanes": [],
+            }
+        ],
+    }
+    save_map_binary(map_data, str(split_dir / "map_000000.bin"), unique_map_id=0, trajectory_length=10)
+    env = Drive(data_root=str(tmp_path), split="testing", num_maps=1, map_id=0, episode_length=10)
+    try:
+        h = env.c_envs
+        spd_buf = np.zeros(4, dtype=np.float32)
+        for fn, args in [
+            (binding.vec_get_ego_goals_reached, (h, "not_an_int")),
+            (binding.vec_get_active_agent_speeds, (h, "not_an_int", spd_buf)),
+            (binding.vec_get_active_agent_indices, (h, "not_an_int")),
+            (binding.vec_get_eval_step_snapshot, (h, "not_an_int", None)),
+            (binding.vec_get_ego_collision_info, (h, "not_an_int")),
+            (binding.vec_get_road_lanes, (h, "not_an_int")),
+        ]:
+            with pytest.raises(TypeError):
+                fn(*args)
+    finally:
+        env.close()
+
+
+def test_read_binary_scenario_c_oom_bomb_rejected(tmp_path: Path):
+    """Major-5: Tiny corrupted .bin files with huge entity counts raise ValueError immediately."""
+    import struct
+
+    from pufferlib.prediction.binary_reader import read_binary_scenario
+
+    # 16-byte header claiming 0x7FFFFFFF objects
+    p_obj = tmp_path / "bomb_obj.bin"
+    p_obj.write_bytes(struct.pack("<iiii", 0, 0, 0x7FFFFFFF, 0))
+    with pytest.raises(ValueError):
+        read_binary_scenario(str(p_obj))
+
+    # 16-byte header claiming 0x7FFFFFFF roads
+    p_road = tmp_path / "bomb_road.bin"
+    p_road.write_bytes(struct.pack("<iiii", 0, 0, 0, 0x7FFFFFFF))
+    with pytest.raises(ValueError):
+        read_binary_scenario(str(p_road))
+
+    # 16-byte header claiming 0x7FFFFFFF tracks_to_predict
+    p_trk = tmp_path / "bomb_trk.bin"
+    p_trk.write_bytes(struct.pack("<iiii", 0, 0x7FFFFFFF, 0, 0))
+    with pytest.raises(ValueError):
+        read_binary_scenario(str(p_trk))
+
+    # Huge object array_size causing potential multiplication overflow
+    p_arr = tmp_path / "bomb_arr.bin"
+    p_arr.write_bytes(struct.pack("<iiiiiiii", 0, 0, 1, 0, 0, 1, 1, 0x3FFFFFFF) + b"\x00" * 64)
+    with pytest.raises(ValueError):
+        read_binary_scenario(str(p_arr))
+
+
+def test_womd_protobuf_overlong_varint_rejected():
+    """Major-6: Protobuf varints exceeding 10 bytes are rejected by both C and Python parsers."""
+    import sys as _sys
+
+    from pufferlib.ocean.drive import binding
+
+    womd_dir = str(Path(__file__).resolve().parents[1] / "data_utils" / "womd")
+    if womd_dir not in _sys.path:
+        _sys.path.insert(0, womd_dir)
+    import tfrecord_reader as tr
+
+    overlong_11 = b"\x80" * 10 + b"\x01"
+    overlong_12 = b"\xff" * 11 + b"\x00"
+
+    # 1. Overlong top-level tag
+    # 2. Overlong skipped wire_type=0 unknown field (field 2, wire_type 0 => tag 0x10)
+    # 3. Overlong varint inside MapFeature field 1 (feature_id)
+    mf_bad = b"\x08" + overlong_11
+    scenario_bad_mf = bytes([0x42, len(mf_bad)]) + mf_bad
+    for payload in (overlong_11, b"\x10" + overlong_11, b"\x10" + overlong_12, scenario_bad_mf):
+        with pytest.raises(ValueError):
+            binding.parse_scenario_connectivity_bytes(payload)
+        with pytest.raises(ValueError):
+            tr._parse_scenario_connectivity_python(payload)
+
+    # Valid 10-byte negative int64 (-1) in MapFeature id + skipped field must still succeed
+    neg1_10b = b"\xff" * 9 + b"\x01"
+    mf_ok = b"\x08" + neg1_10b + b"\x1a\x00"  # id=-1, empty lane_center
+    valid_payload = b"\x10" + neg1_10b + bytes([0x42, len(mf_ok)]) + mf_ok
+    c_sid, c_conn = binding.parse_scenario_connectivity_bytes(valid_payload)
+    py_sid, py_conn = tr._parse_scenario_connectivity_python(valid_payload)
+    assert c_sid == py_sid == ""
+    assert c_conn == py_conn == {-1: {"entry_lanes": [], "exit_lanes": []}}
+
+
+def test_running_scalar_stats_and_collision_classifier_nonfinite_and_kinematic_mixed_dtype():
+    """Minor-1, Minor-2, Minor-5: Non-finite stats/polylines and mixed-dtype kinematics match reference."""
+    import math
+    import warnings
+
+    from pufferlib.evaluation.collision_classifier import (
+        ROAD_LANE_TYPE,
+        _nearest_lane_heading,
+        ego_crossed_lane_divider,
+        min_point_to_polyline_dist,
+    )
+    from pufferlib.evaluation.evaluator import _RunningScalarStats
+    from pufferlib.evaluation.metrics import _safe_std
+    from pufferlib.ocean.benchmark import kinematic_features
+    from pufferlib.ocean.benchmark.metrics import compute_kinematic_features
+
+    # Minor-1: _RunningScalarStats parity with numpy across NaN and +/-inf
+    cases = [
+        [float("nan")],
+        [1.0, float("nan"), 2.0],
+        [float("inf")],
+        [float("-inf")],
+        [2.0, float("inf")],
+        [float("inf"), 2.0],
+        [2.0, float("-inf")],
+        [float("-inf"), 2.0],
+        [float("inf"), float("-inf")],
+        [2.0, float("inf"), float("-inf")],
+        [1.0, 2.0, 3.0, 4.0],
+    ]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        for vals in cases:
+            acc = _RunningScalarStats()
+            for v in vals:
+                acc.add(v)
+            got = acc.to_dict()
+            arr = np.asarray(vals, dtype=np.float64)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                exp = {
+                    "mean": float(np.mean(arr)),
+                    "std": _safe_std(arr),
+                    "min": float(np.min(arr)),
+                    "max": float(np.max(arr)),
+                }
+            for k in ("mean", "std", "min", "max"):
+                if math.isnan(exp[k]):
+                    assert math.isnan(got[k]), (vals, k, got[k], exp[k])
+                else:
+                    assert got[k] == pytest.approx(exp[k], rel=1e-12, abs=1e-12), (vals, k, got[k], exp[k])
+
+        # Minor-2: Single NaN vertex inside polyline ignored like scalar loop
+        lane_nan_x = [0.0, 10.0, float("nan"), 20.0, 30.0]
+        lane_nan_y = [0.0, 0.0, 0.0, 0.0, 0.0]
+        assert min_point_to_polyline_dist(5.0, 1.0, lane_nan_x, lane_nan_y) == pytest.approx(1.0)
+        entities = [
+            {"type": ROAD_LANE_TYPE, "traj_x": lane_nan_x, "traj_y": lane_nan_y},
+            {"type": ROAD_LANE_TYPE, "traj_x": [0.0, 10.0, 20.0], "traj_y": [2.0, 2.0, 2.0]},
+        ]
+        assert ego_crossed_lane_divider([(5.0, 1.0)], ego_width=2.0, entities=entities) is True
+        h_lane = _nearest_lane_heading(5.0, 0.5, [entities[0]])
+        assert h_lane is not None and h_lane == pytest.approx(0.0, abs=1e-12)
+
+    rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert len(rt_warns) == 0, f"Unexpected RuntimeWarnings: {[str(w.message) for w in rt_warns]}"
+
+    # Minor-5: Mixed-dtype compute_kinematic_features exact parity
+    rng = np.random.default_rng(77)
+    x64 = 1000.0 + np.cumsum(rng.normal(0.5, 0.2, size=(3, 4, 25)), axis=-1)
+    y64 = -500.0 + np.cumsum(rng.normal(0.1, 0.2, size=(3, 4, 25)), axis=-1)
+    h64 = np.linspace(-3.5, 3.5, 25)[None, None, :] + rng.normal(0.0, 0.1, size=(3, 4, 25))
+    for dt_xy, dt_h in [
+        (np.float32, np.float32),
+        (np.float32, np.float64),
+        (np.float64, np.float32),
+        (np.float64, np.float64),
+    ]:
+        xa, ya, ha = x64.astype(dt_xy), y64.astype(dt_xy), h64.astype(dt_h)
+        got_tuple = compute_kinematic_features(xa, ya, ha, seconds_per_step=0.1)
+        dpos = kinematic_features.central_diff(np.stack([xa, ya], axis=0), pad_value=np.nan)
+        exp_ls = np.linalg.norm(dpos, ord=2, axis=0) / 0.1
+        exp_la = kinematic_features.central_diff(exp_ls, pad_value=np.nan) / 0.1
+        exp_dhs = kinematic_features._wrap_angle(kinematic_features.central_diff(ha, pad_value=np.nan) * 2) / 2
+        exp_dh = exp_dhs / 0.1
+        exp_d2h = kinematic_features._wrap_angle(kinematic_features.central_diff(exp_dhs, pad_value=np.nan) * 2) / 2 / 0.01
+        for got_arr, exp_arr in zip(got_tuple, (exp_ls, exp_la, exp_dh, exp_d2h)):
+            np.testing.assert_allclose(got_arr, exp_arr, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+def test_drive_move_dynamics_negative_zero_signbit_preserved(tmp_path: Path):
+    """Minor-4: Zero-steering fast path preserves IEEE-754 -0.0f heading sign bit."""
+    import math
+
+    from pufferlib.ocean.drive.drive import Drive, save_map_binary
+
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    map_data = {
+        "metadata": {"sdc_track_index": 0, "tracks_to_predict": [{"track_index": 0}]},
+        "objects": [
+            {
+                "id": 1,
+                "type": "vehicle",
+                "position": [{"x": float(t), "y": 0.0, "z": 0.0} for t in range(10)],
+                "velocity": [{"x": 5.0, "y": 0.0, "z": 0.0} for _ in range(10)],
+                "heading": [-0.0] * 10,
+                "valid": [1] * 10,
+                "width": 2.0,
+                "length": 4.5,
+                "height": 1.6,
+                "goalPosition": {"x": 50.0, "y": 0.0, "z": 0.0},
+                "mark_as_expert": 0,
+            }
+        ],
+        "roads": [
+            {
+                "id": 100,
+                "type": "lane",
+                "map_element_id": 2,
+                "geometry": [{"x": float(x), "y": 0.0, "z": 0.0} for x in range(0, 60, 5)],
+                "exit_lanes": [],
+            }
+        ],
+    }
+    save_map_binary(map_data, str(split_dir / "map_000000.bin"), unique_map_id=0, trajectory_length=10)
+    env = Drive(
+        data_root=str(tmp_path),
+        split="testing",
+        num_maps=1,
+        map_id=0,
+        episode_length=10,
+        action_type="continuous",
+        dynamics_model="classic",
+    )
+    try:
+        env.reset(seed=0)
+        act = np.array([[0.0, -0.0]], dtype=np.float32)
+        env.step(act)
+        st = env.get_global_agent_state()
+        h_val = float(st["heading"][0])
+        assert h_val == 0.0
+        assert math.copysign(1.0, h_val) == -1.0, f"Expected -0.0 heading, got {h_val!r}"
+    finally:
+        env.close()
+
+
+
 
