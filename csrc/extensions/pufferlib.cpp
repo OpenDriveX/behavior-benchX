@@ -13,15 +13,18 @@
 #include <torch/all.h>
 #include <torch/library.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -40,18 +43,21 @@
 #if defined(__GNUC__) && !defined(__clang__)
 #define BBX_NO_FMA __attribute__((optimize("fp-contract=off")))
 #define BBX_TARGET_AVX512 __attribute__((target("avx512f"), optimize("fp-contract=off")))
+#define BBX_TARGET_AVX512_AVX2 __attribute__((target("avx512f,avx2"), optimize("fp-contract=off")))
 #define BBX_TARGET_AVX2 __attribute__((target("avx2"), optimize("fp-contract=off")))
 #define BBX_TARGET_AVX512_FMA __attribute__((target("avx512f,fma")))
 #define BBX_TARGET_AVX2_FMA __attribute__((target("avx2,fma")))
 #elif defined(__clang__)
 #define BBX_NO_FMA
 #define BBX_TARGET_AVX512 __attribute__((target("avx512f")))
+#define BBX_TARGET_AVX512_AVX2 __attribute__((target("avx512f,avx2")))
 #define BBX_TARGET_AVX2 __attribute__((target("avx2")))
 #define BBX_TARGET_AVX512_FMA __attribute__((target("avx512f,fma")))
 #define BBX_TARGET_AVX2_FMA __attribute__((target("avx2,fma")))
 #else
 #define BBX_NO_FMA
 #define BBX_TARGET_AVX512
+#define BBX_TARGET_AVX512_AVX2
 #define BBX_TARGET_AVX2
 #define BBX_TARGET_AVX512_FMA
 #define BBX_TARGET_AVX2_FMA
@@ -77,6 +83,24 @@ extern "C" {
 }
 
 namespace pufferlib {
+
+static inline bool bbx_cpu_has_avx2() {
+#if BBX_HAVE_X86_SIMD
+    static const bool has = (__builtin_cpu_supports("avx2") != 0);
+    return has;
+#else
+    return false;
+#endif
+}
+
+static inline bool bbx_cpu_has_avx512f_avx2() {
+#if BBX_HAVE_X86_SIMD
+    static const bool has = (__builtin_cpu_supports("avx512f") != 0 && __builtin_cpu_supports("avx2") != 0);
+    return has;
+#else
+    return false;
+#endif
+}
 
 void puff_advantage_row(float* values, float* rewards, float* terminations, float* truncations,
         float* importance, float* advantages, float gamma, float lambda,
@@ -221,31 +245,20 @@ std::tuple<torch::Tensor, torch::Tensor> interpolate_polylines_batch_cpu(
 
     const double two_pi = 2.0 * M_PI;
 
-    struct SegMeta {
-        int64_t road_idx;
-        int64_t pt_base;
-        int64_t h_base;
-        int64_t m;
-    };
-
-    std::vector<float> all_nx;
-    std::vector<float> all_ny;
-    std::vector<float> all_dy;
-    std::vector<float> all_dx;
-    std::vector<SegMeta> seg_metas;
-    const int64_t est_pts = std::max<int64_t>(px_c.numel() * 2, 1024);
-    all_nx.reserve(est_pts);
-    all_ny.reserve(est_pts);
-    all_dy.reserve(est_pts);
-    all_dx.reserve(est_pts);
-    seg_metas.reserve(num_roads * 2);
+    std::vector<float> kept_x;
+    std::vector<float> kept_y;
+    std::vector<float> kept_dy;
+    std::vector<float> kept_dx;
+    const int64_t est_kept = std::max<int64_t>(px_c.numel(), 1024);
+    kept_x.reserve(static_cast<size_t>(est_kept));
+    kept_y.reserve(static_cast<size_t>(est_kept));
+    kept_dy.reserve(static_cast<size_t>(est_kept));
+    kept_dx.reserve(static_cast<size_t>(est_kept));
 
     std::vector<float> seglen;
-    std::vector<float> headings;
     std::vector<int64_t> split_indices;
     std::vector<std::pair<int64_t, int64_t>> seg_ranges;
     std::vector<double> dist_along;
-    std::vector<double> new_dist;
 
     int64_t total_chunks = 0;
 
@@ -260,19 +273,19 @@ std::tuple<torch::Tensor, torch::Tensor> interpolate_polylines_batch_cpu(
         const float* py = py_all + r0;
         const int64_t n_seg = n_pts - 1;
 
-        seglen.resize(n_seg);
-        headings.resize(n_seg);
+        seglen.resize(static_cast<size_t>(n_seg));
         split_indices.clear();
         for (int64_t j = 0; j < n_seg; ++j) {
             const float dx = px[j + 1] - px[j];
             const float dy = py[j + 1] - py[j];
             const float sl = std::sqrt(dx * dx + dy * dy);
-            const float hd = std::atan2(dy, dx);
             seglen[j] = sl;
-            headings[j] = hd;
             bool split = (sl > 10.0f);
+            // Lazy atan2: only needed for the <1% of segments with 3.0 < sl <= 10.0
             if (!split && j > 0 && sl > 3.0f) {
-                const float dh_f = std::fabs(hd - headings[j - 1]);
+                const float hd_cur = std::atan2(dy, dx);
+                const float hd_prev = std::atan2(py[j] - py[j - 1], px[j] - px[j - 1]);
+                const float dh_f = std::fabs(hd_cur - hd_prev);
                 const double dh = std::min(static_cast<double>(dh_f), two_pi - static_cast<double>(dh_f));
                 if (dh > 0.1) {
                     split = true;
@@ -319,7 +332,7 @@ std::tuple<torch::Tensor, torch::Tensor> interpolate_polylines_batch_cpu(
                 continue;
             }
 
-            dist_along.resize(len);
+            dist_along.resize(static_cast<size_t>(len));
             dist_along[0] = 0.0;
             for (int64_t k = 1; k < len; ++k) {
                 dist_along[k] = dist_along[k - 1] + static_cast<double>(seglen[s0 + k - 1]);
@@ -334,32 +347,37 @@ std::tuple<torch::Tensor, torch::Tensor> interpolate_polylines_batch_cpu(
                         n_ar_d < static_cast<double>(std::numeric_limits<int64_t>::max() - 1),
                         "Interpolated polyline point count overflow: total_d=", total_d,
                         ", distance=", distance);
-            new_dist.clear();
             const int64_t n_ar = static_cast<int64_t>(n_ar_d);
-            new_dist.reserve(static_cast<size_t>(n_ar + 1));
-            for (int64_t k = 0; k < n_ar; ++k) {
-                const double v = static_cast<double>(k) * distance;
-                if (v < total_d) {
-                    new_dist.push_back(v);
-                }
+            // Exact count of k in [0, n_ar) with k * distance < total_d (monotonic in k)
+            int64_t n_strict = n_ar;
+            while (n_strict > 0 && !(static_cast<double>(n_strict - 1) * distance < total_d)) {
+                --n_strict;
             }
-            new_dist.push_back(total_d);
-
-            const int64_t m = static_cast<int64_t>(new_dist.size());
+            const int64_t m = n_strict + 1;
             if (m < 2) {
                 continue;
             }
 
-            const int64_t pt_base = static_cast<int64_t>(all_nx.size());
-            const int64_t h_base = static_cast<int64_t>(all_dy.size());
-            all_nx.resize(pt_base + m);
-            all_ny.resize(pt_base + m);
+            int64_t num_full = 0;
+            int64_t rem_start = 0;
+            if (m >= polyline_size + 1) {
+                num_full = (m - (polyline_size + 1)) / polyline_size + 1;
+                rem_start = num_full * polyline_size;
+            }
+            const int64_t rem_len = m - rem_start;
+            const int64_t seg_chunks = num_full + (rem_len >= 3 ? 1 : 0);
+            if (seg_chunks == 0) {
+                continue;
+            }
 
             int64_t j = 0;
-            for (int64_t t = 0; t < m; ++t) {
-                const double x = new_dist[t];
+            auto eval_pt = [&](int64_t t, float& ox, float& oy) {
+                const double x = (t == m - 1) ? total_d : (static_cast<double>(t) * distance);
                 while (j + 1 < len && dist_along[j + 1] <= x) {
                     ++j;
+                }
+                while (j > 0 && dist_along[j] > x) {
+                    --j;
                 }
                 double rx, ry;
                 if (j >= len - 1 || x == dist_along[len - 1]) {
@@ -387,30 +405,76 @@ std::tuple<torch::Tensor, torch::Tensor> interpolate_polylines_batch_cpu(
                         ry = sy * (x - x1) + fy1;
                     }
                 }
-                all_nx[pt_base + t] = static_cast<float>(rx);
-                all_ny[pt_base + t] = static_cast<float>(ry);
-            }
+                ox = static_cast<float>(rx);
+                oy = static_cast<float>(ry);
+            };
 
-            all_dy.resize(h_base + m - 1);
-            all_dx.resize(h_base + m - 1);
-            for (int64_t t = 0; t < m - 1; ++t) {
-                all_dy[h_base + t] = all_ny[pt_base + t + 1] - all_ny[pt_base + t];
-                all_dx[h_base + t] = all_nx[pt_base + t + 1] - all_nx[pt_base + t];
-            }
+            auto push_idx = [&](int64_t idx) {
+                float x0, y0, x1, y1;
+                if (idx < m - 1) {
+                    eval_pt(idx, x0, y0);
+                    eval_pt(idx + 1, x1, y1);
+                    kept_x.push_back(x0);
+                    kept_y.push_back(y0);
+                    kept_dy.push_back(y1 - y0);
+                    kept_dx.push_back(x1 - x0);
+                } else {
+                    eval_pt(m - 2, x0, y0);
+                    eval_pt(m - 1, x1, y1);
+                    kept_x.push_back(x1);
+                    kept_y.push_back(y1);
+                    kept_dy.push_back(y1 - y0);
+                    kept_dx.push_back(x1 - x0);
+                }
+            };
 
-            int64_t num_full = 0;
-            int64_t rem_start = 0;
-            if (m >= polyline_size + 1) {
-                num_full = (m - (polyline_size + 1)) / polyline_size + 1;
-                rem_start = num_full * polyline_size;
+            if (num_full > 0) {
+                const int64_t mid_off = polyline_size / 2;
+                const int64_t end_off = polyline_size;
+                // First chunk start point (b = 0)
+                float bx, by, b1x, b1y;
+                eval_pt(0, bx, by);
+                eval_pt(1, b1x, b1y);
+                float bdy = b1y - by;
+                float bdx = b1x - bx;
+                for (int64_t k = 0; k < num_full; ++k) {
+                    const int64_t b = k * polyline_size;
+                    // Pt 0 (reused from previous chunk's end point for k > 0!)
+                    kept_x.push_back(bx);
+                    kept_y.push_back(by);
+                    kept_dy.push_back(bdy);
+                    kept_dx.push_back(bdx);
+                    // Pt 1 (midpoint)
+                    push_idx(b + mid_off);
+                    // Pt 2 (endpoint, also seeds next chunk's start point when b + end_off < m - 1)
+                    const int64_t eidx = b + end_off;
+                    if (eidx < m - 1) {
+                        eval_pt(eidx, bx, by);
+                        eval_pt(eidx + 1, b1x, b1y);
+                        bdy = b1y - by;
+                        bdx = b1x - bx;
+                        kept_x.push_back(bx);
+                        kept_y.push_back(by);
+                        kept_dy.push_back(bdy);
+                        kept_dx.push_back(bdx);
+                    } else {
+                        push_idx(eidx);
+                    }
+                }
             }
-            const int64_t rem_len = m - rem_start;
-            const int64_t seg_chunks = num_full + (rem_len >= 3 ? 1 : 0);
-            if (seg_chunks > 0) {
-                seg_metas.push_back({r, pt_base, h_base, m});
-                road_chunks += seg_chunks;
-                total_chunks += seg_chunks;
+            if (rem_len >= 3) {
+                if (num_full > 0 && rem_start < m - 1) {
+                    // rem_start == last full chunk's endpoint; already evaluated if we wanted,
+                    // or call push_idx cleanly (rem_len >= 3 happens at most once per road).
+                    push_idx(rem_start);
+                } else {
+                    push_idx(rem_start);
+                }
+                push_idx(rem_start + (rem_len - 1) / 2);
+                push_idx(rem_start + rem_len - 1);
             }
+            road_chunks += seg_chunks;
+            total_chunks += seg_chunks;
         }
         counts_ptr[r] = road_chunks;
     }
@@ -419,49 +483,21 @@ std::tuple<torch::Tensor, torch::Tensor> interpolate_polylines_batch_cpu(
         return {torch::empty({0, 3, 3}, torch::TensorOptions().dtype(torch::kFloat32)), chunk_counts};
     }
 
-    // Compute ALL headings in ONE vectorized at::atan2 call for bit-exact parity with torch.atan2
-    auto dy_t = torch::from_blob(all_dy.data(), {static_cast<int64_t>(all_dy.size())}, torch::kFloat32);
-    auto dx_t = torch::from_blob(all_dx.data(), {static_cast<int64_t>(all_dx.size())}, torch::kFloat32);
+    // Compute headings ONLY for the 3*total_chunks kept points in ONE vectorized at::atan2 call
+    const int64_t total_kept = total_chunks * 3;
+    auto dy_t = torch::from_blob(kept_dy.data(), {total_kept}, torch::kFloat32);
+    auto dx_t = torch::from_blob(kept_dx.data(), {total_kept}, torch::kFloat32);
     auto h_t = at::atan2(dy_t, dx_t);
     const float* h_ptr = h_t.data_ptr<float>();
 
     auto out = torch::empty({total_chunks, 3, 3}, torch::TensorOptions().dtype(torch::kFloat32));
     float* out_ptr = out.data_ptr<float>();
-    int64_t out_c = 0;
-
-    auto write_pt = [&](int64_t dst_slot, int64_t pt_base, int64_t h_base, int64_t m, int64_t idx) {
-        float* dst = out_ptr + dst_slot * 3;
-        dst[0] = all_nx[pt_base + idx];
-        dst[1] = all_ny[pt_base + idx];
-        dst[2] = h_ptr[h_base + (idx < m - 1 ? idx : m - 2)];
-    };
-
-    for (const auto& sm : seg_metas) {
-        const int64_t m = sm.m;
-        int64_t rem_start = 0;
-        if (m >= polyline_size + 1) {
-            const int64_t num_full = (m - (polyline_size + 1)) / polyline_size + 1;
-            const int64_t mid_off = polyline_size / 2;
-            const int64_t end_off = polyline_size;
-            for (int64_t k = 0; k < num_full; ++k) {
-                const int64_t b = k * polyline_size;
-                write_pt(out_c * 3 + 0, sm.pt_base, sm.h_base, m, b);
-                write_pt(out_c * 3 + 1, sm.pt_base, sm.h_base, m, b + mid_off);
-                write_pt(out_c * 3 + 2, sm.pt_base, sm.h_base, m, b + end_off);
-                ++out_c;
-            }
-            rem_start = num_full * polyline_size;
-        }
-        const int64_t rem_len = m - rem_start;
-        if (rem_len >= 3) {
-            const int64_t i0 = rem_start;
-            const int64_t i1 = rem_start + (rem_len - 1) / 2;
-            const int64_t i2 = rem_start + rem_len - 1;
-            write_pt(out_c * 3 + 0, sm.pt_base, sm.h_base, m, i0);
-            write_pt(out_c * 3 + 1, sm.pt_base, sm.h_base, m, i1);
-            write_pt(out_c * 3 + 2, sm.pt_base, sm.h_base, m, i2);
-            ++out_c;
-        }
+    const float* kx_p = kept_x.data();
+    const float* ky_p = kept_y.data();
+    for (int64_t i = 0; i < total_kept; ++i) {
+        out_ptr[i * 3 + 0] = kx_p[i];
+        out_ptr[i * 3 + 1] = ky_p[i];
+        out_ptr[i * 3 + 2] = h_ptr[i];
     }
 
     return {out, chunk_counts};
@@ -530,15 +566,31 @@ struct MapKdNode {
 
 struct MapKdTree {
     int64_t K = 0;
+    int64_t handle = 0;
+    bool zero_pt0 = false;
     Hash128 hash = {0, 0};
     std::vector<MapKdNode> nodes;
     std::vector<double> pts;    // [K * 6] ordered by leaf
-    std::vector<double> sq;     // [K]
+    std::vector<double> sq;     // [K + 8] padded for 8-wide AVX-512 loads
+    std::vector<double> px0, py0, px1, py1, px2, py2; // [K + 8] leaf-ordered SoA
+    std::vector<double> orig_px1, orig_py1, orig_px2, orig_py2, orig_sq; // [K] original-order for O(1) seeding
     std::vector<int64_t> orig;  // [K] original codebook index
 };
 
 static std::mutex g_map_kd_mutex;
 static std::vector<std::shared_ptr<const MapKdTree>> g_map_kd_cache;
+static int64_t g_map_kd_next_handle = 1;
+
+static std::shared_ptr<const MapKdTree> get_map_kd_by_handle(int64_t handle, int64_t K) {
+    if (handle <= 0) return nullptr;
+    std::lock_guard<std::mutex> lk(g_map_kd_mutex);
+    for (const auto& entry : g_map_kd_cache) {
+        if (entry->handle == handle && entry->K == K) {
+            return entry;
+        }
+    }
+    return nullptr;
+}
 
 static std::shared_ptr<const MapKdTree> get_or_build_map_kd(
         const double* s_ptr, const double* sq_ptr, int64_t K) {
@@ -556,12 +608,37 @@ static std::shared_ptr<const MapKdTree> get_or_build_map_kd(
     auto tree = std::make_shared<MapKdTree>();
     tree->K = K;
     tree->hash = h;
+    bool all_zero_pt0 = true;
+    for (int64_t k = 0; k < K; ++k) {
+        if (s_ptr[k * 6 + 0] != 0.0 || s_ptr[k * 6 + 1] != 0.0) {
+            all_zero_pt0 = false;
+            break;
+        }
+    }
+    tree->zero_pt0 = all_zero_pt0;
+
     std::vector<int64_t> perm(static_cast<size_t>(K));
     std::iota(perm.begin(), perm.end(), 0);
     tree->nodes.reserve(static_cast<size_t>(K) / 4 + 16);
     tree->pts.resize(static_cast<size_t>(K) * 6);
-    tree->sq.resize(static_cast<size_t>(K));
+    const size_t K_pad = static_cast<size_t>(K) + 8;
+    tree->sq.assign(K_pad, std::numeric_limits<double>::infinity());
+    tree->px0.assign(K_pad, 0.0); tree->py0.assign(K_pad, 0.0);
+    tree->px1.assign(K_pad, 0.0); tree->py1.assign(K_pad, 0.0);
+    tree->px2.assign(K_pad, 0.0); tree->py2.assign(K_pad, 0.0);
+    tree->orig_px1.resize(static_cast<size_t>(K));
+    tree->orig_py1.resize(static_cast<size_t>(K));
+    tree->orig_px2.resize(static_cast<size_t>(K));
+    tree->orig_py2.resize(static_cast<size_t>(K));
+    tree->orig_sq.resize(static_cast<size_t>(K));
     tree->orig.resize(static_cast<size_t>(K));
+    for (int64_t k = 0; k < K; ++k) {
+        tree->orig_px1[k] = s_ptr[k * 6 + 2];
+        tree->orig_py1[k] = s_ptr[k * 6 + 3];
+        tree->orig_px2[k] = s_ptr[k * 6 + 4];
+        tree->orig_py2[k] = s_ptr[k * 6 + 5];
+        tree->orig_sq[k] = sq_ptr[k];
+    }
 
     constexpr int64_t LEAF_MAX = 8;
     auto build = [&](auto& self, int64_t lo, int64_t hi) -> int32_t {
@@ -614,7 +691,11 @@ static std::shared_ptr<const MapKdTree> get_or_build_map_kd(
         const int64_t ok = perm[i];
         tree->orig[i] = ok;
         tree->sq[i] = sq_ptr[ok];
-        std::memcpy(tree->pts.data() + i * 6, s_ptr + ok * 6, 6 * sizeof(double));
+        const double* src = s_ptr + ok * 6;
+        tree->px0[i] = src[0]; tree->py0[i] = src[1];
+        tree->px1[i] = src[2]; tree->py1[i] = src[3];
+        tree->px2[i] = src[4]; tree->py2[i] = src[5];
+        std::memcpy(tree->pts.data() + i * 6, src, 6 * sizeof(double));
     }
 
     {
@@ -624,12 +705,27 @@ static std::shared_ptr<const MapKdTree> get_or_build_map_kd(
                 return entry;
             }
         }
+        tree->handle = g_map_kd_next_handle++;
         if (g_map_kd_cache.size() >= 8) {
             g_map_kd_cache.erase(g_map_kd_cache.begin());
         }
         g_map_kd_cache.push_back(tree);
     }
     return tree;
+}
+
+int64_t prepare_map_codebook_cpu(torch::Tensor sample_flat_f64, torch::Tensor sample_sq_f64) {
+    TORCH_CHECK(sample_flat_f64.device().is_cpu() && sample_sq_f64.device().is_cpu(),
+                "prepare_map_codebook_cpu expects CPU tensors");
+    auto sf = sample_flat_f64.contiguous();
+    auto ssq = sample_sq_f64.contiguous();
+    TORCH_CHECK(sf.scalar_type() == torch::kFloat64 && ssq.scalar_type() == torch::kFloat64,
+                "prepare_map_codebook_cpu expects float64 tensors");
+    TORCH_CHECK(sf.dim() == 2 && sf.size(1) == 6 && ssq.dim() == 1 && ssq.size(0) == sf.size(0),
+                "prepare_map_codebook_cpu shape mismatch");
+    const int64_t K = sf.size(0);
+    TORCH_CHECK(K > 0, "sample_flat_f64 must be non-empty");
+    return get_or_build_map_kd(sf.data_ptr<double>(), ssq.data_ptr<double>(), K)->handle;
 }
 
 static inline double map_box_dist_sq(const double t[6], const MapKdNode& nd) {
@@ -643,66 +739,397 @@ static inline double map_box_dist_sq(const double t[6], const MapKdNode& nd) {
     return d2;
 }
 
-BBX_NO_FMA void match_map_tokens_kd_kernel(
-        const double* __restrict__ t_ptr,
+static inline double map_box_dist_sq_4d(double t2, double t3, double t4, double t5, const MapKdNode& nd) {
+    double v2 = 0.0, v3 = 0.0, v4 = 0.0, v5 = 0.0;
+    if (t2 < nd.bmin[2]) v2 = nd.bmin[2] - t2; else if (t2 > nd.bmax[2]) v2 = t2 - nd.bmax[2];
+    if (t3 < nd.bmin[3]) v3 = nd.bmin[3] - t3; else if (t3 > nd.bmax[3]) v3 = t3 - nd.bmax[3];
+    if (t4 < nd.bmin[4]) v4 = nd.bmin[4] - t4; else if (t4 > nd.bmax[4]) v4 = t4 - nd.bmax[4];
+    if (t5 < nd.bmin[5]) v5 = nd.bmin[5] - t5; else if (t5 > nd.bmax[5]) v5 = t5 - nd.bmax[5];
+    return v2 * v2 + v3 * v3 + v4 * v4 + v5 * v5;
+}
+
+#if BBX_HAVE_X86_SIMD
+BBX_TARGET_AVX2 static inline double map_box_dist_sq_4d_avx2(
+        __m256d vt, __m256d vzero, const MapKdNode& nd) {
+    const __m256d bmin = _mm256_loadu_pd(nd.bmin + 2);
+    const __m256d bmax = _mm256_loadu_pd(nd.bmax + 2);
+    const __m256d v = _mm256_max_pd(vzero, _mm256_max_pd(_mm256_sub_pd(bmin, vt), _mm256_sub_pd(vt, bmax)));
+    const __m256d v2 = _mm256_mul_pd(v, v);
+    // Horizontal sum of 4 doubles without FMA
+    const __m128d lo = _mm256_castpd256_pd128(v2);
+    const __m128d hi = _mm256_extractf128_pd(v2, 1);
+    const __m128d s2 = _mm_add_pd(lo, hi);
+    return _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
+}
+
+BBX_TARGET_AVX512_AVX2 static inline int64_t match_map_query_4d_avx512(
+        double t2, double t3, double t4, double t5, const MapKdTree& tree, int64_t seed_k) {
+    const MapKdNode* nodes = tree.nodes.data();
+    const double* px1 = tree.px1.data(); const double* py1 = tree.py1.data();
+    const double* px2 = tree.px2.data(); const double* py2 = tree.py2.data();
+    const double* sq = tree.sq.data();
+    const int64_t* orig = tree.orig.data();
+
+    const double t_norm_sq = ((t2 * t2 + t3 * t3) + t4 * t4) + t5 * t5;
+    const double margin = 1e-10 * (1.0 + t_norm_sq);
+
+    const __m256d vt4d = _mm256_setr_pd(t2, t3, t4, t5);
+    const __m256d vzero = _mm256_setzero_pd();
+    const __m512d vt2 = _mm512_set1_pd(t2), vt3 = _mm512_set1_pd(t3);
+    const __m512d vt4 = _mm512_set1_pd(t4), vt5 = _mm512_set1_pd(t5);
+    const __m512d vtwo = _mm512_set1_pd(2.0);
+
+    double best_score = std::numeric_limits<double>::infinity();
+    double best_d2 = std::numeric_limits<double>::infinity();
+    int64_t best_k = 0;
+    if (seed_k >= 0 && seed_k < tree.K) {
+        const double sdot = ((t2 * tree.orig_px1[seed_k] + t3 * tree.orig_py1[seed_k])
+                           + t4 * tree.orig_px2[seed_k]) + t5 * tree.orig_py2[seed_k];
+        best_score = tree.orig_sq[seed_k] - 2.0 * sdot;
+        best_d2 = t_norm_sq + best_score;
+        best_k = seed_k;
+    }
+    __m512d vbest = _mm512_set1_pd(best_score);
+
+    struct StackItem { int32_t nid; double dist_sq; };
+    StackItem stack[64];
+    int sp = 0;
+    stack[sp++] = {0, 0.0};
+    while (sp > 0) {
+        const StackItem cur = stack[--sp];
+        if (cur.dist_sq > best_d2 + margin) continue;
+        const MapKdNode& nd = nodes[cur.nid];
+        if (nd.left < 0) {
+            const int32_t start = nd.right;
+            const int32_t end = start + nd.count;
+            for (int32_t i = start; i < end; i += 8) {
+                const int32_t rem = end - i;
+                const uint32_t valid_mask = (rem >= 8) ? 0xFFu : ((1u << rem) - 1u);
+                const __m512d p2 = _mm512_mul_pd(vt2, _mm512_loadu_pd(px1 + i));
+                const __m512d p3 = _mm512_mul_pd(vt3, _mm512_loadu_pd(py1 + i));
+                const __m512d p4 = _mm512_mul_pd(vt4, _mm512_loadu_pd(px2 + i));
+                const __m512d p5 = _mm512_mul_pd(vt5, _mm512_loadu_pd(py2 + i));
+                const __m512d dot = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(p2, p3), p4), p5);
+                const __m512d score = _mm512_sub_pd(_mm512_loadu_pd(sq + i), _mm512_mul_pd(vtwo, dot));
+                uint32_t mask = static_cast<uint32_t>(_mm512_cmp_pd_mask(score, vbest, _CMP_LE_OQ)) & valid_mask;
+                if (mask != 0) {
+                    alignas(64) double sc_a[8];
+                    _mm512_store_pd(sc_a, score);
+                    while (mask != 0) {
+                        const int lane = __builtin_ctz(mask);
+                        mask &= mask - 1u;
+                        const double sc = sc_a[lane];
+                        const int64_t ok = orig[i + lane];
+                        if (sc < best_score || (sc == best_score && ok < best_k)) {
+                            best_score = sc;
+                            best_k = ok;
+                            best_d2 = t_norm_sq + sc;
+                            vbest = _mm512_set1_pd(best_score);
+                        }
+                    }
+                }
+            }
+        } else {
+            const double dl = map_box_dist_sq_4d_avx2(vt4d, vzero, nodes[nd.left]);
+            const double dr = map_box_dist_sq_4d_avx2(vt4d, vzero, nodes[nd.right]);
+            const double thresh = best_d2 + margin;
+            if (dl <= dr) {
+                if (dr <= thresh) stack[sp++] = {nd.right, dr};
+                if (dl <= thresh) stack[sp++] = {nd.left, dl};
+            } else {
+                if (dl <= thresh) stack[sp++] = {nd.left, dl};
+                if (dr <= thresh) stack[sp++] = {nd.right, dr};
+            }
+        }
+    }
+    return best_k;
+}
+
+BBX_TARGET_AVX512_AVX2 static void match_map_local_loop_avx512(
+        const float* __restrict__ ch_p,
+        const float* __restrict__ cos_p,
+        const float* __restrict__ sin_p,
         int64_t M,
+        int64_t stride_c,
         const MapKdTree& tree,
-        int64_t* __restrict__ out_ptr) {
+        int64_t* __restrict__ out_p) {
+    int64_t prev_k = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        const float* base = ch_p + m * 3 * stride_c;
+        const float x0 = base[0], y0 = base[1];
+        const float dx1 = base[stride_c + 0] - x0;
+        const float dy1 = base[stride_c + 1] - y0;
+        const float dx2 = base[2 * stride_c + 0] - x0;
+        const float dy2 = base[2 * stride_c + 1] - y0;
+        const float c = cos_p[m];
+        const float s = sin_p[m];
+        const double t2 = static_cast<double>(dx1 * c + dy1 * s);
+        const double t3 = static_cast<double>((-dx1) * s + dy1 * c);
+        const double t4 = static_cast<double>(dx2 * c + dy2 * s);
+        const double t5 = static_cast<double>((-dx2) * s + dy2 * c);
+        prev_k = match_map_query_4d_avx512(t2, t3, t4, t5, tree, prev_k);
+        out_p[m] = prev_k;
+    }
+}
+
+BBX_TARGET_AVX2 static inline int64_t match_map_query_4d_avx2(
+        double t2, double t3, double t4, double t5, const MapKdTree& tree, int64_t seed_k) {
+    const MapKdNode* nodes = tree.nodes.data();
+    const double* px1 = tree.px1.data(); const double* py1 = tree.py1.data();
+    const double* px2 = tree.px2.data(); const double* py2 = tree.py2.data();
+    const double* sq = tree.sq.data();
+    const int64_t* orig = tree.orig.data();
+
+    const double t_norm_sq = ((t2 * t2 + t3 * t3) + t4 * t4) + t5 * t5;
+    const double margin = 1e-10 * (1.0 + t_norm_sq);
+
+    const __m256d vt4d = _mm256_setr_pd(t2, t3, t4, t5);
+    const __m256d vzero = _mm256_setzero_pd();
+    const __m256d vt2 = _mm256_set1_pd(t2), vt3 = _mm256_set1_pd(t3);
+    const __m256d vt4 = _mm256_set1_pd(t4), vt5 = _mm256_set1_pd(t5);
+    const __m256d vtwo = _mm256_set1_pd(2.0);
+
+    double best_score = std::numeric_limits<double>::infinity();
+    double best_d2 = std::numeric_limits<double>::infinity();
+    int64_t best_k = 0;
+    if (seed_k >= 0 && seed_k < tree.K) {
+        const double sdot = ((t2 * tree.orig_px1[seed_k] + t3 * tree.orig_py1[seed_k])
+                           + t4 * tree.orig_px2[seed_k]) + t5 * tree.orig_py2[seed_k];
+        best_score = tree.orig_sq[seed_k] - 2.0 * sdot;
+        best_d2 = t_norm_sq + best_score;
+        best_k = seed_k;
+    }
+    __m256d vbest = _mm256_set1_pd(best_score);
+
+    struct StackItem { int32_t nid; double dist_sq; };
+    StackItem stack[64];
+    int sp = 0;
+    stack[sp++] = {0, 0.0};
+    while (sp > 0) {
+        const StackItem cur = stack[--sp];
+        if (cur.dist_sq > best_d2 + margin) continue;
+        const MapKdNode& nd = nodes[cur.nid];
+        if (nd.left < 0) {
+            const int32_t start = nd.right;
+            const int32_t end = start + nd.count;
+            for (int32_t i = start; i < end; i += 4) {
+                const int32_t rem = end - i;
+                const int valid_mask = (rem >= 4) ? 0xF : ((1 << rem) - 1);
+                const __m256d p2 = _mm256_mul_pd(vt2, _mm256_loadu_pd(px1 + i));
+                const __m256d p3 = _mm256_mul_pd(vt3, _mm256_loadu_pd(py1 + i));
+                const __m256d p4 = _mm256_mul_pd(vt4, _mm256_loadu_pd(px2 + i));
+                const __m256d p5 = _mm256_mul_pd(vt5, _mm256_loadu_pd(py2 + i));
+                const __m256d dot = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(p2, p3), p4), p5);
+                const __m256d score = _mm256_sub_pd(_mm256_loadu_pd(sq + i), _mm256_mul_pd(vtwo, dot));
+                int mask = _mm256_movemask_pd(_mm256_cmp_pd(score, vbest, _CMP_LE_OQ)) & valid_mask;
+                if (mask != 0) {
+                    alignas(32) double sc_a[4];
+                    _mm256_store_pd(sc_a, score);
+                    while (mask != 0) {
+                        const int lane = __builtin_ctz(static_cast<unsigned int>(mask));
+                        mask &= mask - 1;
+                        const double sc = sc_a[lane];
+                        const int64_t ok = orig[i + lane];
+                        if (sc < best_score || (sc == best_score && ok < best_k)) {
+                            best_score = sc;
+                            best_k = ok;
+                            best_d2 = t_norm_sq + sc;
+                            vbest = _mm256_set1_pd(best_score);
+                        }
+                    }
+                }
+            }
+        } else {
+            const double dl = map_box_dist_sq_4d_avx2(vt4d, vzero, nodes[nd.left]);
+            const double dr = map_box_dist_sq_4d_avx2(vt4d, vzero, nodes[nd.right]);
+            const double thresh = best_d2 + margin;
+            if (dl <= dr) {
+                if (dr <= thresh) stack[sp++] = {nd.right, dr};
+                if (dl <= thresh) stack[sp++] = {nd.left, dl};
+            } else {
+                if (dl <= thresh) stack[sp++] = {nd.left, dl};
+                if (dr <= thresh) stack[sp++] = {nd.right, dr};
+            }
+        }
+    }
+    return best_k;
+}
+
+BBX_TARGET_AVX2 static void match_map_local_loop_avx2(
+        const float* __restrict__ ch_p,
+        const float* __restrict__ cos_p,
+        const float* __restrict__ sin_p,
+        int64_t M,
+        int64_t stride_c,
+        const MapKdTree& tree,
+        int64_t* __restrict__ out_p) {
+    int64_t prev_k = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        const float* base = ch_p + m * 3 * stride_c;
+        const float x0 = base[0], y0 = base[1];
+        const float dx1 = base[stride_c + 0] - x0;
+        const float dy1 = base[stride_c + 1] - y0;
+        const float dx2 = base[2 * stride_c + 0] - x0;
+        const float dy2 = base[2 * stride_c + 1] - y0;
+        const float c = cos_p[m];
+        const float s = sin_p[m];
+        const double t2 = static_cast<double>(dx1 * c + dy1 * s);
+        const double t3 = static_cast<double>((-dx1) * s + dy1 * c);
+        const double t4 = static_cast<double>(dx2 * c + dy2 * s);
+        const double t5 = static_cast<double>((-dx2) * s + dy2 * c);
+        prev_k = match_map_query_4d_avx2(t2, t3, t4, t5, tree, prev_k);
+        out_p[m] = prev_k;
+    }
+}
+#endif
+
+BBX_NO_FMA static inline int64_t match_map_query_6d_scalar(const double tr[6], const MapKdTree& tree) {
     const MapKdNode* nodes = tree.nodes.data();
     const double* pts = tree.pts.data();
     const double* sq = tree.sq.data();
     const int64_t* orig = tree.orig.data();
 
+    const double t0 = tr[0], t1 = tr[1], t2 = tr[2], t3 = tr[3], t4 = tr[4], t5 = tr[5];
+    const double t_norm_sq = t0 * t0 + t1 * t1 + t2 * t2 + t3 * t3 + t4 * t4 + t5 * t5;
+    const double margin = 1e-10 * (1.0 + t_norm_sq);
+
+    double best_score = std::numeric_limits<double>::infinity();
+    double best_d2 = std::numeric_limits<double>::infinity();
+    int64_t best_k = 0;
+
     struct StackItem { int32_t nid; double dist_sq; };
     StackItem stack[64];
-
-    for (int64_t m = 0; m < M; ++m) {
-        const double* tr = t_ptr + m * 6;
-        const double t0 = tr[0], t1 = tr[1], t2 = tr[2], t3 = tr[3], t4 = tr[4], t5 = tr[5];
-        const double t_norm_sq = t0 * t0 + t1 * t1 + t2 * t2 + t3 * t3 + t4 * t4 + t5 * t5;
-        const double margin = 1e-10 * (1.0 + t_norm_sq);
-
-        double best_score = std::numeric_limits<double>::infinity();
-        double best_d2 = std::numeric_limits<double>::infinity();
-        int64_t best_k = 0;
-
-        int sp = 0;
-        stack[sp++] = {0, 0.0};
-        while (sp > 0) {
-            const StackItem cur = stack[--sp];
-            if (cur.dist_sq > best_d2 + margin) {
-                continue;
+    int sp = 0;
+    stack[sp++] = {0, 0.0};
+    while (sp > 0) {
+        const StackItem cur = stack[--sp];
+        if (cur.dist_sq > best_d2 + margin) continue;
+        const MapKdNode& nd = nodes[cur.nid];
+        if (nd.left < 0) {
+            const int32_t start = nd.right;
+            const int32_t end = start + nd.count;
+            for (int32_t i = start; i < end; ++i) {
+                const double* sr = pts + i * 6;
+                const double dot = t0 * sr[0] + t1 * sr[1] + t2 * sr[2] + t3 * sr[3] + t4 * sr[4] + t5 * sr[5];
+                const double score = sq[i] - 2.0 * dot;
+                const int64_t ok = orig[i];
+                if (score < best_score || (score == best_score && ok < best_k)) {
+                    best_score = score;
+                    best_k = ok;
+                    best_d2 = t_norm_sq + score;
+                }
             }
-            const MapKdNode& nd = nodes[cur.nid];
-            if (nd.left < 0) {
-                const int32_t start = nd.right;
-                const int32_t end = start + nd.count;
-                for (int32_t i = start; i < end; ++i) {
-                    const double* sr = pts + i * 6;
-                    const double dot = t0 * sr[0] + t1 * sr[1] + t2 * sr[2] + t3 * sr[3] + t4 * sr[4] + t5 * sr[5];
-                    const double score = sq[i] - 2.0 * dot;
-                    const int64_t ok = orig[i];
-                    if (score < best_score || (score == best_score && ok < best_k)) {
-                        best_score = score;
-                        best_k = ok;
-                        best_d2 = t_norm_sq + score;
-                    }
-                }
+        } else {
+            const double dl = map_box_dist_sq(tr, nodes[nd.left]);
+            const double dr = map_box_dist_sq(tr, nodes[nd.right]);
+            if (dl <= dr) {
+                if (dr <= best_d2 + margin) stack[sp++] = {nd.right, dr};
+                if (dl <= best_d2 + margin) stack[sp++] = {nd.left, dl};
             } else {
-                const double dl = map_box_dist_sq(tr, nodes[nd.left]);
-                const double dr = map_box_dist_sq(tr, nodes[nd.right]);
-                // Visit closer child first so best_d2 shrinks immediately
-                if (dl <= dr) {
-                    if (dr <= best_d2 + margin) stack[sp++] = {nd.right, dr};
-                    if (dl <= best_d2 + margin) stack[sp++] = {nd.left, dl};
-                } else {
-                    if (dl <= best_d2 + margin) stack[sp++] = {nd.left, dl};
-                    if (dr <= best_d2 + margin) stack[sp++] = {nd.right, dr};
-                }
+                if (dl <= best_d2 + margin) stack[sp++] = {nd.left, dl};
+                if (dr <= best_d2 + margin) stack[sp++] = {nd.right, dr};
             }
         }
-        out_ptr[m] = best_k;
     }
+    return best_k;
+}
+
+BBX_NO_FMA void match_map_tokens_kd_kernel(
+        const double* __restrict__ t_ptr,
+        int64_t M,
+        const MapKdTree& tree,
+        int64_t* __restrict__ out_ptr) {
+    const bool use_avx512 = tree.zero_pt0 && bbx_cpu_has_avx512f_avx2();
+    const bool use_avx2 = tree.zero_pt0 && bbx_cpu_has_avx2();
+    int64_t prev_k = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        const double* tr = t_ptr + m * 6;
+#if BBX_HAVE_X86_SIMD
+        if (tr[0] == 0.0 && tr[1] == 0.0) {
+            if (use_avx512) {
+                prev_k = match_map_query_4d_avx512(tr[2], tr[3], tr[4], tr[5], tree, prev_k);
+                out_ptr[m] = prev_k;
+                continue;
+            }
+            if (use_avx2) {
+                prev_k = match_map_query_4d_avx2(tr[2], tr[3], tr[4], tr[5], tree, prev_k);
+                out_ptr[m] = prev_k;
+                continue;
+            }
+        }
+#else
+        (void)use_avx512;
+        (void)use_avx2;
+#endif
+        prev_k = match_map_query_6d_scalar(tr, tree);
+        out_ptr[m] = prev_k;
+    }
+}
+
+BBX_NO_FMA torch::Tensor match_map_tokens_local_cpu(
+        torch::Tensor chunks_f32,
+        torch::Tensor cos_f32,
+        torch::Tensor sin_f32,
+        torch::Tensor sample_flat_f64,
+        torch::Tensor sample_sq_f64,
+        int64_t cb_handle) {
+    TORCH_CHECK(chunks_f32.device().is_cpu() && cos_f32.device().is_cpu() && sin_f32.device().is_cpu() &&
+                sample_flat_f64.device().is_cpu() && sample_sq_f64.device().is_cpu(),
+                "match_map_tokens_local_cpu expects CPU tensors");
+    auto ch = chunks_f32.contiguous();
+    auto cc = cos_f32.contiguous();
+    auto sc = sin_f32.contiguous();
+    auto sf = sample_flat_f64.contiguous();
+    auto ssq = sample_sq_f64.contiguous();
+    TORCH_CHECK(ch.dim() == 3 && ch.size(1) == 3 && ch.size(2) >= 2 && ch.scalar_type() == torch::kFloat32,
+                "chunks_f32 must have shape (M, 3, >=2) float32");
+    const int64_t M = ch.size(0);
+    const int64_t stride_c = ch.size(2);
+    const int64_t K = sf.size(0);
+    auto out = torch::empty({M}, torch::TensorOptions().dtype(torch::kInt64));
+    if (M == 0) return out;
+
+    auto tree = get_map_kd_by_handle(cb_handle, K);
+    if (!tree) {
+        tree = get_or_build_map_kd(sf.data_ptr<double>(), ssq.data_ptr<double>(), K);
+    }
+
+    const float* ch_p = ch.data_ptr<float>();
+    const float* cos_p = cc.data_ptr<float>();
+    const float* sin_p = sc.data_ptr<float>();
+    int64_t* out_p = out.data_ptr<int64_t>();
+    const bool use_avx512 = tree->zero_pt0 && bbx_cpu_has_avx512f_avx2();
+    const bool use_avx2 = tree->zero_pt0 && bbx_cpu_has_avx2();
+#if BBX_HAVE_X86_SIMD
+    if (use_avx512) {
+        match_map_local_loop_avx512(ch_p, cos_p, sin_p, M, stride_c, *tree, out_p);
+        return out;
+    }
+    if (use_avx2) {
+        match_map_local_loop_avx2(ch_p, cos_p, sin_p, M, stride_c, *tree, out_p);
+        return out;
+    }
+#else
+    (void)use_avx512;
+    (void)use_avx2;
+#endif
+    for (int64_t m = 0; m < M; ++m) {
+        const float* base = ch_p + m * 3 * stride_c;
+        const float x0 = base[0], y0 = base[1];
+        const float dx1 = base[stride_c + 0] - x0;
+        const float dy1 = base[stride_c + 1] - y0;
+        const float dx2 = base[2 * stride_c + 0] - x0;
+        const float dy2 = base[2 * stride_c + 1] - y0;
+        const float c = cos_p[m];
+        const float s = sin_p[m];
+        const double t2 = static_cast<double>(dx1 * c + dy1 * s);
+        const double t3 = static_cast<double>((-dx1) * s + dy1 * c);
+        const double t4 = static_cast<double>(dx2 * c + dy2 * s);
+        const double t5 = static_cast<double>((-dx2) * s + dy2 * c);
+        const double tr[6] = {0.0, 0.0, t2, t3, t4, t5};
+        out_p[m] = match_map_query_6d_scalar(tr, *tree);
+    }
+    return out;
 }
 
 torch::Tensor match_map_tokens_cpu(
@@ -772,7 +1199,7 @@ torch::Tensor match_map_tokens_cpu(
 //   evaluates exact double 4-corner L2 on the <1% of passing lanes (100% bit-exact).
 // ============================================================================
 struct MotionKdNode {
-    double cx0, cy0, cx1, cy1;
+    double min_x, max_x, min_y, max_y;
     int32_t left;   // >= 0: left child; -1: leaf
     int32_t right;  // >= 0: right child; for leaf: start index
     int32_t count;  // for leaf: number of points
@@ -783,12 +1210,16 @@ struct MotionKdTree {
     int64_t K_pad = 0;
     int64_t handle = 0;
     double max_abs_coord = 0.0;
+    double min_L_sq = std::numeric_limits<double>::infinity();
+    double max_L_sq = 0.0;
+    double min_W_sq = std::numeric_limits<double>::infinity();
+    double max_W_sq = 0.0;
     Hash128 hash = {0, 0};
     std::vector<MotionKdNode> nodes;
     std::vector<double> cb_raw;   // [K * 8] immutable original-order snapshot
-    std::vector<double> cb_ord;   // [K * 8] leaf-ordered
-    std::vector<double> csx;      // [K]
-    std::vector<double> csy;      // [K]
+    std::vector<double> cb_ord;   // [K * 8] leaf-ordered corners
+    std::vector<double> csx;      // [K] leaf-ordered sum_x
+    std::vector<double> csy;      // [K] leaf-ordered sum_y
     std::vector<int64_t> orig;    // [K]
     // Original-order SoA padded to multiple of 16 for SIMD bailout scan
     std::vector<double> soa_x0, soa_y0, soa_x1, soa_y1;
@@ -805,7 +1236,7 @@ static std::shared_ptr<const MotionKdTree> get_motion_kd_by_handle(int64_t handl
     if (handle <= 0) return nullptr;
     std::lock_guard<std::mutex> lk(g_motion_kd_mutex);
     for (const auto& entry : g_motion_kd_cache) {
-        if (entry->handle == handle && entry->K == K) {
+        if (entry->handle == handle && (K < 0 || entry->K == K)) {
             return entry;
         }
     }
@@ -852,12 +1283,24 @@ static std::shared_ptr<const MotionKdTree> get_or_build_motion_kd(
     tree->soa_x3_f.assign(static_cast<size_t>(K_pad), kPadCoordF);
     tree->soa_y3_f.assign(static_cast<size_t>(K_pad), kPadCoordF);
     double max_abs = 0.0;
+    double min_L_sq = std::numeric_limits<double>::infinity();
+    double max_L_sq = 0.0;
+    double min_W_sq = std::numeric_limits<double>::infinity();
+    double max_W_sq = 0.0;
     for (int64_t k = 0; k < K; ++k) {
         const double* c = cb_ptr + k * 8;
         for (int j = 0; j < 8; ++j) {
             const double a = std::fabs(c[j]);
             if (a > max_abs || !std::isfinite(a)) max_abs = std::isfinite(a) ? a : 1e30;
         }
+        const double lx = c[0] - c[6], ly = c[1] - c[7];
+        const double wx = c[0] - c[2], wy = c[1] - c[3];
+        const double l2 = lx * lx + ly * ly;
+        const double w2 = wx * wx + wy * wy;
+        if (l2 < min_L_sq) min_L_sq = l2;
+        if (l2 > max_L_sq) max_L_sq = l2;
+        if (w2 < min_W_sq) min_W_sq = w2;
+        if (w2 > max_W_sq) max_W_sq = w2;
         tree->soa_x0[k] = c[0]; tree->soa_y0[k] = c[1];
         tree->soa_x1[k] = c[2]; tree->soa_y1[k] = c[3];
         tree->soa_x2[k] = c[4]; tree->soa_y2[k] = c[5];
@@ -868,6 +1311,10 @@ static std::shared_ptr<const MotionKdTree> get_or_build_motion_kd(
         tree->soa_x3_f[k] = static_cast<float>(c[6]); tree->soa_y3_f[k] = static_cast<float>(c[7]);
     }
     tree->max_abs_coord = max_abs;
+    tree->min_L_sq = min_L_sq;
+    tree->max_L_sq = max_L_sq;
+    tree->min_W_sq = min_W_sq;
+    tree->max_W_sq = max_W_sq;
 
     std::vector<int64_t> perm(static_cast<size_t>(K));
     std::iota(perm.begin(), perm.end(), 0);
@@ -881,34 +1328,36 @@ static std::shared_ptr<const MotionKdTree> get_or_build_motion_kd(
     auto build = [&](auto& self, int64_t lo, int64_t hi) -> int32_t {
         const int32_t nid = static_cast<int32_t>(tree->nodes.size());
         tree->nodes.emplace_back();
-        double cx0 = cbs_ptr[perm[lo] * 2], cx1 = cx0;
-        double cy0 = cbs_ptr[perm[lo] * 2 + 1], cy1 = cy0;
+        double min_x = cbs_ptr[perm[lo] * 2 + 0], max_x = min_x;
+        double min_y = cbs_ptr[perm[lo] * 2 + 1], max_y = min_y;
         for (int64_t i = lo + 1; i < hi; ++i) {
-            const double px = cbs_ptr[perm[i] * 2];
-            const double py = cbs_ptr[perm[i] * 2 + 1];
-            if (px < cx0) cx0 = px;
-            if (px > cx1) cx1 = px;
-            if (py < cy0) cy0 = py;
-            if (py > cy1) cy1 = py;
+            const double x = cbs_ptr[perm[i] * 2 + 0];
+            const double y = cbs_ptr[perm[i] * 2 + 1];
+            if (x < min_x) min_x = x;
+            if (x > max_x) max_x = x;
+            if (y < min_y) min_y = y;
+            if (y > max_y) max_y = y;
         }
-        const double sx = cx1 - cx0;
-        const double sy = cy1 - cy0;
-        if (hi - lo <= LEAF_MAX || (sx == 0.0 && sy == 0.0)) {
+        const double sp_x = max_x - min_x;
+        const double sp_y = max_y - min_y;
+        if (hi - lo <= LEAF_MAX || (sp_x == 0.0 && sp_y == 0.0)) {
             MotionKdNode& nd = tree->nodes[nid];
-            nd.cx0 = cx0; nd.cy0 = cy0; nd.cx1 = cx1; nd.cy1 = cy1;
+            nd.min_x = min_x; nd.max_x = max_x;
+            nd.min_y = min_y; nd.max_y = max_y;
             nd.left = -1;
             nd.right = static_cast<int32_t>(lo);
             nd.count = static_cast<int32_t>(hi - lo);
             return nid;
         }
-        const int axis = (sx >= sy) ? 0 : 1;
+        const int axis = (sp_x >= sp_y) ? 0 : 1;
         const int64_t mid = lo + (hi - lo) / 2;
         std::nth_element(perm.begin() + lo, perm.begin() + mid, perm.begin() + hi,
             [&](int64_t a, int64_t b) { return cbs_ptr[a * 2 + axis] < cbs_ptr[b * 2 + axis]; });
         const int32_t lc = self(self, lo, mid);
         const int32_t rc = self(self, mid, hi);
         MotionKdNode& nd = tree->nodes[nid];
-        nd.cx0 = cx0; nd.cy0 = cy0; nd.cx1 = cx1; nd.cy1 = cy1;
+        nd.min_x = min_x; nd.max_x = max_x;
+        nd.min_y = min_y; nd.max_y = max_y;
         nd.left = lc;
         nd.right = rc;
         nd.count = 0;
@@ -919,7 +1368,7 @@ static std::shared_ptr<const MotionKdTree> get_or_build_motion_kd(
     for (int64_t i = 0; i < K; ++i) {
         const int64_t ok = perm[i];
         tree->orig[i] = ok;
-        tree->csx[i] = cbs_ptr[ok * 2];
+        tree->csx[i] = cbs_ptr[ok * 2 + 0];
         tree->csy[i] = cbs_ptr[ok * 2 + 1];
         std::memcpy(tree->cb_ord.data() + i * 8, cb_ptr + ok * 8, 8 * sizeof(double));
     }
@@ -960,10 +1409,10 @@ int64_t prepare_motion_codebook_cpu(torch::Tensor cb, torch::Tensor cb_sum) {
 
 static inline double motion_box_dist_sq(double qsx, double qsy, const MotionKdNode& nd) {
     double dx = 0.0, dy = 0.0;
-    if (qsx < nd.cx0) dx = nd.cx0 - qsx;
-    else if (qsx > nd.cx1) dx = qsx - nd.cx1;
-    if (qsy < nd.cy0) dy = nd.cy0 - qsy;
-    else if (qsy > nd.cy1) dy = qsy - nd.cy1;
+    if (qsx < nd.min_x) dx = nd.min_x - qsx;
+    else if (qsx > nd.max_x) dx = qsx - nd.max_x;
+    if (qsy < nd.min_y) dy = nd.min_y - qsy;
+    else if (qsy > nd.max_y) dy = qsy - nd.max_y;
     return dx * dx + dy * dy;
 }
 
@@ -998,6 +1447,56 @@ BBX_NO_FMA static int64_t motion_scan_scalar(
 }
 
 #if BBX_HAVE_X86_SIMD
+BBX_TARGET_AVX512_FMA static float motion_scan_pass1_avx512_fma(
+        float qx0, float qy0, float qx1, float qy1,
+        float qx2, float qy2, float qx3, float qy3,
+        const MotionKdTree& tree, float* __restrict__ d_buf) {
+    const int64_t K = tree.K;
+    const float* x0f = tree.soa_x0_f.data(); const float* y0f = tree.soa_y0_f.data();
+    const float* x1f = tree.soa_x1_f.data(); const float* y1f = tree.soa_y1_f.data();
+    const float* x2f = tree.soa_x2_f.data(); const float* y2f = tree.soa_y2_f.data();
+    const float* x3f = tree.soa_x3_f.data(); const float* y3f = tree.soa_y3_f.data();
+    const __m512 vqx0 = _mm512_set1_ps(qx0), vqy0 = _mm512_set1_ps(qy0);
+    const __m512 vqx1 = _mm512_set1_ps(qx1), vqy1 = _mm512_set1_ps(qy1);
+    const __m512 vqx2 = _mm512_set1_ps(qx2), vqy2 = _mm512_set1_ps(qy2);
+    const __m512 vqx3 = _mm512_set1_ps(qx3), vqy3 = _mm512_set1_ps(qy3);
+    const __m512 vmin_s = _mm512_set1_ps(1e-30f);
+    const __m512 v1p5 = _mm512_set1_ps(1.5f);
+    const __m512 v0p5 = _mm512_set1_ps(0.5f);
+    __m512 vmin = _mm512_set1_ps(std::numeric_limits<float>::infinity());
+    for (int64_t k = 0; k < K; k += 16) {
+        const __m512 dx0 = _mm512_sub_ps(vqx0, _mm512_loadu_ps(x0f + k));
+        const __m512 dy0 = _mm512_sub_ps(vqy0, _mm512_loadu_ps(y0f + k));
+        const __m512 dx1 = _mm512_sub_ps(vqx1, _mm512_loadu_ps(x1f + k));
+        const __m512 dy1 = _mm512_sub_ps(vqy1, _mm512_loadu_ps(y1f + k));
+        const __m512 dx2 = _mm512_sub_ps(vqx2, _mm512_loadu_ps(x2f + k));
+        const __m512 dy2 = _mm512_sub_ps(vqy2, _mm512_loadu_ps(y2f + k));
+        const __m512 dx3 = _mm512_sub_ps(vqx3, _mm512_loadu_ps(x3f + k));
+        const __m512 dy3 = _mm512_sub_ps(vqy3, _mm512_loadu_ps(y3f + k));
+
+        const __m512 s0 = _mm512_max_ps(_mm512_fmadd_ps(dx0, dx0, _mm512_mul_ps(dy0, dy0)), vmin_s);
+        const __m512 s1 = _mm512_max_ps(_mm512_fmadd_ps(dx1, dx1, _mm512_mul_ps(dy1, dy1)), vmin_s);
+        const __m512 s2 = _mm512_max_ps(_mm512_fmadd_ps(dx2, dx2, _mm512_mul_ps(dy2, dy2)), vmin_s);
+        const __m512 s3 = _mm512_max_ps(_mm512_fmadd_ps(dx3, dx3, _mm512_mul_ps(dy3, dy3)), vmin_s);
+
+        const __m512 r0 = _mm512_rsqrt14_ps(s0);
+        const __m512 r1 = _mm512_rsqrt14_ps(s1);
+        const __m512 r2 = _mm512_rsqrt14_ps(s2);
+        const __m512 r3 = _mm512_rsqrt14_ps(s3);
+        const __m512 y0 = _mm512_mul_ps(r0, _mm512_fnmadd_ps(_mm512_mul_ps(v0p5, s0), _mm512_mul_ps(r0, r0), v1p5));
+        const __m512 y1 = _mm512_mul_ps(r1, _mm512_fnmadd_ps(_mm512_mul_ps(v0p5, s1), _mm512_mul_ps(r1, r1), v1p5));
+        const __m512 y2 = _mm512_mul_ps(r2, _mm512_fnmadd_ps(_mm512_mul_ps(v0p5, s2), _mm512_mul_ps(r2, r2), v1p5));
+        const __m512 y3 = _mm512_mul_ps(r3, _mm512_fnmadd_ps(_mm512_mul_ps(v0p5, s3), _mm512_mul_ps(r3, r3), v1p5));
+
+        const __m512 d_f32 = _mm512_add_ps(
+            _mm512_fmadd_ps(s0, y0, _mm512_mul_ps(s1, y1)),
+            _mm512_fmadd_ps(s2, y2, _mm512_mul_ps(s3, y3)));
+        _mm512_storeu_ps(d_buf + k, d_f32);
+        vmin = _mm512_min_ps(vmin, d_f32);
+    }
+    return _mm512_reduce_min_ps(vmin);
+}
+
 BBX_TARGET_AVX512 static int64_t motion_scan_avx512(
         double qx0, double qy0, double qx1, double qy1,
         double qx2, double qy2, double qx3, double qy3,
@@ -1013,51 +1512,75 @@ BBX_TARGET_AVX512 static int64_t motion_scan_avx512(
         std::max(std::max(std::fabs(qx2), std::fabs(qy2)), std::max(std::fabs(qx3), std::fabs(qy3))))
         : std::numeric_limits<double>::infinity();
     if (q_finite && qmax < 1e4 && tree.max_abs_coord < 1e4 && K > 0) {
-        if (!std::isfinite(best_d)) {
-            best_d = motion_exact_dist_k(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree, 0);
-            best_k = 0;
-        }
         const double coord_scale = (qmax > tree.max_abs_coord) ? qmax : tree.max_abs_coord;
-        // Upper bound on 4-corner float32 input+sub rounding is 8*sqrt(2)*2^-23*M (~1.35e-6*M);
-        // scale additive margin generously (>20x worst-case ULP error) so no true minimum is pruned.
-        const double abs_eps = 3.2e-5 * coord_scale + 1e-3;
-        const float* x0f = tree.soa_x0_f.data(); const float* y0f = tree.soa_y0_f.data();
-        const float* x1f = tree.soa_x1_f.data(); const float* y1f = tree.soa_y1_f.data();
-        const float* x2f = tree.soa_x2_f.data(); const float* y2f = tree.soa_y2_f.data();
-        const float* x3f = tree.soa_x3_f.data(); const float* y3f = tree.soa_y3_f.data();
-        const __m512 vqx0 = _mm512_set1_ps(static_cast<float>(qx0));
-        const __m512 vqy0 = _mm512_set1_ps(static_cast<float>(qy0));
-        const __m512 vqx1 = _mm512_set1_ps(static_cast<float>(qx1));
-        const __m512 vqy1 = _mm512_set1_ps(static_cast<float>(qy1));
-        const __m512 vqx2 = _mm512_set1_ps(static_cast<float>(qx2));
-        const __m512 vqy2 = _mm512_set1_ps(static_cast<float>(qy2));
-        const __m512 vqx3 = _mm512_set1_ps(static_cast<float>(qx3));
-        const __m512 vqy3 = _mm512_set1_ps(static_cast<float>(qy3));
-        const __m512 vmin_s = _mm512_set1_ps(1e-30f);
-        __m512 vthresh = _mm512_set1_ps(static_cast<float>(best_d * 1.002 + abs_eps));
+        alignas(64) float stack_buf[4096];
+        std::vector<float> heap_buf;
+        float* d_buf = stack_buf;
+        if (tree.K_pad > 4096) {
+            heap_buf.resize(static_cast<size_t>(tree.K_pad));
+            d_buf = heap_buf.data();
+        }
+        static const bool has_fma = (__builtin_cpu_supports("fma") != 0);
+        double min_f32 = 0.0;
+        if (has_fma) {
+            min_f32 = static_cast<double>(motion_scan_pass1_avx512_fma(
+                static_cast<float>(qx0), static_cast<float>(qy0),
+                static_cast<float>(qx1), static_cast<float>(qy1),
+                static_cast<float>(qx2), static_cast<float>(qy2),
+                static_cast<float>(qx3), static_cast<float>(qy3), tree, d_buf));
+        } else {
+            const float* x0f = tree.soa_x0_f.data(); const float* y0f = tree.soa_y0_f.data();
+            const float* x1f = tree.soa_x1_f.data(); const float* y1f = tree.soa_y1_f.data();
+            const float* x2f = tree.soa_x2_f.data(); const float* y2f = tree.soa_y2_f.data();
+            const float* x3f = tree.soa_x3_f.data(); const float* y3f = tree.soa_y3_f.data();
+            const __m512 vqx0 = _mm512_set1_ps(static_cast<float>(qx0));
+            const __m512 vqy0 = _mm512_set1_ps(static_cast<float>(qy0));
+            const __m512 vqx1 = _mm512_set1_ps(static_cast<float>(qx1));
+            const __m512 vqy1 = _mm512_set1_ps(static_cast<float>(qy1));
+            const __m512 vqx2 = _mm512_set1_ps(static_cast<float>(qx2));
+            const __m512 vqy2 = _mm512_set1_ps(static_cast<float>(qy2));
+            const __m512 vqx3 = _mm512_set1_ps(static_cast<float>(qx3));
+            const __m512 vqy3 = _mm512_set1_ps(static_cast<float>(qy3));
+            const __m512 vmin_s = _mm512_set1_ps(1e-30f);
+            const __m512 v1p5 = _mm512_set1_ps(1.5f);
+            const __m512 v0p5 = _mm512_set1_ps(0.5f);
+            __m512 vmin = _mm512_set1_ps(std::numeric_limits<float>::infinity());
+            for (int64_t k = 0; k < K; k += 16) {
+                const __m512 dx0 = _mm512_sub_ps(vqx0, _mm512_loadu_ps(x0f + k));
+                const __m512 dy0 = _mm512_sub_ps(vqy0, _mm512_loadu_ps(y0f + k));
+                const __m512 dx1 = _mm512_sub_ps(vqx1, _mm512_loadu_ps(x1f + k));
+                const __m512 dy1 = _mm512_sub_ps(vqy1, _mm512_loadu_ps(y1f + k));
+                const __m512 dx2 = _mm512_sub_ps(vqx2, _mm512_loadu_ps(x2f + k));
+                const __m512 dy2 = _mm512_sub_ps(vqy2, _mm512_loadu_ps(y2f + k));
+                const __m512 dx3 = _mm512_sub_ps(vqx3, _mm512_loadu_ps(x3f + k));
+                const __m512 dy3 = _mm512_sub_ps(vqy3, _mm512_loadu_ps(y3f + k));
 
+                const __m512 s0 = _mm512_max_ps(_mm512_add_ps(_mm512_mul_ps(dx0, dx0), _mm512_mul_ps(dy0, dy0)), vmin_s);
+                const __m512 s1 = _mm512_max_ps(_mm512_add_ps(_mm512_mul_ps(dx1, dx1), _mm512_mul_ps(dy1, dy1)), vmin_s);
+                const __m512 s2 = _mm512_max_ps(_mm512_add_ps(_mm512_mul_ps(dx2, dx2), _mm512_mul_ps(dy2, dy2)), vmin_s);
+                const __m512 s3 = _mm512_max_ps(_mm512_add_ps(_mm512_mul_ps(dx3, dx3), _mm512_mul_ps(dy3, dy3)), vmin_s);
+
+                const __m512 r0 = _mm512_rsqrt14_ps(s0);
+                const __m512 r1 = _mm512_rsqrt14_ps(s1);
+                const __m512 r2 = _mm512_rsqrt14_ps(s2);
+                const __m512 r3 = _mm512_rsqrt14_ps(s3);
+                const __m512 y0 = _mm512_mul_ps(r0, _mm512_sub_ps(v1p5, _mm512_mul_ps(_mm512_mul_ps(v0p5, s0), _mm512_mul_ps(r0, r0))));
+                const __m512 y1 = _mm512_mul_ps(r1, _mm512_sub_ps(v1p5, _mm512_mul_ps(_mm512_mul_ps(v0p5, s1), _mm512_mul_ps(r1, r1))));
+                const __m512 y2 = _mm512_mul_ps(r2, _mm512_sub_ps(v1p5, _mm512_mul_ps(_mm512_mul_ps(v0p5, s2), _mm512_mul_ps(r2, r2))));
+                const __m512 y3 = _mm512_mul_ps(r3, _mm512_sub_ps(v1p5, _mm512_mul_ps(_mm512_mul_ps(v0p5, s3), _mm512_mul_ps(r3, r3))));
+
+                const __m512 d_f32 = _mm512_add_ps(
+                    _mm512_add_ps(_mm512_mul_ps(s0, y0), _mm512_mul_ps(s1, y1)),
+                    _mm512_add_ps(_mm512_mul_ps(s2, y2), _mm512_mul_ps(s3, y3)));
+                _mm512_storeu_ps(d_buf + k, d_f32);
+                vmin = _mm512_min_ps(vmin, d_f32);
+            }
+            min_f32 = static_cast<double>(_mm512_reduce_min_ps(vmin));
+        }
+        const double eps = 3.2e-5 * coord_scale + 1.6e-5 * min_f32 + 2e-5;
+        const __m512 vthresh = _mm512_set1_ps(static_cast<float>(min_f32 + eps));
         for (int64_t k = 0; k < K; k += 16) {
-            const __m512 dx0 = _mm512_sub_ps(vqx0, _mm512_loadu_ps(x0f + k));
-            const __m512 dy0 = _mm512_sub_ps(vqy0, _mm512_loadu_ps(y0f + k));
-            const __m512 dx1 = _mm512_sub_ps(vqx1, _mm512_loadu_ps(x1f + k));
-            const __m512 dy1 = _mm512_sub_ps(vqy1, _mm512_loadu_ps(y1f + k));
-            const __m512 dx2 = _mm512_sub_ps(vqx2, _mm512_loadu_ps(x2f + k));
-            const __m512 dy2 = _mm512_sub_ps(vqy2, _mm512_loadu_ps(y2f + k));
-            const __m512 dx3 = _mm512_sub_ps(vqx3, _mm512_loadu_ps(x3f + k));
-            const __m512 dy3 = _mm512_sub_ps(vqy3, _mm512_loadu_ps(y3f + k));
-
-            const __m512 s0 = _mm512_max_ps(_mm512_add_ps(_mm512_mul_ps(dx0, dx0), _mm512_mul_ps(dy0, dy0)), vmin_s);
-            const __m512 s1 = _mm512_max_ps(_mm512_add_ps(_mm512_mul_ps(dx1, dx1), _mm512_mul_ps(dy1, dy1)), vmin_s);
-            const __m512 s2 = _mm512_max_ps(_mm512_add_ps(_mm512_mul_ps(dx2, dx2), _mm512_mul_ps(dy2, dy2)), vmin_s);
-            const __m512 s3 = _mm512_max_ps(_mm512_add_ps(_mm512_mul_ps(dx3, dx3), _mm512_mul_ps(dy3, dy3)), vmin_s);
-
-            const __m512 d0 = _mm512_mul_ps(s0, _mm512_rsqrt14_ps(s0));
-            const __m512 d1 = _mm512_mul_ps(s1, _mm512_rsqrt14_ps(s1));
-            const __m512 d2 = _mm512_mul_ps(s2, _mm512_rsqrt14_ps(s2));
-            const __m512 d3 = _mm512_mul_ps(s3, _mm512_rsqrt14_ps(s3));
-
-            const __m512 d_apx = _mm512_add_ps(_mm512_add_ps(d0, d1), _mm512_add_ps(d2, d3));
-            __mmask16 m = _mm512_cmp_ps_mask(d_apx, vthresh, _CMP_NGT_UQ);
+            __mmask16 m = _mm512_cmp_ps_mask(_mm512_loadu_ps(d_buf + k), vthresh, _CMP_NGT_UQ);
             while (m != 0) {
                 const int j = __builtin_ctz(static_cast<unsigned int>(m));
                 m = static_cast<__mmask16>(m & (m - 1));
@@ -1067,7 +1590,6 @@ BBX_TARGET_AVX512 static int64_t motion_scan_avx512(
                 if (d < best_d || (d == best_d && idx < best_k)) {
                     best_d = d;
                     best_k = idx;
-                    vthresh = _mm512_set1_ps(static_cast<float>(best_d * 1.002 + abs_eps));
                 }
             }
         }
@@ -1134,12 +1656,7 @@ BBX_TARGET_AVX2 static int64_t motion_scan_avx2(
         std::max(std::max(std::fabs(qx2), std::fabs(qy2)), std::max(std::fabs(qx3), std::fabs(qy3))))
         : std::numeric_limits<double>::infinity();
     if (q_finite && qmax < 1e4 && tree.max_abs_coord < 1e4 && K > 0) {
-        if (!std::isfinite(best_d)) {
-            best_d = motion_exact_dist_k(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree, 0);
-            best_k = 0;
-        }
         const double coord_scale = (qmax > tree.max_abs_coord) ? qmax : tree.max_abs_coord;
-        const double abs_eps = 3.2e-5 * coord_scale + 1e-3;
         const float* x0f = tree.soa_x0_f.data(); const float* y0f = tree.soa_y0_f.data();
         const float* x1f = tree.soa_x1_f.data(); const float* y1f = tree.soa_y1_f.data();
         const float* x2f = tree.soa_x2_f.data(); const float* y2f = tree.soa_y2_f.data();
@@ -1153,8 +1670,17 @@ BBX_TARGET_AVX2 static int64_t motion_scan_avx2(
         const __m256 vqx3 = _mm256_set1_ps(static_cast<float>(qx3));
         const __m256 vqy3 = _mm256_set1_ps(static_cast<float>(qy3));
         const __m256 vmin_s = _mm256_set1_ps(1e-30f);
-        __m256 vthresh = _mm256_set1_ps(static_cast<float>(best_d * 1.004 + abs_eps));
+        const __m256 v1p5 = _mm256_set1_ps(1.5f);
+        const __m256 v0p5 = _mm256_set1_ps(0.5f);
 
+        alignas(32) float stack_buf[4096];
+        std::vector<float> heap_buf;
+        float* d_buf = stack_buf;
+        if (tree.K_pad > 4096) {
+            heap_buf.resize(static_cast<size_t>(tree.K_pad));
+            d_buf = heap_buf.data();
+        }
+        __m256 vmin = _mm256_set1_ps(std::numeric_limits<float>::infinity());
         for (int64_t k = 0; k < K; k += 8) {
             const __m256 dx0 = _mm256_sub_ps(vqx0, _mm256_loadu_ps(x0f + k));
             const __m256 dy0 = _mm256_sub_ps(vqy0, _mm256_loadu_ps(y0f + k));
@@ -1170,13 +1696,29 @@ BBX_TARGET_AVX2 static int64_t motion_scan_avx2(
             const __m256 s2 = _mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(dx2, dx2), _mm256_mul_ps(dy2, dy2)), vmin_s);
             const __m256 s3 = _mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(dx3, dx3), _mm256_mul_ps(dy3, dy3)), vmin_s);
 
-            const __m256 d0 = _mm256_mul_ps(s0, _mm256_rsqrt_ps(s0));
-            const __m256 d1 = _mm256_mul_ps(s1, _mm256_rsqrt_ps(s1));
-            const __m256 d2 = _mm256_mul_ps(s2, _mm256_rsqrt_ps(s2));
-            const __m256 d3 = _mm256_mul_ps(s3, _mm256_rsqrt_ps(s3));
+            const __m256 r0 = _mm256_rsqrt_ps(s0);
+            const __m256 r1 = _mm256_rsqrt_ps(s1);
+            const __m256 r2 = _mm256_rsqrt_ps(s2);
+            const __m256 r3 = _mm256_rsqrt_ps(s3);
+            const __m256 y0 = _mm256_mul_ps(r0, _mm256_sub_ps(v1p5, _mm256_mul_ps(_mm256_mul_ps(v0p5, s0), _mm256_mul_ps(r0, r0))));
+            const __m256 y1 = _mm256_mul_ps(r1, _mm256_sub_ps(v1p5, _mm256_mul_ps(_mm256_mul_ps(v0p5, s1), _mm256_mul_ps(r1, r1))));
+            const __m256 y2 = _mm256_mul_ps(r2, _mm256_sub_ps(v1p5, _mm256_mul_ps(_mm256_mul_ps(v0p5, s2), _mm256_mul_ps(r2, r2))));
+            const __m256 y3 = _mm256_mul_ps(r3, _mm256_sub_ps(v1p5, _mm256_mul_ps(_mm256_mul_ps(v0p5, s3), _mm256_mul_ps(r3, r3))));
 
-            const __m256 d_apx = _mm256_add_ps(_mm256_add_ps(d0, d1), _mm256_add_ps(d2, d3));
-            int mask = _mm256_movemask_ps(_mm256_cmp_ps(d_apx, vthresh, _CMP_NGT_UQ));
+            const __m256 d_f32 = _mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(s0, y0), _mm256_mul_ps(s1, y1)),
+                _mm256_add_ps(_mm256_mul_ps(s2, y2), _mm256_mul_ps(s3, y3)));
+            _mm256_storeu_ps(d_buf + k, d_f32);
+            vmin = _mm256_min_ps(vmin, d_f32);
+        }
+        const __m128 m128 = _mm_min_ps(_mm256_castps256_ps128(vmin), _mm256_extractf128_ps(vmin, 1));
+        const __m128 m64 = _mm_min_ps(m128, _mm_movehl_ps(m128, m128));
+        const __m128 m32 = _mm_min_ss(m64, _mm_shuffle_ps(m64, m64, 1));
+        const double min_f32 = static_cast<double>(_mm_cvtss_f32(m32));
+        const double eps = 3.2e-5 * coord_scale + 1.6e-5 * min_f32 + 2e-5;
+        const __m256 vthresh = _mm256_set1_ps(static_cast<float>(min_f32 + eps));
+        for (int64_t k = 0; k < K; k += 8) {
+            int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(d_buf + k), vthresh, _CMP_NGT_UQ));
             while (mask != 0) {
                 const int j = __builtin_ctz(static_cast<unsigned int>(mask));
                 mask &= mask - 1;
@@ -1186,7 +1728,6 @@ BBX_TARGET_AVX2 static int64_t motion_scan_avx2(
                 if (d < best_d || (d == best_d && idx < best_k)) {
                     best_d = d;
                     best_k = idx;
-                    vthresh = _mm256_set1_ps(static_cast<float>(best_d * 1.004 + abs_eps));
                 }
             }
         }
@@ -1264,8 +1805,16 @@ static int64_t motion_scan_dispatch(
 BBX_NO_FMA static inline int64_t match_single_motion_query(
         double qx0, double qy0, double qx1, double qy1,
         double qx2, double qy2, double qx3, double qy3,
-        const MotionKdTree& tree) {
-    if (tree.K <= 32) {
+        const MotionKdTree& tree, int64_t seed_k = -1) {
+    // Mismatched-box fast path (e.g. 4.8x2.0 query against 1.0x1.0 ped or 2.0x1.0 cyc codebook):
+    // skip spatial tree completely and jump straight into 2-pass SIMD scan.
+    const double qLx = qx0 - qx3, qLy = qy0 - qy3;
+    const double qWx = qx0 - qx1, qWy = qy0 - qy1;
+    const double qL_sq = qLx * qLx + qLy * qLy;
+    const double qW_sq = qWx * qWx + qWy * qWy;
+    if (tree.K <= 32 ||
+        qL_sq < tree.min_L_sq * 0.85 || qL_sq > tree.max_L_sq * 1.15 ||
+        qW_sq < tree.min_W_sq * 0.85 || qW_sq > tree.max_W_sq * 1.15) {
         return motion_scan_dispatch(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree);
     }
     const MotionKdNode* nodes = tree.nodes.data();
@@ -1280,6 +1829,12 @@ BBX_NO_FMA static inline int64_t match_single_motion_query(
     double best_d = std::numeric_limits<double>::infinity();
     double thresh_sq = std::numeric_limits<double>::infinity();
     int64_t best_k = 0;
+    if (seed_k >= 0 && seed_k < tree.K) {
+        best_d = motion_exact_dist_k(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree, seed_k);
+        best_k = seed_k;
+        const double t = best_d + 1e-6;
+        thresh_sq = t * t;
+    }
 
     struct StackItem { int32_t nid; double dist_sq; };
     StackItem stack[64];
@@ -1295,7 +1850,6 @@ BBX_NO_FMA static inline int64_t match_single_motion_query(
         if (nd.left < 0) {
             ++leaves_visited;
             if (leaves_visited > 10) {
-                // Mismatched-box / adversarial fallback: seed tight best_d into exact rsqrt-filtered SIMD scan
                 return motion_scan_dispatch(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree, best_d, best_k);
             }
             const int32_t start = nd.right;
@@ -1504,7 +2058,8 @@ BBX_NO_FMA void match_tokens_step_update_cpu(
         const double qx2 = dx2 * ct + dy2 * st, qy2 = -dx2 * st + dy2 * ct;
         const double qx3 = dx3 * ct + dy3 * st, qy3 = -dx3 * st + dy3 * ct;
 
-        const int64_t k = match_single_motion_query(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, *tree);
+        const int64_t seed_k = (step_idx > 0) ? tidx_ptr[n * num_tokens + step_idx - 1] : -1;
+        const int64_t k = match_single_motion_query(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, *tree, seed_k);
         tidx_ptr[n * num_tokens + step_idx] = k;
 
         const double* ck = snap_cb_ptr + k * 8;
@@ -1523,6 +2078,119 @@ BBX_NO_FMA void match_tokens_step_update_cpu(
             ppos_ptr[n * 2 + 0] = static_cast<float>(((mw_x[0] + mw_x[1]) + (mw_x[2] + mw_x[3])) / 4.0);
             ppos_ptr[n * 2 + 1] = static_cast<float>(((mw_y[0] + mw_y[1]) + (mw_y[2] + mw_y[3])) / 4.0);
             phead_ptr[n] = static_cast<float>(std::atan2(mw_y[0] - mw_y[3], mw_x[0] - mw_x[3]));
+        }
+    }
+}
+
+BBX_NO_FMA void match_tokens_multi_type_step_update_cpu(
+        torch::Tensor cur_x,
+        torch::Tensor cur_y,
+        torch::Tensor cos_cur,
+        torch::Tensor sin_cur,
+        torch::Tensor prev_pos,
+        torch::Tensor prev_heading,
+        torch::Tensor cos_f32,
+        torch::Tensor sin_f32,
+        torch::Tensor valid_prev,
+        torch::Tensor agent_types,
+        int64_t handle_veh,
+        int64_t handle_ped,
+        int64_t handle_cyc,
+        torch::Tensor token_indices,
+        torch::Tensor token_pos,
+        torch::Tensor token_heading,
+        int64_t step_idx) {
+    TORCH_CHECK(cur_x.device().is_cpu() && agent_types.device().is_cpu(),
+                "match_tokens_multi_type_step_update_cpu expects CPU tensors");
+    const int64_t N = cur_x.size(0);
+    if (N == 0) return;
+    const int64_t num_tokens = token_indices.size(1);
+    TORCH_CHECK(step_idx >= 0 && step_idx < num_tokens, "step_idx out of range");
+
+    std::shared_ptr<const MotionKdTree> trees[3] = {
+        get_motion_kd_by_handle(handle_veh, -1),
+        get_motion_kd_by_handle(handle_ped, -1),
+        get_motion_kd_by_handle(handle_cyc, -1),
+    };
+    TORCH_CHECK(trees[0] && trees[1] && trees[2],
+                "match_tokens_multi_type_step_update_cpu requires prepared handles for veh/ped/cyc");
+
+    const float* curx_ptr = cur_x.data_ptr<float>();
+    const float* cury_ptr = cur_y.data_ptr<float>();
+    const float* cosc_ptr = cos_cur.data_ptr<float>();
+    const float* sinc_ptr = sin_cur.data_ptr<float>();
+    float* ppos_ptr = prev_pos.data_ptr<float>();
+    float* phead_ptr = prev_heading.data_ptr<float>();
+    const float* cos_ptr = cos_f32.data_ptr<float>();
+    const float* sin_ptr = sin_f32.data_ptr<float>();
+    const bool* vp_ptr = valid_prev.data_ptr<bool>();
+    const int64_t* at_ptr = agent_types.data_ptr<int64_t>();
+    int64_t* tidx_ptr = token_indices.data_ptr<int64_t>();
+    float* tpos_ptr = token_pos.data_ptr<float>();
+    float* thead_ptr = token_heading.data_ptr<float>();
+
+    constexpr float hl = 2.4f;
+    constexpr float hw = 1.0f;
+
+    for (int64_t n = 0; n < N; ++n) {
+        const int64_t ty = at_ptr[n];
+        if (ty < 0 || ty > 2) continue;
+        const MotionKdTree& tree = *trees[ty];
+
+        // Exact float32 NEP-50 corner coordinates matching NumPy 2.x (cur_x + 2.4*cos_cur - 1.0*sin_cur)
+        // before widening to float64 for local frame rotation
+        const float cx = curx_ptr[n];
+        const float cy = cury_ptr[n];
+        const float cc = cosc_ptr[n];
+        const float sc = sinc_ptr[n];
+        const float hl_c = hl * cc;
+        const float hl_s = hl * sc;
+        const float hw_s = hw * sc;
+        const float hw_c = hw * cc;
+
+        const double px = static_cast<double>(ppos_ptr[n * 2 + 0]);
+        const double py = static_cast<double>(ppos_ptr[n * 2 + 1]);
+        const double ct = static_cast<double>(cos_ptr[n]);
+        const double st = static_cast<double>(sin_ptr[n]);
+
+        const double dx0 = static_cast<double>((cx + hl_c) - hw_s) - px;
+        const double dy0 = static_cast<double>((cy + hl_s) + hw_c) - py;
+        const double dx1 = static_cast<double>((cx + hl_c) + hw_s) - px;
+        const double dy1 = static_cast<double>((cy + hl_s) - hw_c) - py;
+        const double dx2 = static_cast<double>((cx - hl_c) + hw_s) - px;
+        const double dy2 = static_cast<double>((cy - hl_s) - hw_c) - py;
+        const double dx3 = static_cast<double>((cx - hl_c) - hw_s) - px;
+        const double dy3 = static_cast<double>((cy - hl_s) + hw_c) - py;
+
+        const double qx0 = dx0 * ct + dy0 * st, qy0 = -dx0 * st + dy0 * ct;
+        const double qx1 = dx1 * ct + dy1 * st, qy1 = -dx1 * st + dy1 * ct;
+        const double qx2 = dx2 * ct + dy2 * st, qy2 = -dx2 * st + dy2 * ct;
+        const double qx3 = dx3 * ct + dy3 * st, qy3 = -dx3 * st + dy3 * ct;
+
+        const int64_t seed_k = (step_idx > 0) ? tidx_ptr[n * num_tokens + step_idx - 1] : -1;
+        const int64_t k = match_single_motion_query(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree, seed_k);
+        const int64_t slot = n * num_tokens + step_idx;
+        tidx_ptr[slot] = k;
+
+        const double* ck = tree.cb_raw.data() + k * 8;
+        const double mw_x0 = ck[0] * ct - ck[1] * st + px, mw_y0 = ck[0] * st + ck[1] * ct + py;
+        const double mw_x1 = ck[2] * ct - ck[3] * st + px, mw_y1 = ck[2] * st + ck[3] * ct + py;
+        const double mw_x2 = ck[4] * ct - ck[5] * st + px, mw_y2 = ck[4] * st + ck[5] * ct + py;
+        const double mw_x3 = ck[6] * ct - ck[7] * st + px, mw_y3 = ck[6] * st + ck[7] * ct + py;
+
+        const float f0x = static_cast<float>(mw_x0), f0y = static_cast<float>(mw_y0);
+        const float f1x = static_cast<float>(mw_x1), f1y = static_cast<float>(mw_y1);
+        const float f2x = static_cast<float>(mw_x2), f2y = static_cast<float>(mw_y2);
+        const float f3x = static_cast<float>(mw_x3), f3y = static_cast<float>(mw_y3);
+
+        tpos_ptr[slot * 2 + 0] = (((f0x + f1x) + f2x) + f3x) * 0.25f;
+        tpos_ptr[slot * 2 + 1] = (((f0y + f1y) + f2y) + f3y) * 0.25f;
+        thead_ptr[slot] = std::atan2(f0y - f3y, f0x - f3x);
+
+        if (vp_ptr[n]) {
+            ppos_ptr[n * 2 + 0] = static_cast<float>(((mw_x0 + mw_x1) + (mw_x2 + mw_x3)) / 4.0);
+            ppos_ptr[n * 2 + 1] = static_cast<float>(((mw_y0 + mw_y1) + (mw_y2 + mw_y3)) / 4.0);
+            phead_ptr[n] = static_cast<float>(std::atan2(mw_y0 - mw_y3, mw_x0 - mw_x3));
         }
     }
 }
@@ -1845,13 +2513,58 @@ std::vector<torch::Tensor> read_binary_scenario_tensors_cpu(
 // Exact 2D Segment AABB BVH for WOSAC CPU Road-Edge Signed Distance
 // Matches map_metric_features._compute_signed_distance_to_flat_segments bit-for-bit.
 // ============================================================================
-static inline bool bbx_cpu_has_avx2() {
-#if BBX_HAVE_X86_SIMD
-    static const bool has = (__builtin_cpu_supports("avx2") != 0);
-    return has;
-#else
-    return false;
-#endif
+// Explicit std::thread dynamic work-stealing helper for CPU-only batch kernels.
+// Always joins all spawned threads before returning to Python (100% fork-safe,
+// zero lingering threads, zero POSIX semaphores, independent of OMP/TORCH_NUM_THREADS).
+template <typename Fn>
+static void bbx_parallel_for_workers(int64_t n, int64_t num_workers, Fn&& fn) {
+    if (n <= 0) return;
+    const int64_t n_threads = std::max<int64_t>(1, std::min<int64_t>(num_workers, n));
+    if (n_threads <= 1) {
+        for (int64_t i = 0; i < n; ++i) fn(i, 0);
+        return;
+    }
+    std::atomic<int64_t> next_idx{0};
+    std::exception_ptr first_exc = nullptr;
+    std::mutex exc_mu;
+    auto worker = [&](int64_t tid) {
+        try {
+            while (true) {
+                const int64_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= n) break;
+                fn(idx, tid);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(exc_mu);
+            if (!first_exc) first_exc = std::current_exception();
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(n_threads - 1));
+    for (int64_t t = 1; t < n_threads; ++t) {
+        threads.emplace_back(worker, t);
+    }
+    worker(0);
+    for (auto& th : threads) th.join();
+    if (first_exc) std::rethrow_exception(first_exc);
+}
+
+template <typename Fn>
+static void bbx_parallel_for_chunks(int64_t n, int64_t num_workers, int64_t min_grain, Fn&& fn) {
+    if (n <= 0) return;
+    const int64_t max_chunks = (min_grain > 0) ? ((n + min_grain - 1) / min_grain) : n;
+    const int64_t n_threads = std::max<int64_t>(1, std::min<int64_t>(num_workers, max_chunks));
+    if (n_threads <= 1) {
+        fn(0, n, 0);
+        return;
+    }
+    const int64_t n_chunks = std::min<int64_t>(max_chunks, n_threads * 4);
+    const int64_t chunk_sz = (n + n_chunks - 1) / n_chunks;
+    bbx_parallel_for_workers(n_chunks, n_threads, [&](int64_t c, int64_t tid) {
+        const int64_t a0 = c * chunk_sz;
+        const int64_t a1 = std::min<int64_t>(n, a0 + chunk_sz);
+        if (a0 < a1) fn(a0, a1, tid);
+    });
 }
 
 struct SegBvhNode {
@@ -2001,7 +2714,7 @@ static void finalize_seg_bvh_tree(SegBvh& bvh) {
     };
     build(build, 0, S);
 
-    const size_t Su_pad = Su + 8;
+    const size_t Su_pad = Su + 16;
     bvh.o_sx.assign(Su_pad, 0.0f); bvh.o_sy.assign(Su_pad, 0.0f);
     bvh.o_ex.assign(Su_pad, 0.0f); bvh.o_ey.assign(Su_pad, 0.0f);
     bvh.o_invd.assign(Su_pad, 0.0f);
@@ -3268,6 +3981,573 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_road_edge_bvh_cpu(
     return run_wosac_road_edge_boxes(cx_c, cy_c, len_c, wid_c, h_c, v_c, *bvh);
 }
 
+BBX_NO_FMA static bool build_seg_bvh_from_polylines_indexed(
+        const float* px_p,
+        const float* py_p,
+        int64_t num_pts,
+        const int64_t* len_p,
+        const int64_t* pt_off_p,
+        const int64_t* poly_order_p,
+        int64_t pl0,
+        int64_t pl1,
+        double cycle_tolerance,
+        SegBvh& bvh) {
+    if (pl1 <= pl0) return false;
+    int64_t total_segs = 0;
+    int64_t max_len = 0;
+    for (int64_t pi = pl0; pi < pl1; ++pi) {
+        const int64_t p = poly_order_p[pi];
+        const int64_t L = len_p[p];
+        if (L > max_len) max_len = L;
+        if (L >= 2) total_segs += (L - 1);
+    }
+    if (total_segs == 0) return false;
+
+    bvh.S = total_segs;
+    bvh.nodes.clear();
+    const size_t Su = static_cast<size_t>(total_segs);
+    bvh.st_x.resize(Su); bvh.st_y.resize(Su);
+    bvh.ste_x.resize(Su); bvh.ste_y.resize(Su);
+    bvh.invd.resize(Su);
+    bvh.pidx.resize(Su); bvh.nidx.resize(Su);
+    bvh.pv.resize(Su); bvh.nv.resize(Su);
+    bvh.cb.resize(Su); bvh.ca.resize(Su);
+
+    const float tol_f = static_cast<float>(cycle_tolerance);
+    int64_t seg_off = 0;
+    for (int64_t pi = pl0; pi < pl1; ++pi) {
+        const int64_t p = poly_order_p[pi];
+        const int64_t L = len_p[p];
+        if (L < 2) continue;
+        const int64_t pt_off = pt_off_p[p];
+        if (pt_off < 0 || pt_off + L > num_pts) continue;
+        const float dx_c = px_p[pt_off] - px_p[pt_off + L - 1];
+        const float dy_c = py_p[pt_off] - py_p[pt_off + L - 1];
+        const bool is_cyclic = (L == max_len) && (std::sqrt(dx_c * dx_c + dy_c * dy_c) < tol_f);
+        const int64_t n_seg = L - 1;
+        const int32_t first_seg = static_cast<int32_t>(seg_off);
+        const int32_t last_seg = static_cast<int32_t>(seg_off + n_seg - 1);
+        for (int64_t j = 0; j < n_seg; ++j) {
+            const int64_t s = seg_off + j;
+            const float sx = px_p[pt_off + j];
+            const float sy = py_p[pt_off + j];
+            const float ex = px_p[pt_off + j + 1] - sx;
+            const float ey = py_p[pt_off + j + 1] - sy;
+            const float dot = ex * ex + ey * ey;
+            bvh.st_x[s] = sx;
+            bvh.st_y[s] = sy;
+            bvh.ste_x[s] = ex;
+            bvh.ste_y[s] = ey;
+            bvh.invd[s] = (dot != 0.0f) ? (1.0f / dot) : 0.0f;
+            const bool is_first = (j == 0);
+            const bool is_last = (j == n_seg - 1);
+            bvh.pidx[s] = is_first ? (is_cyclic ? last_seg : static_cast<int32_t>(s)) : static_cast<int32_t>(s - 1);
+            bvh.nidx[s] = is_last ? (is_cyclic ? first_seg : static_cast<int32_t>(s)) : static_cast<int32_t>(s + 1);
+            bvh.pv[s] = (!is_first || is_cyclic) ? 1u : 0u;
+            bvh.nv[s] = (!is_last || is_cyclic) ? 1u : 0u;
+        }
+        seg_off += n_seg;
+    }
+
+    for (int64_t s = 0; s < total_segs; ++s) {
+        const int32_t pi = bvh.pidx[s];
+        const int32_t ni = bvh.nidx[s];
+        const float ex = bvh.ste_x[s];
+        const float ey = bvh.ste_y[s];
+        bvh.cb[s] = ((bvh.ste_x[pi] * ey - bvh.ste_y[pi] * ex) > 0.0f) ? 1u : 0u;
+        bvh.ca[s] = ((ex * bvh.ste_y[ni] - ey * bvh.ste_x[ni]) > 0.0f) ? 1u : 0u;
+    }
+
+    finalize_seg_bvh_tree(bvh);
+    return true;
+}
+
+#if BBX_HAVE_X86_SIMD
+BBX_TARGET_AVX2 static bool wosac_road_edge_one_row_avx2(
+        int64_t T,
+        const float* __restrict__ cx_row,
+        const float* __restrict__ cy_row,
+        const float* __restrict__ h_row,
+        float l2,
+        float w2,
+        const bool* __restrict__ v_row,
+        const bool* __restrict__ ref_valid_row,
+        float offroad_thresh,
+        const SegBvh& bvh,
+        float* __restrict__ out_row) {
+    const SegBvhNode* nd_p = bvh.nodes.data();
+    const float* os_x = bvh.o_sx.data(); const float* os_y = bvh.o_sy.data();
+    const float* oe_x = bvh.o_ex.data(); const float* oe_y = bvh.o_ey.data();
+    const float* oi_d = bvh.o_invd.data();
+    const int32_t* oo_p = bvh.o_orig.data();
+    const int32_t S32 = static_cast<int32_t>(bvh.S);
+    const __m256 v0 = _mm256_setzero_ps();
+    const __m256 v1 = _mm256_set1_ps(1.0f);
+
+    struct StackItem { int32_t nid; double dist_sq; };
+    StackItem stack[64];
+
+    int32_t warm_k[4] = {-1, -1, -1, -1};
+    bool has_prev = false;
+    float prev_x = 0.0f, prev_y = 0.0f, prev_h = 0.0f, prev_out = 0.0f;
+    bool any_offroad = false;
+
+    for (int64_t t = 0; t < T; ++t) {
+        if (v_row != nullptr && !v_row[t]) {
+            out_row[t] = -1e10f;
+            continue;
+        }
+        const float x = cx_row[t];
+        const float y = cy_row[t];
+        const float h = h_row[t];
+        if (has_prev && x == prev_x && y == prev_y && h == prev_h) {
+            out_row[t] = prev_out;
+            if (ref_valid_row[t] && prev_out > offroad_thresh) any_offroad = true;
+            continue;
+        }
+        const float cf = std::cos(h);
+        const float sf = std::sin(h);
+        const float lc = l2 * cf, ls = l2 * sf;
+        const float wc = w2 * cf, ws = w2 * sf;
+
+        const float px[4] = {(lc - ws) + x, (-lc - ws) + x, (-lc + ws) + x, (lc + ws) + x};
+        const float py[4] = {(ls + wc) + y, (-ls + wc) + y, (-ls - wc) + y, (ls - wc) + y};
+        if (!std::isfinite(px[0]) || !std::isfinite(py[0]) ||
+            !std::isfinite(px[1]) || !std::isfinite(py[1]) ||
+            !std::isfinite(px[2]) || !std::isfinite(py[2]) ||
+            !std::isfinite(px[3]) || !std::isfinite(py[3])) {
+            out_row[t] = std::numeric_limits<float>::quiet_NaN();
+            continue;
+        }
+
+        float best_d2[4] = {
+            std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()
+        };
+        float best_rt[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        int32_t best_k[4] = {0, 0, 0, 0};
+        double thresh_d2[4] = {
+            std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+            std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()
+        };
+
+        int32_t uniq_wk[4];
+        int n_wk = 0;
+        for (int c = 0; c < 4; ++c) {
+            const int32_t wk = warm_k[c];
+            if (wk < 0 || wk >= S32) continue;
+            bool dup = false;
+            for (int u = 0; u < n_wk; ++u) {
+                if (uniq_wk[u] == wk) { dup = true; break; }
+            }
+            if (!dup) uniq_wk[n_wk++] = wk;
+        }
+        for (int u = 0; u < n_wk; ++u) {
+            const int32_t wk = uniq_wk[u];
+            const float wsx = bvh.st_x[wk], wsy = bvh.st_y[wk];
+            const float wex = bvh.ste_x[wk], wey = bvh.ste_y[wk];
+            const float winvd = bvh.invd[wk];
+            for (int c = 0; c < 4; ++c) {
+                const float spx = px[c] - wsx;
+                const float spy = py[c] - wsy;
+                const float rt = (spx * wex + spy * wey) * winvd;
+                const float tc = (rt < 0.0f) ? 0.0f : ((rt > 1.0f) ? 1.0f : rt);
+                const float dx = spx - wex * tc;
+                const float dy = spy - wey * tc;
+                const float d2 = dx * dx + dy * dy;
+                if (std::isfinite(d2) && (d2 < best_d2[c] || (d2 == best_d2[c] && wk < best_k[c]))) {
+                    best_d2[c] = d2;
+                    best_rt[c] = rt;
+                    best_k[c] = wk;
+                    const double bd = static_cast<double>(d2);
+                    thresh_d2[c] = bd + 1e-4 * (1.0 + bd);
+                }
+            }
+        }
+
+        double max_thresh = thresh_d2[0];
+        if (thresh_d2[1] > max_thresh) max_thresh = thresh_d2[1];
+        if (thresh_d2[2] > max_thresh) max_thresh = thresh_d2[2];
+        if (thresh_d2[3] > max_thresh) max_thresh = thresh_d2[3];
+
+        const double px_d[4] = {
+            static_cast<double>(px[0]), static_cast<double>(px[1]),
+            static_cast<double>(px[2]), static_cast<double>(px[3])
+        };
+        const double py_d[4] = {
+            static_cast<double>(py[0]), static_cast<double>(py[1]),
+            static_cast<double>(py[2]), static_cast<double>(py[3])
+        };
+        double qmin_x = px_d[0], qmax_x = px_d[0], qmin_y = py_d[0], qmax_y = py_d[0];
+        for (int c = 1; c < 4; ++c) {
+            if (px_d[c] < qmin_x) qmin_x = px_d[c];
+            if (px_d[c] > qmax_x) qmax_x = px_d[c];
+            if (py_d[c] < qmin_y) qmin_y = py_d[c];
+            if (py_d[c] > qmax_y) qmax_y = py_d[c];
+        }
+
+        const __m256 vpx[4] = {
+            _mm256_set1_ps(px[0]), _mm256_set1_ps(px[1]),
+            _mm256_set1_ps(px[2]), _mm256_set1_ps(px[3])
+        };
+        const __m256 vpy[4] = {
+            _mm256_set1_ps(py[0]), _mm256_set1_ps(py[1]),
+            _mm256_set1_ps(py[2]), _mm256_set1_ps(py[3])
+        };
+        __m256 vbest[4] = {
+            _mm256_set1_ps(best_d2[0]), _mm256_set1_ps(best_d2[1]),
+            _mm256_set1_ps(best_d2[2]), _mm256_set1_ps(best_d2[3])
+        };
+
+        int sp = 0;
+        stack[sp++] = {0, 0.0};
+        while (sp > 0) {
+            const StackItem cur = stack[--sp];
+            if (cur.dist_sq > max_thresh) continue;
+            const SegBvhNode& nd = nd_p[cur.nid];
+            if (nd.left < 0) {
+                int active_mask = 0;
+                for (int c = 0; c < 4; ++c) {
+                    if (seg_box_dist_sq_f64(px_d[c], py_d[c], nd) <= thresh_d2[c]) {
+                        active_mask |= (1 << c);
+                    }
+                }
+                if (active_mask == 0) continue;
+
+                const int32_t start = nd.right;
+                const int32_t end = start + nd.count;
+                bool changed = false;
+                for (int32_t i = start; i < end; i += 8) {
+                    const int32_t rem = end - i;
+                    const int valid_mask = (rem >= 8) ? 0xFF : ((1 << rem) - 1);
+                    const __m256 vsx = _mm256_loadu_ps(os_x + i);
+                    const __m256 vsy = _mm256_loadu_ps(os_y + i);
+                    const __m256 vex = _mm256_loadu_ps(oe_x + i);
+                    const __m256 vey = _mm256_loadu_ps(oe_y + i);
+                    const __m256 vinv = _mm256_loadu_ps(oi_d + i);
+                    int am = active_mask;
+                    while (am != 0) {
+                        const int c = __builtin_ctz(static_cast<unsigned int>(am));
+                        am &= am - 1;
+                        const __m256 spx = _mm256_sub_ps(vpx[c], vsx);
+                        const __m256 spy = _mm256_sub_ps(vpy[c], vsy);
+                        const __m256 rt = _mm256_mul_ps(
+                            _mm256_add_ps(_mm256_mul_ps(spx, vex), _mm256_mul_ps(spy, vey)), vinv);
+                        const __m256 tc = _mm256_min_ps(v1, _mm256_max_ps(v0, rt));
+                        const __m256 dx = _mm256_sub_ps(spx, _mm256_mul_ps(vex, tc));
+                        const __m256 dy = _mm256_sub_ps(spy, _mm256_mul_ps(vey, tc));
+                        const __m256 d2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
+                        int mask = _mm256_movemask_ps(_mm256_cmp_ps(d2, vbest[c], _CMP_LE_OQ)) & valid_mask;
+                        if (mask != 0) {
+                            alignas(32) float d2_a[8], rt_a[8];
+                            _mm256_store_ps(d2_a, d2);
+                            _mm256_store_ps(rt_a, rt);
+                            while (mask != 0) {
+                                const int lane = __builtin_ctz(static_cast<unsigned int>(mask));
+                                mask &= mask - 1;
+                                const float d2v = d2_a[lane];
+                                const int32_t ok = oo_p[i + lane];
+                                if (d2v < best_d2[c] || (d2v == best_d2[c] && ok < best_k[c])) {
+                                    best_d2[c] = d2v;
+                                    best_rt[c] = rt_a[lane];
+                                    best_k[c] = ok;
+                                    const double bd = static_cast<double>(best_d2[c]);
+                                    thresh_d2[c] = bd + 1e-4 * (1.0 + bd);
+                                    vbest[c] = _mm256_set1_ps(best_d2[c]);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (changed) {
+                    max_thresh = thresh_d2[0];
+                    if (thresh_d2[1] > max_thresh) max_thresh = thresh_d2[1];
+                    if (thresh_d2[2] > max_thresh) max_thresh = thresh_d2[2];
+                    if (thresh_d2[3] > max_thresh) max_thresh = thresh_d2[3];
+                }
+            } else {
+                const double dl = seg_box_to_box_dist_sq_f64(qmin_x, qmax_x, qmin_y, qmax_y, nd_p[nd.left]);
+                const double dr = seg_box_to_box_dist_sq_f64(qmin_x, qmax_x, qmin_y, qmax_y, nd_p[nd.right]);
+                if (dl <= dr) {
+                    if (dr <= max_thresh) stack[sp++] = {nd.right, dr};
+                    if (dl <= max_thresh) stack[sp++] = {nd.left, dl};
+                } else {
+                    if (dl <= max_thresh) stack[sp++] = {nd.left, dl};
+                    if (dr <= max_thresh) stack[sp++] = {nd.right, dr};
+                }
+            }
+        }
+
+        float d[4];
+        for (int c = 0; c < 4; ++c) {
+            warm_k[c] = best_k[c];
+            d[c] = finalize_seg_bvh_corner_sd(px[c], py[c], best_d2[c], best_rt[c], best_k[c], bvh);
+        }
+        float res_v;
+        if (std::isnan(d[0]) || std::isnan(d[1]) || std::isnan(d[2]) || std::isnan(d[3])) {
+            res_v = std::numeric_limits<float>::quiet_NaN();
+        } else {
+            const float m01 = (d[0] >= d[1]) ? d[0] : d[1];
+            const float m23 = (d[2] >= d[3]) ? d[2] : d[3];
+            res_v = (m01 >= m23) ? m01 : m23;
+        }
+        out_row[t] = res_v;
+        if (ref_valid_row[t] && res_v > offroad_thresh) any_offroad = true;
+        has_prev = true;
+        prev_x = x; prev_y = y; prev_h = h; prev_out = res_v;
+    }
+    return any_offroad;
+}
+#endif
+
+BBX_NO_FMA static bool wosac_road_edge_one_row_scalar(
+        int64_t T,
+        const float* __restrict__ cx_row,
+        const float* __restrict__ cy_row,
+        const float* __restrict__ h_row,
+        float l2,
+        float w2,
+        const bool* __restrict__ v_row,
+        const bool* __restrict__ ref_valid_row,
+        float offroad_thresh,
+        const SegBvh& bvh,
+        float* __restrict__ out_row) {
+    int32_t warm_k[4] = {-1, -1, -1, -1};
+    bool has_prev = false;
+    float prev_x = 0.0f, prev_y = 0.0f, prev_h = 0.0f, prev_out = 0.0f;
+    bool any_offroad = false;
+
+    for (int64_t t = 0; t < T; ++t) {
+        if (v_row != nullptr && !v_row[t]) {
+            out_row[t] = -1e10f;
+            continue;
+        }
+        const float x = cx_row[t];
+        const float y = cy_row[t];
+        const float h = h_row[t];
+        if (has_prev && x == prev_x && y == prev_y && h == prev_h) {
+            out_row[t] = prev_out;
+            if (ref_valid_row[t] && prev_out > offroad_thresh) any_offroad = true;
+            continue;
+        }
+        const float cf = std::cos(h);
+        const float sf = std::sin(h);
+        const float lc = l2 * cf, ls = l2 * sf;
+        const float wc = w2 * cf, ws = w2 * sf;
+
+        const float d0 = query_seg_bvh_point((lc - ws) + x, (ls + wc) + y, bvh, warm_k[0]);
+        const float d1 = query_seg_bvh_point((-lc - ws) + x, (-ls + wc) + y, bvh, warm_k[1]);
+        const float d2 = query_seg_bvh_point((-lc + ws) + x, (-ls - wc) + y, bvh, warm_k[2]);
+        const float d3 = query_seg_bvh_point((lc + ws) + x, (ls - wc) + y, bvh, warm_k[3]);
+
+        float res_v;
+        if (std::isnan(d0) || std::isnan(d1) || std::isnan(d2) || std::isnan(d3)) {
+            res_v = std::numeric_limits<float>::quiet_NaN();
+        } else {
+            const float m01 = (d0 >= d1) ? d0 : d1;
+            const float m23 = (d2 >= d3) ? d2 : d3;
+            res_v = (m01 >= m23) ? m01 : m23;
+        }
+        out_row[t] = res_v;
+        if (ref_valid_row[t] && res_v > offroad_thresh) any_offroad = true;
+        has_prev = true;
+        prev_x = x; prev_y = y; prev_h = h; prev_out = res_v;
+    }
+    return any_offroad;
+}
+
+BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> wosac_map_batch_cpu(
+        torch::Tensor sim_x,
+        torch::Tensor sim_y,
+        torch::Tensor sim_heading,
+        torch::Tensor ref_x,
+        torch::Tensor ref_y,
+        torch::Tensor ref_heading,
+        torch::Tensor ref_valid,
+        torch::Tensor length,
+        torch::Tensor width,
+        torch::Tensor eval_indices,
+        torch::Tensor eval_scen_order,
+        torch::Tensor scen_ev_starts,
+        torch::Tensor scen_ev_ends,
+        torch::Tensor poly_x,
+        torch::Tensor poly_y,
+        torch::Tensor poly_lengths,
+        torch::Tensor poly_pt_offsets,
+        torch::Tensor poly_order,
+        torch::Tensor scen_pl_starts,
+        torch::Tensor scen_pl_ends,
+        int64_t R_sim_use,
+        double cycle_tolerance,
+        double offroad_threshold,
+        int64_t num_workers) {
+    TORCH_CHECK(sim_x.device().is_cpu() && ref_x.device().is_cpu(), "wosac_map_batch_cpu expects CPU tensors");
+    auto sx_c = sim_x.to(torch::kFloat32).contiguous();
+    auto sy_c = sim_y.to(torch::kFloat32).contiguous();
+    auto sh_c = sim_heading.to(torch::kFloat32).contiguous();
+    auto rx_c = ref_x.to(torch::kFloat32).contiguous();
+    auto ry_c = ref_y.to(torch::kFloat32).contiguous();
+    auto rh_c = ref_heading.to(torch::kFloat32).contiguous();
+    auto rv_c = ref_valid.to(torch::kBool).contiguous();
+    auto len_c = length.to(torch::kFloat32).contiguous();
+    auto wid_c = width.to(torch::kFloat32).contiguous();
+    auto ev_idx_c = eval_indices.to(torch::kInt64).contiguous();
+    auto ev_ord_c = eval_scen_order.to(torch::kInt64).contiguous();
+    auto sev_s_c = scen_ev_starts.to(torch::kInt64).contiguous();
+    auto sev_e_c = scen_ev_ends.to(torch::kInt64).contiguous();
+    auto px_c = poly_x.to(torch::kFloat32).contiguous();
+    auto py_c = poly_y.to(torch::kFloat32).contiguous();
+    auto pl_len_c = poly_lengths.to(torch::kInt64).contiguous();
+    auto pl_off_c = poly_pt_offsets.to(torch::kInt64).contiguous();
+    auto pl_ord_c = poly_order.to(torch::kInt64).contiguous();
+    auto spl_s_c = scen_pl_starts.to(torch::kInt64).contiguous();
+    auto spl_e_c = scen_pl_ends.to(torch::kInt64).contiguous();
+
+    const int64_t R_sim_full = sx_c.size(1);
+    const int64_t T = sx_c.size(2);
+    const int64_t E = ev_idx_c.size(0);
+    const int64_t S = sev_s_c.size(0);
+    TORCH_CHECK(R_sim_use >= 1 && R_sim_use <= R_sim_full, "Invalid R_sim_use");
+
+    auto fopts = torch::TensorOptions().dtype(torch::kFloat32);
+    auto bopts = torch::TensorOptions().dtype(torch::kBool);
+    auto sim_dist = torch::empty({E, R_sim_use, T}, fopts);
+    auto sim_off = torch::zeros({E, R_sim_use}, bopts);
+    auto ref_dist = torch::empty({E, 1, T}, fopts);
+    auto ref_off = torch::zeros({E, 1}, bopts);
+    if (E == 0 || S == 0 || T == 0) {
+        return {sim_dist, sim_off, ref_dist, ref_off};
+    }
+
+    const float* sx_p = sx_c.data_ptr<float>();
+    const float* sy_p = sy_c.data_ptr<float>();
+    const float* sh_p = sh_c.data_ptr<float>();
+    const float* rx_p = rx_c.data_ptr<float>();
+    const float* ry_p = ry_c.data_ptr<float>();
+    const float* rh_p = rh_c.data_ptr<float>();
+    const bool* rv_p = rv_c.data_ptr<bool>();
+    const float* len_p = len_c.data_ptr<float>();
+    const float* wid_p = wid_c.data_ptr<float>();
+    const int64_t* ev_idx_p = ev_idx_c.data_ptr<int64_t>();
+    const int64_t* ev_ord_p = ev_ord_c.data_ptr<int64_t>();
+    const int64_t* sev_s_p = sev_s_c.data_ptr<int64_t>();
+    const int64_t* sev_e_p = sev_e_c.data_ptr<int64_t>();
+    const float* px_p = px_c.data_ptr<float>();
+    const float* py_p = py_c.data_ptr<float>();
+    const int64_t num_pts = px_c.size(0);
+    const int64_t* pl_len_p = pl_len_c.data_ptr<int64_t>();
+    const int64_t* pl_off_p = pl_off_c.data_ptr<int64_t>();
+    const int64_t* pl_ord_p = pl_ord_c.data_ptr<int64_t>();
+    const int64_t* spl_s_p = spl_s_c.data_ptr<int64_t>();
+    const int64_t* spl_e_p = spl_e_c.data_ptr<int64_t>();
+
+    float* sd_p = sim_dist.data_ptr<float>();
+    bool* so_p = sim_off.data_ptr<bool>();
+    float* rd_p = ref_dist.data_ptr<float>();
+    bool* ro_p = ref_off.data_ptr<bool>();
+
+    const float off_thr = static_cast<float>(offroad_threshold);
+    const bool use_avx2 = bbx_cpu_has_avx2();
+
+    // LPT order: heaviest scenarios (eval_agents * poly_count) first to minimize tail latency
+    std::vector<int64_t> scen_lpt(static_cast<size_t>(S));
+    std::iota(scen_lpt.begin(), scen_lpt.end(), 0);
+    if (num_workers > 1 && S > 1) {
+        std::vector<int64_t> weights(static_cast<size_t>(S));
+        for (int64_t s = 0; s < S; ++s) {
+            const int64_t ne = sev_e_p[s] - sev_s_p[s];
+            const int64_t np = std::max<int64_t>(1, spl_e_p[s] - spl_s_p[s]);
+            weights[s] = ne * np;
+        }
+        std::sort(scen_lpt.begin(), scen_lpt.end(), [&](int64_t a, int64_t b) {
+            return weights[a] > weights[b];
+        });
+    }
+
+    const int64_t n_threads = std::max<int64_t>(1, std::min<int64_t>(num_workers, S));
+    std::vector<SegBvh> thread_bvhs(static_cast<size_t>(n_threads));
+
+    bbx_parallel_for_workers(S, n_threads, [&](int64_t job_idx, int64_t tid) {
+        const int64_t s = scen_lpt[static_cast<size_t>(job_idx)];
+        const int64_t ev0 = sev_s_p[s], ev1 = sev_e_p[s];
+        if (ev1 <= ev0) return;
+        const int64_t pl0 = spl_s_p[s], pl1 = spl_e_p[s];
+        SegBvh& bvh = thread_bvhs[static_cast<size_t>(tid)];
+        const bool has_bvh = build_seg_bvh_from_polylines_indexed(
+            px_p, py_p, num_pts, pl_len_p, pl_off_p, pl_ord_p, pl0, pl1, cycle_tolerance, bvh);
+
+        if (!has_bvh) {
+            for (int64_t k = ev0; k < ev1; ++k) {
+                const int64_t e = ev_ord_p[k];
+                const int64_t orig_n = ev_idx_p[e];
+                const bool* rv_row = rv_p + orig_n * T;
+                bool any_valid = false;
+                for (int64_t t = 0; t < T; ++t) {
+                    if (rv_row[t]) { any_valid = true; break; }
+                }
+                const bool off_sim = any_valid && (1e10f > off_thr);
+                for (int64_t r = 0; r < R_sim_use; ++r) {
+                    float* dst = sd_p + (e * R_sim_use + r) * T;
+                    for (int64_t t = 0; t < T; ++t) dst[t] = 1e10f;
+                    so_p[e * R_sim_use + r] = off_sim;
+                }
+                float* rdst = rd_p + e * T;
+                bool off_ref = false;
+                for (int64_t t = 0; t < T; ++t) {
+                    const float v = rv_row[t] ? 1e10f : -1e10f;
+                    rdst[t] = v;
+                    if (rv_row[t] && v > off_thr) off_ref = true;
+                }
+                ro_p[e] = off_ref;
+            }
+            return;
+        }
+
+        for (int64_t k = ev0; k < ev1; ++k) {
+            const int64_t e = ev_ord_p[k];
+            const int64_t orig_n = ev_idx_p[e];
+            const float l2 = len_p[orig_n] * 0.5f;
+            const float w2 = wid_p[orig_n] * 0.5f;
+            const bool* rv_row = rv_p + orig_n * T;
+
+            for (int64_t r = 0; r < R_sim_use; ++r) {
+                const int64_t src_off = (orig_n * R_sim_full + r) * T;
+                float* dst = sd_p + (e * R_sim_use + r) * T;
+#if BBX_HAVE_X86_SIMD
+                if (use_avx2) {
+                    so_p[e * R_sim_use + r] = wosac_road_edge_one_row_avx2(
+                        T, sx_p + src_off, sy_p + src_off, sh_p + src_off,
+                        l2, w2, nullptr, rv_row, off_thr, bvh, dst);
+                } else
+#endif
+                {
+                    so_p[e * R_sim_use + r] = wosac_road_edge_one_row_scalar(
+                        T, sx_p + src_off, sy_p + src_off, sh_p + src_off,
+                        l2, w2, nullptr, rv_row, off_thr, bvh, dst);
+                }
+            }
+
+            const int64_t roff = orig_n * T;
+            float* rdst = rd_p + e * T;
+#if BBX_HAVE_X86_SIMD
+            if (use_avx2) {
+                ro_p[e] = wosac_road_edge_one_row_avx2(
+                    T, rx_p + roff, ry_p + roff, rh_p + roff,
+                    l2, w2, rv_row, rv_row, off_thr, bvh, rdst);
+            } else
+#endif
+            {
+                ro_p[e] = wosac_road_edge_one_row_scalar(
+                    T, rx_p + roff, ry_p + roff, rh_p + roff,
+                    l2, w2, rv_row, rv_row, off_thr, bvh, rdst);
+            }
+        }
+    });
+
+    return {sim_dist, sim_off, ref_dist, ref_off};
+}
+
 // ============================================================================
 // Exact WOSAC CPU Interaction Feature Kernels
 // - wosac_distance_to_nearest_object_cpu: L1-resident bounding-circle pruning +
@@ -3452,9 +4732,121 @@ BBX_TARGET_AVX2 static inline float exact_rounded_box_sd_avx2(
     return sd - shrink1 - shrink2;
 }
 
+BBX_TARGET_AVX512_AVX2 static void wosac_nearest_solve_timestep_avx512(
+        int64_t E, int64_t RT, int64_t rt, int32_t nv,
+        const int64_t* __restrict__ ev_p,
+        const int64_t* __restrict__ res_e_p,
+        const int32_t* __restrict__ n_to_v,
+        const float* __restrict__ vx, const float* __restrict__ vy, const float* __restrict__ vh,
+        const float* __restrict__ vsl, const float* __restrict__ vsw, const float* __restrict__ vshr,
+        const float* __restrict__ vrmax,
+        WosacBoxCache* __restrict__ bcache,
+        float* __restrict__ d2_buf,
+        int32_t* __restrict__ cand_buf,
+        float* __restrict__ out_p) {
+    if (nv <= 1) return;
+    const __m512 vscale = _mm512_set1_ps(1.0002f);
+    const __m512 veps = _mm512_set1_ps(1e-3f);
+    const __m512 vzero = _mm512_setzero_ps();
+    const __m512 vneg1 = _mm512_set1_ps(-1.0f);
+
+    for (int64_t e = 0; e < E; ++e) {
+        const int64_t orig_e = ev_p[e];
+        const int32_t se = n_to_v[orig_e];
+        if (se < 0) continue;
+        const int64_t out_row = res_e_p ? res_e_p[e] : e;
+        const float ex = vx[se], ey = vy[se];
+        const float rmax_e = vrmax[se];
+
+        const __m512 vex = _mm512_set1_ps(ex);
+        const __m512 vey = _mm512_set1_ps(ey);
+        float best_d2 = std::numeric_limits<float>::infinity();
+        int32_t best_k = (se == 0) ? 1 : 0;
+        __m512 vbest = _mm512_set1_ps(best_d2);
+        for (int32_t k = 0; k < nv; k += 16) {
+            const __m512 dx = _mm512_sub_ps(vex, _mm512_loadu_ps(vx + k));
+            const __m512 dy = _mm512_sub_ps(vey, _mm512_loadu_ps(vy + k));
+            const __m512 d2 = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
+            _mm512_storeu_ps(d2_buf + k, d2);
+            const int rem = nv - k;
+            uint32_t valid_mask = (rem >= 16) ? 0xFFFFu : ((1u << rem) - 1u);
+            if (se >= k && se < k + 16) valid_mask &= ~(1u << (se - k));
+            uint32_t mask = static_cast<uint32_t>(_mm512_cmp_ps_mask(d2, vbest, _CMP_LT_OQ)) & valid_mask;
+            if (mask != 0) {
+                while (mask != 0) {
+                    const int lane = __builtin_ctz(mask);
+                    mask &= mask - 1u;
+                    const int32_t idx = k + lane;
+                    const float v = d2_buf[idx];
+                    if (v < best_d2) {
+                        best_d2 = v;
+                        best_k = idx;
+                    }
+                }
+                vbest = _mm512_set1_ps(best_d2);
+            }
+        }
+
+        if (!bcache[se].ready) {
+            build_wosac_box_cache(ex, ey, vsl[se], vsw[se], vh[se], bcache[se]);
+        }
+        if (!bcache[best_k].ready) {
+            build_wosac_box_cache(vx[best_k], vy[best_k], vsl[best_k], vsw[best_k], vh[best_k], bcache[best_k]);
+        }
+        float best_sd = exact_rounded_box_sd_avx2(bcache[se], vshr[se], bcache[best_k], vshr[best_k]);
+        if (std::isnan(best_sd)) {
+            out_p[out_row * RT + rt] = best_sd;
+            continue;
+        }
+        if (best_sd > 1e10f) best_sd = 1e10f;
+
+        const __m512 vtb = _mm512_set1_ps(best_sd + 1e-4f + rmax_e);
+        int32_t nc = 0;
+        for (int32_t k = 0; k < nv; k += 16) {
+            const __m512 vd2 = _mm512_loadu_ps(d2_buf + k);
+            const __m512 vlim = _mm512_add_ps(vtb, _mm512_loadu_ps(vrmax + k));
+            const __m512 vlim_hi = _mm512_add_ps(_mm512_mul_ps(vlim, vscale), veps);
+            const __mmask16 neg_lim = _mm512_cmp_ps_mask(vlim_hi, vzero, _CMP_LT_OQ);
+            const __m512 vlim2 = _mm512_mul_ps(vlim_hi, vlim_hi);
+            const __m512 vthresh2 = _mm512_mask_blend_ps(neg_lim, vlim2, vneg1);
+            const __mmask16 pruned = _mm512_cmp_ps_mask(vd2, vthresh2, _CMP_GT_OQ);
+            const int rem = nv - k;
+            uint32_t valid_mask = (rem >= 16) ? 0xFFFFu : ((1u << rem) - 1u);
+            if (se >= k && se < k + 16) valid_mask &= ~(1u << (se - k));
+            if (best_k >= k && best_k < k + 16) valid_mask &= ~(1u << (best_k - k));
+            uint32_t keep = (~static_cast<uint32_t>(pruned)) & valid_mask;
+            while (keep != 0) {
+                const int lane = __builtin_ctz(keep);
+                keep &= keep - 1u;
+                cand_buf[nc++] = k + lane;
+            }
+        }
+
+        for (int32_t ci = 0; ci < nc; ++ci) {
+            const int32_t k = cand_buf[ci];
+            const float lim_hi = (best_sd + 1e-4f + rmax_e + vrmax[k]) * 1.0002f + 1e-3f;
+            const float thresh2 = (lim_hi < 0.0f) ? -1.0f : (lim_hi * lim_hi);
+            if (d2_buf[k] > thresh2) continue;
+            if (!bcache[k].ready) {
+                build_wosac_box_cache(vx[k], vy[k], vsl[k], vsw[k], vh[k], bcache[k]);
+            }
+            const float sd = exact_rounded_box_sd_avx2(bcache[se], vshr[se], bcache[k], vshr[k]);
+            if (std::isnan(sd)) {
+                best_sd = sd;
+                break;
+            }
+            if (sd < best_sd) {
+                best_sd = sd;
+            }
+        }
+        out_p[out_row * RT + rt] = best_sd;
+    }
+}
+
 BBX_TARGET_AVX2 static void wosac_nearest_solve_timestep_avx2(
         int64_t E, int64_t RT, int64_t rt, int32_t nv,
         const int64_t* __restrict__ ev_p,
+        const int64_t* __restrict__ res_e_p,
         const int32_t* __restrict__ n_to_v,
         const float* __restrict__ vx, const float* __restrict__ vy, const float* __restrict__ vh,
         const float* __restrict__ vsl, const float* __restrict__ vsw, const float* __restrict__ vshr,
@@ -3473,6 +4865,7 @@ BBX_TARGET_AVX2 static void wosac_nearest_solve_timestep_avx2(
         const int64_t orig_e = ev_p[e];
         const int32_t se = n_to_v[orig_e];
         if (se < 0) continue;
+        const int64_t out_row = res_e_p ? res_e_p[e] : e;
         const float ex = vx[se], ey = vy[se];
         const float rmax_e = vrmax[se];
 
@@ -3513,7 +4906,7 @@ BBX_TARGET_AVX2 static void wosac_nearest_solve_timestep_avx2(
         }
         float best_sd = exact_rounded_box_sd_avx2(bcache[se], vshr[se], bcache[best_k], vshr[best_k]);
         if (std::isnan(best_sd)) {
-            out_p[e * RT + rt] = best_sd;
+            out_p[out_row * RT + rt] = best_sd;
             continue;
         }
         if (best_sd > 1e10f) best_sd = 1e10f;
@@ -3557,7 +4950,7 @@ BBX_TARGET_AVX2 static void wosac_nearest_solve_timestep_avx2(
                 best_sd = sd;
             }
         }
-        out_p[e * RT + rt] = best_sd;
+        out_p[out_row * RT + rt] = best_sd;
     }
 }
 #endif
@@ -3573,22 +4966,32 @@ BBX_NO_FMA static inline void wosac_nearest_solve_timestep(
         float* __restrict__ d2_buf,
         int32_t* __restrict__ cand_buf,
         bool use_avx2,
-        float* __restrict__ out_p) {
+        float* __restrict__ out_p,
+        const int64_t* __restrict__ res_e_p = nullptr,
+        bool use_avx512 = false) {
     if (nv <= 1) return;
 #if BBX_HAVE_X86_SIMD
+    if (use_avx512) {
+        wosac_nearest_solve_timestep_avx512(
+            E, RT, rt, nv, ev_p, res_e_p, n_to_v, vx, vy, vh, vsl, vsw, vshr, vrmax,
+            bcache, d2_buf, cand_buf, out_p);
+        return;
+    }
     if (use_avx2) {
         wosac_nearest_solve_timestep_avx2(
-            E, RT, rt, nv, ev_p, n_to_v, vx, vy, vh, vsl, vsw, vshr, vrmax,
+            E, RT, rt, nv, ev_p, res_e_p, n_to_v, vx, vy, vh, vsl, vsw, vshr, vrmax,
             bcache, d2_buf, cand_buf, out_p);
         return;
     }
 #else
     (void)use_avx2;
+    (void)use_avx512;
 #endif
     for (int64_t e = 0; e < E; ++e) {
         const int64_t orig_e = ev_p[e];
         const int32_t se = n_to_v[orig_e];
         if (se < 0) continue;
+        const int64_t out_row = res_e_p ? res_e_p[e] : e;
         const float ex = vx[se], ey = vy[se];
         const float rmax_e = vrmax[se];
 
@@ -3614,7 +5017,7 @@ BBX_NO_FMA static inline void wosac_nearest_solve_timestep(
         }
         float best_sd = exact_rounded_box_sd(bcache[se], vshr[se], bcache[best_k], vshr[best_k]);
         if (std::isnan(best_sd)) {
-            out_p[e * RT + rt] = best_sd;
+            out_p[out_row * RT + rt] = best_sd;
             continue;
         }
         if (best_sd > 1e10f) best_sd = 1e10f;
@@ -3647,7 +5050,7 @@ BBX_NO_FMA static inline void wosac_nearest_solve_timestep(
                 best_sd = sd;
             }
         }
-        out_p[e * RT + rt] = best_sd;
+        out_p[out_row * RT + rt] = best_sd;
     }
 }
 
@@ -3736,8 +5139,9 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_nearest_object_cpu(
         }
     }
 
+    const bool use_avx512 = bbx_cpu_has_avx512f_avx2();
     const bool use_avx2 = bbx_cpu_has_avx2();
-    const size_t N_pad = static_cast<size_t>(N) + 8;
+    const size_t N_pad = static_cast<size_t>(N) + 16;
 
     if (R >= 4) {
         // Parallelize over rollouts r = 0..R-1; transpose (N, T) -> L2-resident (T, N) once per rollout
@@ -3816,7 +5220,7 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_nearest_object_cpu(
                         E, RT, r * T + t, nv, ev_p, n_to_v.data(),
                         vx.data(), vy.data(), vh.data(),
                         vsl.data(), vsw.data(), vshr.data(), vrmax.data(),
-                        bcache.data(), d2_buf.data(), cand_buf.data(), use_avx2, out_p);
+                        bcache.data(), d2_buf.data(), cand_buf.data(), use_avx2, out_p, nullptr, use_avx512);
                 }
             }
         });
@@ -3869,7 +5273,7 @@ BBX_NO_FMA torch::Tensor wosac_distance_to_nearest_object_cpu(
                     E, RT, rt, nv, ev_p, n_to_v.data(),
                     vx.data(), vy.data(), vh.data(),
                     vsl.data(), vsw.data(), vshr.data(), vrmax.data(),
-                    bcache.data(), d2_buf.data(), cand_buf.data(), use_avx2, out_p);
+                    bcache.data(), d2_buf.data(), cand_buf.data(), use_avx2, out_p, nullptr, use_avx512);
             }
         });
     }
@@ -3907,9 +5311,74 @@ BBX_TARGET_AVX2 static void wosac_ttc_speed_avx2(
     }
 }
 
+BBX_TARGET_AVX512 static int32_t wosac_ttc_filter_avx512(
+        float ex, float ey, float eh, float ehl, float ehw, float cn, float sn,
+        float max_hd, float max_ld_cap,
+        const float* __restrict__ vx, const float* __restrict__ vy,
+        const float* __restrict__ vh,
+        const float* __restrict__ vhl, const float* __restrict__ vhw,
+        int32_t nv, WosacTtcCand* __restrict__ cand_buf) {
+    const __m512 vex = _mm512_set1_ps(ex);
+    const __m512 vey = _mm512_set1_ps(ey);
+    const __m512 veh = _mm512_set1_ps(eh);
+    const __m512 vehl = _mm512_set1_ps(ehl);
+    const __m512 vehw = _mm512_set1_ps(ehw);
+    const __m512 vcn = _mm512_set1_ps(cn);
+    const __m512 vsn = _mm512_set1_ps(sn);
+    const __m512 vmax_hd = _mm512_set1_ps(max_hd);
+    const __m512 vmax_ld = _mm512_set1_ps(max_ld_cap);
+    const __m512i vabs_mask_i = _mm512_set1_epi32(0x7fffffff);
+    const __m512 vzero = _mm512_setzero_ps();
+    const __m512 vone = _mm512_set1_ps(1.0f);
+    const __m512 veps = _mm512_set1_ps(1e-5f);
+    int32_t nc = 0;
+    for (int32_t k = 0; k < nv; k += 16) {
+        const int rem = nv - k;
+        const uint32_t valid_mask = (rem >= 16) ? 0xFFFFu : ((1u << rem) - 1u);
+        const __m512 yd_raw = _mm512_sub_ps(_mm512_loadu_ps(vh + k), veh);
+        const __m512 yd = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(yd_raw), vabs_mask_i));
+        uint32_t m1 = static_cast<uint32_t>(_mm512_cmp_ps_mask(yd, vmax_hd, _CMP_LE_OQ)) & valid_mask;
+        if (m1 == 0) continue;
+
+        const __m512 rx = _mm512_sub_ps(_mm512_loadu_ps(vx + k), vex);
+        const __m512 ry = _mm512_sub_ps(_mm512_loadu_ps(vy + k), vey);
+        const __m512 rotx = _mm512_sub_ps(_mm512_mul_ps(vcn, rx), _mm512_mul_ps(vsn, ry));
+        const __m512 rx_m_ehl = _mm512_sub_ps(rotx, vehl);
+        uint32_t m2 = m1 & static_cast<uint32_t>(_mm512_cmp_ps_mask(rx_m_ehl, vzero, _CMP_GT_OQ));
+        if (m2 == 0) continue;
+
+        const __m512 roty = _mm512_add_ps(_mm512_mul_ps(vsn, rx), _mm512_mul_ps(vcn, ry));
+        const __m512 abs_roty = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(roty), vabs_mask_i));
+        const __m512 sy_ub = _mm512_min_ps(yd, vone);
+        const __m512 hl_abs = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(vhl + k)), vabs_mask_i));
+        const __m512 hw_abs = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(vhw + k)), vabs_mask_i));
+        const __m512 lat_off_ub = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(hl_abs, sy_ub), hw_abs), veps);
+        const __m512 lat_lb = _mm512_sub_ps(_mm512_sub_ps(abs_roty, vehw), lat_off_ub);
+        uint32_t m3 = m2 & static_cast<uint32_t>(_mm512_cmp_ps_mask(lat_lb, vzero, _CMP_LT_OQ));
+        if (m3 != 0) {
+            const __m512 long_off_ub = _mm512_add_ps(_mm512_add_ps(hl_abs, _mm512_mul_ps(hw_abs, sy_ub)), veps);
+            const __m512 vlb = _mm512_sub_ps(rx_m_ehl, long_off_ub);
+            uint32_t mask = m3 & static_cast<uint32_t>(_mm512_cmp_ps_mask(vlb, vmax_ld, _CMP_LE_OQ));
+            if (mask != 0) {
+                alignas(64) float lb_a[16], rotx_a[16], arot_a[16], yd_a[16];
+                _mm512_store_ps(lb_a, vlb);
+                _mm512_store_ps(rotx_a, rotx);
+                _mm512_store_ps(arot_a, abs_roty);
+                _mm512_store_ps(yd_a, yd);
+                while (mask != 0) {
+                    const int lane = __builtin_ctz(mask);
+                    mask &= mask - 1u;
+                    cand_buf[nc++] = {lb_a[lane], rotx_a[lane], arot_a[lane], yd_a[lane], k + lane};
+                }
+            }
+        }
+    }
+    return nc;
+}
+
 BBX_TARGET_AVX2 static int32_t wosac_ttc_filter_avx2(
         float ex, float ey, float eh, float ehl, float ehw, float cn, float sn,
-        float max_hd,
+        float max_hd, float max_ld_cap,
         const float* __restrict__ vx, const float* __restrict__ vy,
         const float* __restrict__ vh,
         const float* __restrict__ vhl, const float* __restrict__ vhw,
@@ -3922,6 +5391,7 @@ BBX_TARGET_AVX2 static int32_t wosac_ttc_filter_avx2(
     const __m256 vcn = _mm256_set1_ps(cn);
     const __m256 vsn = _mm256_set1_ps(sn);
     const __m256 vmax_hd = _mm256_set1_ps(max_hd);
+    const __m256 vmax_ld = _mm256_set1_ps(max_ld_cap);
     const __m256 vabs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256 vzero = _mm256_setzero_ps();
     const __m256 vone = _mm256_set1_ps(1.0f);
@@ -3954,15 +5424,18 @@ BBX_TARGET_AVX2 static int32_t wosac_ttc_filter_avx2(
         if (mask != 0) {
             const __m256 long_off_ub = _mm256_add_ps(_mm256_add_ps(hl_abs, _mm256_mul_ps(hw_abs, sy_ub)), veps);
             const __m256 vlb = _mm256_sub_ps(rx_m_ehl, long_off_ub);
-            alignas(32) float lb_a[8], rotx_a[8], arot_a[8], yd_a[8];
-            _mm256_store_ps(lb_a, vlb);
-            _mm256_store_ps(rotx_a, rotx);
-            _mm256_store_ps(arot_a, abs_roty);
-            _mm256_store_ps(yd_a, yd);
-            while (mask != 0) {
-                const int lane = __builtin_ctz(static_cast<unsigned int>(mask));
-                mask &= mask - 1;
-                cand_buf[nc++] = {lb_a[lane], rotx_a[lane], arot_a[lane], yd_a[lane], k + lane};
+            mask &= _mm256_movemask_ps(_mm256_cmp_ps(vlb, vmax_ld, _CMP_LE_OQ));
+            if (mask != 0) {
+                alignas(32) float lb_a[8], rotx_a[8], arot_a[8], yd_a[8];
+                _mm256_store_ps(lb_a, vlb);
+                _mm256_store_ps(rotx_a, rotx);
+                _mm256_store_ps(arot_a, abs_roty);
+                _mm256_store_ps(yd_a, yd);
+                while (mask != 0) {
+                    const int lane = __builtin_ctz(static_cast<unsigned int>(mask));
+                    mask &= mask - 1;
+                    cand_buf[nc++] = {lb_a[lane], rotx_a[lane], arot_a[lane], yd_a[lane], k + lane};
+                }
             }
         }
     }
@@ -3977,18 +5450,32 @@ BBX_NO_FMA static inline float wosac_ttc_eval_ego(
         const float* __restrict__ vhl, const float* __restrict__ vhw,
         int32_t nv,
         float kMaxHeadingDiff, float kMaxHeadingDiffSmall, float kSmallOverlap, float kMaxTTC,
-        bool use_avx2, WosacTtcCand* __restrict__ cand_buf) {
+        bool use_avx2, WosacTtcCand* __restrict__ cand_buf, bool use_avx512 = false) {
+    // Exact early exit: every speed vspd[k] >= 0 (or NaN), so if !(espd > 0.0f) then
+    // rel_spd = espd - best_spd <= 0.0f (or NaN) -> TTC is mathematically guaranteed kMaxTTC.
+    if (!(espd > 0.0f)) return kMaxTTC;
+    // Exact upper bound on longitudinal distance: since best_spd >= 0, rel_spd <= espd,
+    // so any leader with long_dist > kMaxTTC * espd yields ttc > kMaxTTC (clamped to kMaxTTC).
+    const float max_ld_cap = std::isfinite(espd)
+        ? (kMaxTTC * espd * 1.001f + 1e-3f)
+        : std::numeric_limits<float>::infinity();
+
     const float cn = std::cos(-eh);
     const float sn = std::sin(-eh);
     int32_t nc = 0;
 #if BBX_HAVE_X86_SIMD
-    if (use_avx2) {
+    if (use_avx512) {
+        nc = wosac_ttc_filter_avx512(
+            ex, ey, eh, ehl, ehw, cn, sn, kMaxHeadingDiff, max_ld_cap,
+            vx, vy, vh, vhl, vhw, nv, cand_buf);
+    } else if (use_avx2) {
         nc = wosac_ttc_filter_avx2(
-            ex, ey, eh, ehl, ehw, cn, sn, kMaxHeadingDiff,
+            ex, ey, eh, ehl, ehw, cn, sn, kMaxHeadingDiff, max_ld_cap,
             vx, vy, vh, vhl, vhw, nv, cand_buf);
     } else
 #else
     (void)use_avx2;
+    (void)use_avx512;
 #endif
     {
         for (int32_t k = 0; k < nv; ++k) {
@@ -4007,6 +5494,7 @@ BBX_NO_FMA static inline float wosac_ttc_eval_ego(
             const float lat_off_ub = hl_abs * sy_ub + hw_abs + 1e-5f;
             if (!(abs_roty - ehw - lat_off_ub < 0.0f)) continue;
             const float lb = rx_m_ehl - (hl_abs + hw_abs * sy_ub + 1e-5f);
+            if (!(lb <= max_ld_cap)) continue;
             cand_buf[nc++] = {lb, rotx, abs_roty, yd, k};
         }
     }
@@ -4121,8 +5609,9 @@ BBX_NO_FMA torch::Tensor wosac_time_to_collision_cpu(
     const int64_t RT = R * T;
     const int64_t T_mid = T - 2;
     const bool const_box = (!len_3d && !wid_3d);
+    const bool use_avx512 = bbx_cpu_has_avx512f_avx2();
     const bool use_avx2 = bbx_cpu_has_avx2();
-    const size_t N_pad = static_cast<size_t>(N) + 8;
+    const size_t N_pad = static_cast<size_t>(N) + 16;
 
     if (R >= 4) {
         // Parallelize over rollouts r = 0..R-1 with L2-resident (T_mid, N) transpose per rollout
@@ -4216,7 +5705,7 @@ BBX_NO_FMA torch::Tensor wosac_time_to_collision_cpu(
                             vx.data(), vy.data(), vh.data(), vspd.data(),
                             vhl.data(), vhw.data(), nv,
                             kMaxHeadingDiff, kMaxHeadingDiffSmall, kSmallOverlap, kMaxTTC,
-                            use_avx2, cand_buf.data());
+                            use_avx2, cand_buf.data(), use_avx512);
                     }
                 }
             }
@@ -4267,12 +5756,310 @@ BBX_NO_FMA torch::Tensor wosac_time_to_collision_cpu(
                         vx.data(), vy.data(), vh.data(), vspd.data(),
                         vhl.data(), vhw.data(), nv,
                         kMaxHeadingDiff, kMaxHeadingDiffSmall, kSmallOverlap, kMaxTTC,
-                        use_avx2, cand_buf.data());
+                        use_avx2, cand_buf.data(), use_avx512);
                 }
             }
         });
     }
     return out;
+}
+
+BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interaction_batch_cpu(
+        torch::Tensor center_x,
+        torch::Tensor center_y,
+        torch::Tensor heading,
+        torch::Tensor valid,
+        torch::Tensor length,
+        torch::Tensor width,
+        torch::Tensor agent_order,
+        torch::Tensor scen_ag_starts,
+        torch::Tensor scen_ag_ends,
+        torch::Tensor eval_to_result,
+        torch::Tensor ref_valid,
+        int64_t E,
+        int64_t R_use,
+        double corner_rounding_factor,
+        double seconds_per_step,
+        int64_t num_workers) {
+    TORCH_CHECK(center_x.device().is_cpu() && center_y.device().is_cpu() && heading.device().is_cpu(),
+                "wosac_interaction_batch_cpu expects CPU tensors");
+    auto cx_c = center_x.to(torch::kFloat32).contiguous();
+    auto cy_c = center_y.to(torch::kFloat32).contiguous();
+    auto h_c = heading.to(torch::kFloat32).contiguous();
+    const bool has_valid = (valid.numel() > 0);
+    auto v_c = has_valid ? valid.to(torch::kBool).contiguous() : torch::empty({0}, torch::kBool);
+    auto len_c = length.to(torch::kFloat32).contiguous();
+    auto wid_c = width.to(torch::kFloat32).contiguous();
+    auto ag_ord_c = agent_order.to(torch::kInt64).contiguous();
+    auto sag_s_c = scen_ag_starts.to(torch::kInt64).contiguous();
+    auto sag_e_c = scen_ag_ends.to(torch::kInt64).contiguous();
+    auto ev2res_c = eval_to_result.to(torch::kInt64).contiguous();
+    auto rv_c = ref_valid.to(torch::kBool).contiguous();
+
+    const int64_t R_full = cx_c.size(1);
+    const int64_t T = cx_c.size(2);
+    const int64_t S = sag_s_c.size(0);
+    TORCH_CHECK(R_use >= 1 && R_use <= R_full, "Invalid R_use");
+
+    constexpr float kLargeDist = 1e10f;
+    constexpr float kMaxTTC = 5.0f;
+    constexpr float kCollThresh = 0.0f;
+    auto fopts = torch::TensorOptions().dtype(torch::kFloat32);
+    auto bopts = torch::TensorOptions().dtype(torch::kBool);
+    auto dist_out = torch::full({E, R_use, T}, kLargeDist, fopts);
+    auto coll_ind = torch::zeros({E, R_use}, bopts);
+    auto ttc_out = torch::full({E, R_use, T}, kMaxTTC, fopts);
+    if (E == 0 || S == 0 || T == 0) {
+        return {dist_out, coll_ind, ttc_out};
+    }
+
+    const float* cx_p = cx_c.data_ptr<float>();
+    const float* cy_p = cy_c.data_ptr<float>();
+    const float* h_p = h_c.data_ptr<float>();
+    const bool* v_p = has_valid ? v_c.data_ptr<bool>() : nullptr;
+    const float* len_p = len_c.data_ptr<float>();
+    const float* wid_p = wid_c.data_ptr<float>();
+    const int64_t* ag_ord_p = ag_ord_c.data_ptr<int64_t>();
+    const int64_t* sag_s_p = sag_s_c.data_ptr<int64_t>();
+    const int64_t* sag_e_p = sag_e_c.data_ptr<int64_t>();
+    const int64_t* ev2res_p = ev2res_c.data_ptr<int64_t>();
+    const bool* rv_p = rv_c.data_ptr<bool>();
+
+    float* dist_p = dist_out.data_ptr<float>();
+    bool* coll_p = coll_ind.data_ptr<bool>();
+    float* ttc_p = ttc_out.data_ptr<float>();
+
+    const float crf_half = static_cast<float>(0.5 * corner_rounding_factor);
+    const float inv_dt = static_cast<float>(1.0 / seconds_per_step);
+    const float kMaxHeadingDiff = static_cast<float>(75.0 * M_PI / 180.0);
+    const float kMaxHeadingDiffSmall = static_cast<float>(10.0 * M_PI / 180.0);
+    constexpr float kSmallOverlap = 0.5f;
+    const int64_t RT = R_use * T;
+    const int64_t T_mid = (T > 2) ? (T - 2) : 0;
+    const bool use_avx512 = bbx_cpu_has_avx512f_avx2();
+    const bool use_avx2 = bbx_cpu_has_avx2();
+
+    // LPT sort scenarios by N_ag^2 descending so heaviest scenarios run first
+    std::vector<int64_t> scen_lpt(static_cast<size_t>(S));
+    std::iota(scen_lpt.begin(), scen_lpt.end(), 0);
+    if (num_workers > 1 && S > 1) {
+        std::vector<int64_t> weights(static_cast<size_t>(S));
+        for (int64_t s = 0; s < S; ++s) {
+            const int64_t na = sag_e_p[s] - sag_s_p[s];
+            weights[s] = na * na;
+        }
+        std::sort(scen_lpt.begin(), scen_lpt.end(), [&](int64_t a, int64_t b) {
+            return weights[a] > weights[b];
+        });
+    }
+
+    struct WorkerScratch {
+        std::vector<int64_t> local_ev, res_ev, orig_ev;
+        std::vector<float> r_sl, r_sw, r_shr, r_rmax, r_hl, r_hw;
+        std::vector<float> tx, ty, th, tspd, spd_row;
+        std::vector<uint8_t> tv;
+        std::vector<int32_t> n_to_v;
+        std::vector<float> vx, vy, vh, vsl, vsw, vshr, vrmax, vhl, vhw, vspd, d2_buf;
+        std::vector<int32_t> cand_buf;
+        std::vector<WosacBoxCache> bcache;
+        std::vector<WosacTtcCand> ttc_cand_buf;
+    };
+    const int64_t n_threads = std::max<int64_t>(1, std::min<int64_t>(num_workers, S));
+    std::vector<WorkerScratch> scratches(static_cast<size_t>(n_threads));
+
+    bbx_parallel_for_workers(S, n_threads, [&](int64_t job_idx, int64_t tid) {
+        const int64_t s = scen_lpt[static_cast<size_t>(job_idx)];
+        const int64_t ag0 = sag_s_p[s], ag1 = sag_e_p[s];
+        const int64_t N = ag1 - ag0;
+        if (N <= 1) return;
+
+        WorkerScratch& ws = scratches[static_cast<size_t>(tid)];
+        ws.local_ev.clear();
+        ws.res_ev.clear();
+        ws.orig_ev.clear();
+        for (int64_t n = 0; n < N; ++n) {
+            const int64_t orig_n = ag_ord_p[ag0 + n];
+            const int64_t re = ev2res_p[orig_n];
+            if (re >= 0) {
+                ws.local_ev.push_back(n);
+                ws.res_ev.push_back(re);
+                ws.orig_ev.push_back(orig_n);
+            }
+        }
+        const int64_t E_s = static_cast<int64_t>(ws.local_ev.size());
+        if (E_s == 0) return;
+
+        const size_t Nu = static_cast<size_t>(N);
+        const size_t N_pad = Nu + 16;
+        const size_t TN = static_cast<size_t>(T) * Nu;
+        const size_t TMN = static_cast<size_t>(T_mid) * Nu;
+        ws.r_sl.resize(Nu); ws.r_sw.resize(Nu); ws.r_shr.resize(Nu);
+        ws.r_rmax.resize(Nu); ws.r_hl.resize(Nu); ws.r_hw.resize(Nu);
+        ws.tx.resize(TN); ws.ty.resize(TN); ws.th.resize(TN);
+        if (has_valid) ws.tv.resize(TN);
+        if (T_mid > 0) {
+            ws.tspd.resize(TMN);
+            ws.spd_row.resize(static_cast<size_t>(T_mid));
+        }
+        ws.n_to_v.resize(Nu);
+        if (ws.vx.size() < N_pad) {
+            ws.vx.assign(N_pad, 0.0f); ws.vy.assign(N_pad, 0.0f); ws.vh.assign(N_pad, 0.0f);
+            ws.vsl.assign(N_pad, 0.0f); ws.vsw.assign(N_pad, 0.0f);
+            ws.vshr.assign(N_pad, 0.0f); ws.vrmax.assign(N_pad, 0.0f);
+            ws.vhl.assign(N_pad, 0.0f); ws.vhw.assign(N_pad, 0.0f);
+            ws.vspd.assign(N_pad, 0.0f); ws.d2_buf.assign(N_pad, 0.0f);
+        }
+        ws.cand_buf.resize(Nu);
+        ws.bcache.resize(Nu);
+        ws.ttc_cand_buf.resize(Nu);
+
+        // Precompute static per-agent box geometry once for all R_use rollouts
+        for (int64_t n = 0; n < N; ++n) {
+            const int64_t orig_n = ag_ord_p[ag0 + n];
+            const float l = len_p[orig_n];
+            const float w = wid_p[orig_n];
+            const float min_lw = (l < w) ? l : w;
+            const float shr = min_lw * crf_half;
+            const float sl = l - 2.0f * shr;
+            const float sw = w - 2.0f * shr;
+            ws.r_sl[n] = sl;
+            ws.r_sw[n] = sw;
+            ws.r_shr[n] = shr;
+            ws.r_rmax[n] = 0.5f * std::sqrt(sl * sl + sw * sw) + shr;
+            ws.r_hl[n] = l * 0.5f;
+            ws.r_hw[n] = w * 0.5f;
+        }
+
+        const int64_t* ev_local_p = ws.local_ev.data();
+        const int64_t* res_ev_p = ws.res_ev.data();
+        const int64_t* orig_ev_p = ws.orig_ev.data();
+
+        for (int64_t r = 0; r < R_use; ++r) {
+            // Single shared (N, T) -> (T, N) transpose + speed calculation for nearest_obj & TTC
+            for (int64_t n = 0; n < N; ++n) {
+                const int64_t orig_n = ag_ord_p[ag0 + n];
+                const int64_t src_off = (orig_n * R_full + r) * T;
+                const float* sx = cx_p + src_off;
+                const float* sy = cy_p + src_off;
+                const float* sh = h_p + src_off;
+                for (int64_t t = 0; t < T; ++t) {
+                    const size_t dst = static_cast<size_t>(t * N + n);
+                    ws.tx[dst] = sx[t];
+                    ws.ty[dst] = sy[t];
+                    ws.th[dst] = sh[t];
+                }
+                if (has_valid) {
+                    const bool* sv = v_p + src_off;
+                    for (int64_t t = 0; t < T; ++t) {
+                        ws.tv[static_cast<size_t>(t * N + n)] = sv[t] ? 1u : 0u;
+                    }
+                }
+                if (T_mid > 0) {
+#if BBX_HAVE_X86_SIMD
+                    if (use_avx2) {
+                        wosac_ttc_speed_avx2(sx, sy, T_mid, inv_dt, ws.spd_row.data());
+                    } else
+#endif
+                    {
+                        for (int64_t tm = 0; tm < T_mid; ++tm) {
+                            const float dx = (sx[tm + 2] - sx[tm]) * 0.5f;
+                            const float dy = (sy[tm + 2] - sy[tm]) * 0.5f;
+                            ws.spd_row[tm] = std::sqrt(dx * dx + dy * dy) * inv_dt;
+                        }
+                    }
+                    for (int64_t tm = 0; tm < T_mid; ++tm) {
+                        ws.tspd[static_cast<size_t>(tm * N + n)] = ws.spd_row[tm];
+                    }
+                }
+            }
+
+            for (int64_t t = 0; t < T; ++t) {
+                const int64_t rt = r * T + t;
+                const size_t t_base = static_cast<size_t>(t * N);
+                const float* tx_t = ws.tx.data() + t_base;
+                const float* ty_t = ws.ty.data() + t_base;
+                const float* th_t = ws.th.data() + t_base;
+                const bool do_ttc = (t >= 1 && t <= T - 2);
+                const float* tspd_t = do_ttc ? (ws.tspd.data() + static_cast<size_t>((t - 1) * N)) : nullptr;
+
+                int32_t nv = 0;
+                if (!has_valid) {
+                    nv = static_cast<int32_t>(N);
+                    for (int64_t n = 0; n < N; ++n) {
+                        ws.n_to_v[n] = static_cast<int32_t>(n);
+                        ws.vx[n] = tx_t[n];
+                        ws.vy[n] = ty_t[n];
+                        ws.vh[n] = th_t[n];
+                        ws.vsl[n] = ws.r_sl[n];
+                        ws.vsw[n] = ws.r_sw[n];
+                        ws.vshr[n] = ws.r_shr[n];
+                        ws.vrmax[n] = ws.r_rmax[n];
+                        if (do_ttc) {
+                            ws.vhl[n] = ws.r_hl[n];
+                            ws.vhw[n] = ws.r_hw[n];
+                            ws.vspd[n] = tspd_t[n];
+                        }
+                        ws.bcache[n].ready = 0u;
+                    }
+                } else {
+                    const uint8_t* tv_t = ws.tv.data() + t_base;
+                    for (int64_t n = 0; n < N; ++n) {
+                        if (!tv_t[n]) {
+                            ws.n_to_v[n] = -1;
+                            continue;
+                        }
+                        const int32_t slot = nv++;
+                        ws.n_to_v[n] = slot;
+                        ws.vx[slot] = tx_t[n];
+                        ws.vy[slot] = ty_t[n];
+                        ws.vh[slot] = th_t[n];
+                        ws.vsl[slot] = ws.r_sl[n];
+                        ws.vsw[slot] = ws.r_sw[n];
+                        ws.vshr[slot] = ws.r_shr[n];
+                        ws.vrmax[slot] = ws.r_rmax[n];
+                        if (do_ttc) {
+                            ws.vhl[slot] = ws.r_hl[n];
+                            ws.vhw[slot] = ws.r_hw[n];
+                            ws.vspd[slot] = tspd_t[n];
+                        }
+                        ws.bcache[slot].ready = 0u;
+                    }
+                }
+
+                wosac_nearest_solve_timestep(
+                    E_s, RT, rt, nv, ev_local_p, ws.n_to_v.data(),
+                    ws.vx.data(), ws.vy.data(), ws.vh.data(),
+                    ws.vsl.data(), ws.vsw.data(), ws.vshr.data(), ws.vrmax.data(),
+                    ws.bcache.data(), ws.d2_buf.data(), ws.cand_buf.data(),
+                    use_avx2, dist_p, res_ev_p, use_avx512);
+
+                // Fused collision indication reduction (avoids 137 MB (E, R, T) bool buffer)
+                for (int64_t e = 0; e < E_s; ++e) {
+                    const int64_t re = res_ev_p[e];
+                    if (rv_p[orig_ev_p[e] * T + t] && dist_p[re * RT + rt] < kCollThresh) {
+                        coll_p[re * R_use + r] = true;
+                    }
+                }
+
+                if (do_ttc) {
+                    const float spd0 = tspd_t[0];
+                    for (int64_t e = 0; e < E_s; ++e) {
+                        const int64_t ln = ev_local_p[e];
+                        const int64_t re = res_ev_p[e];
+                        ttc_p[re * RT + rt] = wosac_ttc_eval_ego(
+                            tx_t[ln], ty_t[ln], th_t[ln], tspd_t[ln],
+                            ws.r_hl[ln], ws.r_hw[ln], spd0,
+                            ws.vx.data(), ws.vy.data(), ws.vh.data(), ws.vspd.data(),
+                            ws.vhl.data(), ws.vhw.data(), nv,
+                            kMaxHeadingDiff, kMaxHeadingDiffSmall, kSmallOverlap, kMaxTTC,
+                            use_avx2, ws.ttc_cand_buf.data(), use_avx512);
+                    }
+                }
+            }
+        }
+    });
+
+    return {dist_out, coll_ind, ttc_out};
 }
 
 // ============================================================================
@@ -4587,6 +6374,561 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> wosac_kin
             B, T, seconds_per_step);
     }
     return {ls, la, dh, d2h};
+}
+
+// ============================================================================
+// Multi-threaded In-Process WOSAC Utility Kernels (explicit std::thread num_workers)
+// ============================================================================
+bool wosac_check_identical_rollouts_cpu(
+        torch::Tensor sim_x,
+        torch::Tensor sim_y,
+        torch::Tensor sim_heading,
+        int64_t num_workers) {
+    TORCH_CHECK(sim_x.device().is_cpu() && sim_y.device().is_cpu() && sim_heading.device().is_cpu(),
+                "wosac_check_identical_rollouts_cpu expects CPU tensors");
+    TORCH_CHECK(sim_x.dim() == 3 && sim_y.sizes() == sim_x.sizes() && sim_heading.sizes() == sim_x.sizes(),
+                "wosac_check_identical_rollouts_cpu expects matching 3D (N, R, T) tensors");
+    const int64_t N = sim_x.size(0);
+    const int64_t R = sim_x.size(1);
+    const int64_t T = sim_x.size(2);
+    if (R <= 1 || N == 0 || T == 0) return true;
+
+    auto xc = sim_x.contiguous();
+    auto yc = sim_y.contiguous();
+    auto hc = sim_heading.contiguous();
+    if (xc.scalar_type() != torch::kFloat32 || yc.scalar_type() != torch::kFloat32 ||
+        hc.scalar_type() != torch::kFloat32) {
+        xc = xc.to(torch::kFloat64).contiguous();
+        yc = yc.to(torch::kFloat64).contiguous();
+        hc = hc.to(torch::kFloat64).contiguous();
+        const double* xp = xc.data_ptr<double>();
+        const double* yp = yc.data_ptr<double>();
+        const double* hp = hc.data_ptr<double>();
+        const int64_t RT = R * T;
+        if (!(xp[T] == xp[0] && xp[T + T - 1] == xp[T - 1])) return false;
+        std::atomic<bool> all_eq{true};
+        bbx_parallel_for_chunks(N, num_workers, 64, [&](int64_t a0, int64_t a1, int64_t) {
+            for (int64_t a = a0; a < a1; ++a) {
+                if (!all_eq.load(std::memory_order_relaxed)) return;
+                const double* x0 = xp + a * RT;
+                const double* y0 = yp + a * RT;
+                const double* h0 = hp + a * RT;
+                for (int64_t r = 1; r < R; ++r) {
+                    const double* xr = x0 + r * T;
+                    const double* yr = y0 + r * T;
+                    const double* hr = h0 + r * T;
+                    for (int64_t t = 0; t < T; ++t) {
+                        if (!(xr[t] == x0[t] && yr[t] == y0[t] && hr[t] == h0[t])) {
+                            all_eq.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        return all_eq.load(std::memory_order_relaxed);
+    }
+
+    const float* xp = xc.data_ptr<float>();
+    const float* yp = yc.data_ptr<float>();
+    const float* hp = hc.data_ptr<float>();
+    const int64_t RT = R * T;
+    if (!(xp[T] == xp[0] && xp[T + T - 1] == xp[T - 1])) return false;
+    std::atomic<bool> all_eq{true};
+    bbx_parallel_for_chunks(N, num_workers, 64, [&](int64_t a0, int64_t a1, int64_t) {
+        for (int64_t a = a0; a < a1; ++a) {
+            if (!all_eq.load(std::memory_order_relaxed)) return;
+            const float* x0 = xp + a * RT;
+            const float* y0 = yp + a * RT;
+            const float* h0 = hp + a * RT;
+            for (int64_t r = 1; r < R; ++r) {
+                const float* xr = x0 + r * T;
+                const float* yr = y0 + r * T;
+                const float* hr = h0 + r * T;
+                for (int64_t t = 0; t < T; ++t) {
+                    if (!(xr[t] == x0[t] && yr[t] == y0[t] && hr[t] == h0[t])) {
+                        all_eq.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    return all_eq.load(std::memory_order_relaxed);
+}
+
+static double bbx_pairwise_sum_f64(const double* a, int64_t n) {
+    if (n <= 8) {
+        double s = 0.0;
+        for (int64_t i = 0; i < n; ++i) s += a[i];
+        return s;
+    }
+    const int64_t mid = n / 2;
+    return bbx_pairwise_sum_f64(a, mid) + bbx_pairwise_sum_f64(a + mid, n - mid);
+}
+
+BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor> wosac_displacement_error_mt_cpu(
+        torch::Tensor sim_x,
+        torch::Tensor sim_y,
+        torch::Tensor ref_x,
+        torch::Tensor ref_y,
+        torch::Tensor ref_valid,
+        torch::Tensor eval_indices,
+        int64_t R_use,
+        int64_t num_workers) {
+    TORCH_CHECK(sim_x.device().is_cpu() && ref_x.device().is_cpu(),
+                "wosac_displacement_error_mt_cpu expects CPU tensors");
+    auto sx_c = sim_x.to(torch::kFloat32).contiguous();
+    auto sy_c = sim_y.to(torch::kFloat32).contiguous();
+    auto rx_c = ref_x.to(torch::kFloat32).contiguous();
+    auto ry_c = ref_y.to(torch::kFloat32).contiguous();
+    auto rv_c = ref_valid.to(torch::kBool).contiguous();
+    auto ev_c = eval_indices.to(torch::kInt64).contiguous();
+
+    const int64_t R_full = sx_c.size(1);
+    const int64_t T = sx_c.size(2);
+    const int64_t E = ev_c.size(0);
+    TORCH_CHECK(R_use >= 1 && R_use <= R_full, "Invalid R_use");
+
+    auto opts = torch::TensorOptions().dtype(torch::kFloat64);
+    auto ade_out = torch::empty({E}, opts);
+    auto min_ade_out = torch::empty({E}, opts);
+    if (E == 0) return {ade_out, min_ade_out};
+
+    const float* sx_p = sx_c.data_ptr<float>();
+    const float* sy_p = sy_c.data_ptr<float>();
+    const float* rx_p = rx_c.data_ptr<float>();
+    const float* ry_p = ry_c.data_ptr<float>();
+    const bool* rv_p = rv_c.data_ptr<bool>();
+    const int64_t* ev_p = ev_c.data_ptr<int64_t>();
+    double* ade_p = ade_out.data_ptr<double>();
+    double* min_p = min_ade_out.data_ptr<double>();
+
+    bbx_parallel_for_chunks(E, num_workers, 32, [&](int64_t e0, int64_t e1, int64_t) {
+        std::vector<double> disp_buf(static_cast<size_t>(T));
+        std::vector<double> ade_r(static_cast<size_t>(R_use));
+        for (int64_t e = e0; e < e1; ++e) {
+            const int64_t orig_n = ev_p[e];
+            const float* rx = rx_p + orig_n * T;
+            const float* ry = ry_p + orig_n * T;
+            const bool* rv = rv_p + orig_n * T;
+            int64_t vcnt = 0;
+            for (int64_t t = 0; t < T; ++t) vcnt += rv[t] ? 1 : 0;
+            const double denom = static_cast<double>(vcnt > 1 ? vcnt : 1);
+
+            double best_ade = std::numeric_limits<double>::infinity();
+            bool any_nan = false;
+            for (int64_t r = 0; r < R_use; ++r) {
+                const int64_t soff = (orig_n * R_full + r) * T;
+                const float* sx = sx_p + soff;
+                const float* sy = sy_p + soff;
+                for (int64_t t = 0; t < T; ++t) {
+                    if (rv[t]) {
+                        disp_buf[t] = static_cast<double>(std::hypotf(sx[t] - rx[t], sy[t] - ry[t]));
+                    } else {
+                        disp_buf[t] = 0.0;
+                    }
+                }
+                const double a = bbx_pairwise_sum_f64(disp_buf.data(), T) / denom;
+                ade_r[r] = a;
+                if (std::isnan(a)) {
+                    any_nan = true;
+                } else if (!any_nan && a < best_ade) {
+                    best_ade = a;
+                }
+            }
+            ade_p[e] = bbx_pairwise_sum_f64(ade_r.data(), R_use) / static_cast<double>(R_use);
+            min_p[e] = any_nan ? std::numeric_limits<double>::quiet_NaN() : best_ade;
+        }
+    });
+    return {ade_out, min_ade_out};
+}
+
+template <typename Txy, typename Th>
+BBX_NO_FMA static void wosac_kinematic_features_mt_impl(
+        const Txy* xp, const Txy* yp, const Th* hp,
+        const int64_t* ev_p,
+        double* ls_p, double* la_p, double* dh_p, double* d2h_p,
+        int64_t E, int64_t R_full, int64_t R_use, int64_t T,
+        double seconds_per_step, int64_t num_workers) {
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double dt2 = seconds_per_step * seconds_per_step;
+    bbx_parallel_for_chunks(E, num_workers, 32, [&](int64_t e0, int64_t e1, int64_t) {
+        double stack_dhs[128];
+        std::vector<double> heap_dhs;
+        double* dhs = stack_dhs;
+        if (T > 128) {
+            heap_dhs.resize(static_cast<size_t>(T));
+            dhs = heap_dhs.data();
+        }
+        for (int64_t e = e0; e < e1; ++e) {
+            const int64_t orig_n = ev_p[e];
+            for (int64_t r = 0; r < R_use; ++r) {
+                const int64_t src_off = (orig_n * R_full + r) * T;
+                const int64_t dst_off = (e * R_use + r) * T;
+                const Txy* xr = xp + src_off;
+                const Txy* yr = yp + src_off;
+                const Th* hr = hp + src_off;
+                double* lsr = ls_p + dst_off;
+                double* lar = la_p + dst_off;
+                double* dhr = dh_p + dst_off;
+                double* d2hr = d2h_p + dst_off;
+
+                if (T <= 2) {
+                    for (int64_t t = 0; t < T; ++t) {
+                        lsr[t] = qnan; lar[t] = qnan; dhr[t] = qnan; d2hr[t] = qnan;
+                    }
+                    continue;
+                }
+                lsr[0] = qnan; lsr[T - 1] = qnan;
+                dhr[0] = qnan; dhr[T - 1] = qnan;
+                dhs[0] = qnan; dhs[T - 1] = qnan;
+                for (int64_t t = 1; t < T - 1; ++t) {
+                    const Txy dxt = (xr[t + 1] - xr[t - 1]) / static_cast<Txy>(2);
+                    const Txy dyt = (yr[t + 1] - yr[t - 1]) / static_cast<Txy>(2);
+                    const double dx = static_cast<double>(dxt);
+                    const double dy = static_cast<double>(dyt);
+                    lsr[t] = std::sqrt(dx * dx + dy * dy) / seconds_per_step;
+
+                    const Th dht = (hr[t + 1] - hr[t - 1]) / static_cast<Th>(2);
+                    const double dh_step = bbx_wrap_angle_py(static_cast<double>(dht) * 2.0) / 2.0;
+                    dhs[t] = dh_step;
+                    dhr[t] = dh_step / seconds_per_step;
+                }
+
+                if (T <= 4) {
+                    for (int64_t t = 0; t < T; ++t) {
+                        lar[t] = qnan; d2hr[t] = qnan;
+                    }
+                    continue;
+                }
+                lar[0] = qnan; lar[1] = qnan; lar[T - 2] = qnan; lar[T - 1] = qnan;
+                d2hr[0] = qnan; d2hr[1] = qnan; d2hr[T - 2] = qnan; d2hr[T - 1] = qnan;
+                for (int64_t t = 2; t < T - 2; ++t) {
+                    lar[t] = ((lsr[t + 1] - lsr[t - 1]) / 2.0) / seconds_per_step;
+                    const double d2h_cd = (dhs[t + 1] - dhs[t - 1]) / 2.0;
+                    const double d2h_step = bbx_wrap_angle_py(d2h_cd * 2.0) / 2.0;
+                    d2hr[t] = d2h_step / dt2;
+                }
+            }
+        }
+    });
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> wosac_kinematic_features_mt_cpu(
+        torch::Tensor x,
+        torch::Tensor y,
+        torch::Tensor heading,
+        torch::Tensor eval_indices,
+        int64_t R_use,
+        double seconds_per_step,
+        int64_t num_workers) {
+    TORCH_CHECK(x.device().is_cpu() && y.device().is_cpu() && heading.device().is_cpu(),
+                "wosac_kinematic_features_mt_cpu expects CPU tensors");
+    TORCH_CHECK(x.dim() == 3 && y.sizes() == x.sizes() && heading.sizes() == x.sizes(),
+                "wosac_kinematic_features_mt_cpu expects matching 3D (N, R, T) tensors");
+    auto xc = x.contiguous();
+    auto yc = y.contiguous();
+    auto hc = heading.contiguous();
+    auto ev_c = eval_indices.to(torch::kInt64).contiguous();
+
+    const int64_t R_full = xc.size(1);
+    const int64_t T = xc.size(2);
+    const int64_t E = ev_c.size(0);
+    TORCH_CHECK(R_use >= 1 && R_use <= R_full, "Invalid R_use");
+
+    auto opts = torch::TensorOptions().dtype(torch::kFloat64);
+    auto ls = torch::empty({E, R_use, T}, opts);
+    auto la = torch::empty({E, R_use, T}, opts);
+    auto dh = torch::empty({E, R_use, T}, opts);
+    auto d2h = torch::empty({E, R_use, T}, opts);
+    if (E == 0 || T == 0) return {ls, la, dh, d2h};
+
+    const int64_t* ev_p = ev_c.data_ptr<int64_t>();
+    const bool xy_f32 = (xc.scalar_type() == torch::kFloat32 && yc.scalar_type() == torch::kFloat32);
+    const bool h_f32 = (hc.scalar_type() == torch::kFloat32);
+    if (xy_f32 && h_f32) {
+        wosac_kinematic_features_mt_impl(
+            xc.data_ptr<float>(), yc.data_ptr<float>(), hc.data_ptr<float>(), ev_p,
+            ls.data_ptr<double>(), la.data_ptr<double>(), dh.data_ptr<double>(), d2h.data_ptr<double>(),
+            E, R_full, R_use, T, seconds_per_step, num_workers);
+    } else if (xy_f32) {
+        auto hd = hc.to(torch::kFloat64).contiguous();
+        wosac_kinematic_features_mt_impl(
+            xc.data_ptr<float>(), yc.data_ptr<float>(), hd.data_ptr<double>(), ev_p,
+            ls.data_ptr<double>(), la.data_ptr<double>(), dh.data_ptr<double>(), d2h.data_ptr<double>(),
+            E, R_full, R_use, T, seconds_per_step, num_workers);
+    } else if (h_f32) {
+        auto xd = xc.to(torch::kFloat64).contiguous();
+        auto yd = yc.to(torch::kFloat64).contiguous();
+        wosac_kinematic_features_mt_impl(
+            xd.data_ptr<double>(), yd.data_ptr<double>(), hc.data_ptr<float>(), ev_p,
+            ls.data_ptr<double>(), la.data_ptr<double>(), dh.data_ptr<double>(), d2h.data_ptr<double>(),
+            E, R_full, R_use, T, seconds_per_step, num_workers);
+    } else {
+        auto xd = xc.to(torch::kFloat64).contiguous();
+        auto yd = yc.to(torch::kFloat64).contiguous();
+        auto hd = hc.to(torch::kFloat64).contiguous();
+        wosac_kinematic_features_mt_impl(
+            xd.data_ptr<double>(), yd.data_ptr<double>(), hd.data_ptr<double>(), ev_p,
+            ls.data_ptr<double>(), la.data_ptr<double>(), dh.data_ptr<double>(), d2h.data_ptr<double>(),
+            E, R_full, R_use, T, seconds_per_step, num_workers);
+    }
+    return {ls, la, dh, d2h};
+}
+
+template <typename TLog, typename TSim>
+BBX_NO_FMA static void wosac_histogram_ll_timeseries_mt_impl(
+        const TLog* log_p,
+        const TSim* sim_p,
+        double* out_p,
+        int64_t A, int64_t R_stored, int64_t R_effective, int64_t T,
+        double min_val, double max_val,
+        int64_t num_bins, double additive_smoothing,
+        bool treat_timesteps_independently,
+        int64_t num_workers) {
+    std::vector<double> edges(static_cast<size_t>(num_bins) + 1);
+    edges[0] = min_val;
+    const bool valid_range = (num_bins > 1 && max_val > min_val);
+    const double step = valid_range ? ((max_val - min_val) / static_cast<double>(num_bins)) : 0.0;
+    const double inv_step = (valid_range && step > 0.0) ? (1.0 / step) : 0.0;
+    if (num_bins > 1) {
+        for (int64_t b = 1; b < num_bins; ++b) {
+            edges[b] = static_cast<double>(b) * step + min_val;
+        }
+    }
+    edges[num_bins] = max_val;
+    const double* ep = edges.data();
+    const double smooth_total = static_cast<double>(num_bins) * additive_smoothing;
+    const int64_t last_bin = num_bins - 1;
+
+    auto find_bin = [=](double v) -> int64_t {
+        if (!valid_range) return last_bin;
+        const double vc = (v < min_val) ? min_val : ((v > max_val) ? max_val : v);
+        int64_t b = static_cast<int64_t>((vc - min_val) * inv_step);
+        if (b < 0) b = 0;
+        else if (b > last_bin) b = last_bin;
+        while (b < last_bin && vc >= ep[b + 1]) ++b;
+        while (b > 0 && vc < ep[b]) --b;
+        return b;
+    };
+
+    const bool broadcast_det = (R_stored == 1 && R_effective > 1);
+    const int64_t RT = R_stored * T;
+
+    if (broadcast_det) {
+        if (treat_timesteps_independently) {
+            bbx_parallel_for_chunks(A, num_workers, 32, [&](int64_t a0, int64_t a1, int64_t) {
+                int64_t stack_counts[64];
+                double stack_logp[64];
+                std::vector<int64_t> heap_counts;
+                std::vector<double> heap_logp;
+                int64_t* counts = stack_counts;
+                double* logp = stack_logp;
+                if (num_bins > 64) {
+                    heap_counts.resize(static_cast<size_t>(num_bins));
+                    heap_logp.resize(static_cast<size_t>(num_bins));
+                    counts = heap_counts.data();
+                    logp = heap_logp.data();
+                }
+                for (int64_t a = a0; a < a1; ++a) {
+                    std::memset(counts, 0, static_cast<size_t>(num_bins) * sizeof(int64_t));
+                    const TSim* sp = sim_p + a * T;
+                    int64_t valid_cnt = 0;
+                    for (int64_t t = 0; t < T; ++t) {
+                        const double sv = static_cast<double>(sp[t]);
+                        if (std::isnan(sv)) continue;
+                        counts[find_bin(sv)]++;
+                        ++valid_cnt;
+                    }
+                    const double denom = static_cast<double>(valid_cnt * R_effective) + smooth_total;
+                    for (int64_t b = 0; b < num_bins; ++b) {
+                        logp[b] = std::log((static_cast<double>(counts[b] * R_effective) + additive_smoothing) / denom);
+                    }
+                    const TLog* lp = log_p + a * T;
+                    double* op = out_p + a * T;
+                    for (int64_t t = 0; t < T; ++t) {
+                        const double lv = static_cast<double>(lp[t]);
+                        const int64_t lb = std::isnan(lv) ? last_bin : find_bin(lv);
+                        op[t] = logp[lb];
+                    }
+                }
+            });
+        } else {
+            const double denom_valid = static_cast<double>(R_effective) + smooth_total;
+            const double log_p_match = std::log((static_cast<double>(R_effective) + additive_smoothing) / denom_valid);
+            const double log_p_miss = std::log(additive_smoothing / denom_valid);
+            const double log_p_nan = std::log(1.0 / static_cast<double>(num_bins));
+            bbx_parallel_for_chunks(A, num_workers, 64, [&](int64_t a0, int64_t a1, int64_t) {
+                for (int64_t a = a0; a < a1; ++a) {
+                    const TSim* sp = sim_p + a * T;
+                    const TLog* lp = log_p + a * T;
+                    double* op = out_p + a * T;
+                    for (int64_t t = 0; t < T; ++t) {
+                        const double sv = static_cast<double>(sp[t]);
+                        if (std::isnan(sv)) {
+                            op[t] = log_p_nan;
+                        } else {
+                            const double lv = static_cast<double>(lp[t]);
+                            const int64_t lb = std::isnan(lv) ? last_bin : find_bin(lv);
+                            const int64_t sb = find_bin(sv);
+                            op[t] = (lb == sb) ? log_p_match : log_p_miss;
+                        }
+                    }
+                }
+            });
+        }
+        return;
+    }
+
+    if (treat_timesteps_independently) {
+        bbx_parallel_for_chunks(A, num_workers, 32, [&](int64_t a0, int64_t a1, int64_t) {
+            int64_t stack_counts[64];
+            double stack_logp[64];
+            std::vector<int64_t> heap_counts;
+            std::vector<double> heap_logp;
+            int64_t* counts = stack_counts;
+            double* logp = stack_logp;
+            if (num_bins > 64) {
+                heap_counts.resize(static_cast<size_t>(num_bins));
+                heap_logp.resize(static_cast<size_t>(num_bins));
+                counts = heap_counts.data();
+                logp = heap_logp.data();
+            }
+            for (int64_t a = a0; a < a1; ++a) {
+                std::memset(counts, 0, static_cast<size_t>(num_bins) * sizeof(int64_t));
+                const TSim* sp = sim_p + a * RT;
+                int64_t valid_cnt = 0;
+                for (int64_t idx = 0; idx < RT; ++idx) {
+                    const double sv = static_cast<double>(sp[idx]);
+                    if (std::isnan(sv)) continue;
+                    counts[find_bin(sv)]++;
+                    ++valid_cnt;
+                }
+                const double denom = static_cast<double>(valid_cnt) + smooth_total;
+                for (int64_t b = 0; b < num_bins; ++b) {
+                    logp[b] = std::log((static_cast<double>(counts[b]) + additive_smoothing) / denom);
+                }
+                const TLog* lp = log_p + a * T;
+                double* op = out_p + a * T;
+                for (int64_t t = 0; t < T; ++t) {
+                    const double lv = static_cast<double>(lp[t]);
+                    const int64_t lb = std::isnan(lv) ? last_bin : find_bin(lv);
+                    op[t] = logp[lb];
+                }
+            }
+        });
+    } else {
+        bbx_parallel_for_chunks(A, num_workers, 32, [&](int64_t a0, int64_t a1, int64_t) {
+            for (int64_t a = a0; a < a1; ++a) {
+                const TSim* sp = sim_p + a * RT;
+                const TLog* lp = log_p + a * T;
+                double* op = out_p + a * T;
+                for (int64_t t = 0; t < T; ++t) {
+                    const double lv = static_cast<double>(lp[t]);
+                    const int64_t lb = std::isnan(lv) ? last_bin : find_bin(lv);
+                    int64_t match_cnt = 0;
+                    int64_t valid_cnt = 0;
+                    if (!valid_range) {
+                        for (int64_t r = 0; r < R_stored; ++r) {
+                            const double sv = static_cast<double>(sp[r * T + t]);
+                            if (!std::isnan(sv)) {
+                                ++valid_cnt;
+                                ++match_cnt;
+                            }
+                        }
+                    } else if (lb == 0) {
+                        const double hi = ep[1];
+                        for (int64_t r = 0; r < R_stored; ++r) {
+                            const double sv = static_cast<double>(sp[r * T + t]);
+                            if (std::isnan(sv)) continue;
+                            ++valid_cnt;
+                            if (sv < hi) ++match_cnt;
+                        }
+                    } else if (lb == last_bin) {
+                        const double lo = ep[last_bin];
+                        for (int64_t r = 0; r < R_stored; ++r) {
+                            const double sv = static_cast<double>(sp[r * T + t]);
+                            if (std::isnan(sv)) continue;
+                            ++valid_cnt;
+                            if (sv >= lo) ++match_cnt;
+                        }
+                    } else {
+                        const double lo = ep[lb];
+                        const double hi = ep[lb + 1];
+                        for (int64_t r = 0; r < R_stored; ++r) {
+                            const double sv = static_cast<double>(sp[r * T + t]);
+                            if (std::isnan(sv)) continue;
+                            ++valid_cnt;
+                            if (sv >= lo && sv < hi) ++match_cnt;
+                        }
+                    }
+                    const double denom = static_cast<double>(valid_cnt) + smooth_total;
+                    op[t] = std::log((static_cast<double>(match_cnt) + additive_smoothing) / denom);
+                }
+            }
+        });
+    }
+}
+
+torch::Tensor wosac_histogram_ll_timeseries_mt_cpu(
+        torch::Tensor log_values,
+        torch::Tensor sim_values,
+        int64_t R_effective,
+        double min_val,
+        double max_val,
+        int64_t num_bins,
+        double additive_smoothing,
+        bool treat_timesteps_independently,
+        int64_t num_workers) {
+    TORCH_CHECK(log_values.device().is_cpu() && sim_values.device().is_cpu(),
+                "wosac_histogram_ll_timeseries_mt_cpu expects CPU tensors");
+    TORCH_CHECK(log_values.dim() == 3 && sim_values.dim() == 3,
+                "log_values and sim_values must be 3D tensors");
+    TORCH_CHECK(log_values.size(1) == 1, "log_values must have shape (A, 1, T)");
+    const int64_t A = sim_values.size(0);
+    const int64_t R_stored = sim_values.size(1);
+    const int64_t T = sim_values.size(2);
+    TORCH_CHECK(log_values.size(0) == A && log_values.size(2) == T,
+                "log_values and sim_values shape mismatch");
+    TORCH_CHECK(num_bins >= 1, "num_bins must be >= 1");
+    TORCH_CHECK(R_effective == R_stored || (R_stored == 1 && R_effective >= 1),
+                "R_effective must equal R_stored or R_stored must be 1");
+
+    auto lc = log_values.contiguous();
+    auto sc = sim_values.contiguous();
+    auto out = torch::empty({A, T}, torch::TensorOptions().dtype(torch::kFloat64));
+    if (A == 0 || T == 0) return out;
+
+    const auto lt = lc.scalar_type();
+    const auto st = sc.scalar_type();
+    TORCH_CHECK((lt == torch::kFloat32 || lt == torch::kFloat64) &&
+                (st == torch::kFloat32 || st == torch::kFloat64),
+                "wosac_histogram_ll_timeseries_mt_cpu expects float32 or float64 tensors");
+
+    double* out_p = out.data_ptr<double>();
+    if (lt == torch::kFloat32 && st == torch::kFloat32) {
+        wosac_histogram_ll_timeseries_mt_impl(
+            lc.data_ptr<float>(), sc.data_ptr<float>(), out_p,
+            A, R_stored, R_effective, T, min_val, max_val, num_bins,
+            additive_smoothing, treat_timesteps_independently, num_workers);
+    } else if (lt == torch::kFloat64 && st == torch::kFloat64) {
+        wosac_histogram_ll_timeseries_mt_impl(
+            lc.data_ptr<double>(), sc.data_ptr<double>(), out_p,
+            A, R_stored, R_effective, T, min_val, max_val, num_bins,
+            additive_smoothing, treat_timesteps_independently, num_workers);
+    } else if (lt == torch::kFloat32 && st == torch::kFloat64) {
+        wosac_histogram_ll_timeseries_mt_impl(
+            lc.data_ptr<float>(), sc.data_ptr<double>(), out_p,
+            A, R_stored, R_effective, T, min_val, max_val, num_bins,
+            additive_smoothing, treat_timesteps_independently, num_workers);
+    } else {
+        wosac_histogram_ll_timeseries_mt_impl(
+            lc.data_ptr<double>(), sc.data_ptr<float>(), out_p,
+            A, R_stored, R_effective, T, min_val, max_val, num_bins,
+            additive_smoothing, treat_timesteps_independently, num_workers);
+    }
+    return out;
 }
 
 // ============================================================================
@@ -5672,12 +8014,15 @@ TORCH_LIBRARY(pufferlib, m) {
    m.def("compute_puff_advantage(Tensor(a!) values, Tensor(b!) rewards, Tensor(c!) terminations, Tensor(d!) truncations, Tensor(e!) importance, Tensor(f!) advantages, float gamma, float lambda, float rho_clip, float c_clip) -> ()");
    m.def("interpolate_polylines_batch(Tensor px_cat, Tensor py_cat, Tensor offsets, float distance, float split_distance) -> (Tensor, Tensor)");
    m.def("match_map_tokens_cpu(Tensor traj_flat_f64, Tensor sample_flat_f64, Tensor sample_sq_f64) -> Tensor");
+   m.def("prepare_map_codebook_cpu(Tensor sample_flat_f64, Tensor sample_sq_f64) -> int");
+   m.def("match_map_tokens_local_cpu(Tensor chunks_f32, Tensor cos_f32, Tensor sin_f32, Tensor sample_flat_f64, Tensor sample_sq_f64, int cb_handle) -> Tensor");
    m.def("fourier_embed_eval_cpu(Tensor c_in, Tensor freq_2pi, Tensor w0, Tensor b0, Tensor ln_w, Tensor ln_b, float ln_eps, Tensor w1, Tensor b1_sum, Tensor out_ln_w, Tensor out_ln_b, float out_ln_eps, Tensor out_w, Tensor out_b) -> Tensor");
    m.def("radius_2d_cpu(Tensor x, Tensor y, Tensor ptr_x, Tensor ptr_y, float r, int max_num_neighbors, bool exclude_self, bool swap_out) -> Tensor");
    m.def("smart_edge_attn_cpu(Tensor q, Tensor k, Tensor v, Tensor? r, Tensor? pr_w, Tensor? pr_b, float pr_eps, Tensor? w_krvr_t, Tensor? b_krvr, Tensor edge_index, int num_heads, int head_dim, float scale) -> Tensor");
    m.def("match_tokens_step_cpu(Tensor cur_local, Tensor cb, Tensor cb_sum) -> Tensor");
    m.def("prepare_motion_codebook_cpu(Tensor cb, Tensor cb_sum) -> int");
    m.def("match_tokens_step_update_cpu(Tensor cc_x, Tensor cc_y, Tensor(a!) prev_pos, Tensor(b!) prev_heading, Tensor cos_f32, Tensor sin_f32, Tensor valid_prev, Tensor cb, Tensor cb_sum, Tensor(c!) token_indices, Tensor(d!) token_contours, int step_idx, int cb_handle) -> ()");
+   m.def("match_tokens_multi_type_step_update_cpu(Tensor cur_x, Tensor cur_y, Tensor cos_cur, Tensor sin_cur, Tensor(a!) prev_pos, Tensor(b!) prev_heading, Tensor cos_f32, Tensor sin_f32, Tensor valid_prev, Tensor agent_types, int handle_veh, int handle_ped, int handle_cyc, Tensor(c!) token_indices, Tensor(d!) token_pos, Tensor(e!) token_heading, int step_idx) -> ()");
    m.def("clean_agent_trajectories_cpu(Tensor(a!) positions, Tensor(b!) headings, Tensor(c!) velocities, Tensor valid_masks, Tensor center_pos) -> ()");
    m.def("read_binary_scenario_tensors_cpu(str filepath, int T) -> Tensor[]", &read_binary_scenario_tensors_cpu);
    m.def("signed_distance_to_segments_cpu(Tensor xys, Tensor xy_starts, Tensor start_to_end, Tensor dot_se_se, Tensor prior_idx, Tensor next_idx, Tensor is_prior_valid, Tensor is_next_valid, Tensor is_convex_before, Tensor is_convex_after) -> Tensor");
@@ -5689,6 +8034,12 @@ TORCH_LIBRARY(pufferlib, m) {
    m.def("wosac_time_to_collision_cpu(Tensor center_x, Tensor center_y, Tensor length, Tensor width, Tensor heading, Tensor valid, Tensor eval_indices, float seconds_per_step) -> Tensor");
    m.def("wosac_histogram_ll_timeseries_cpu(Tensor log_values, Tensor sim_values, float min_val, float max_val, int num_bins, float additive_smoothing, bool treat_timesteps_independently) -> Tensor");
    m.def("wosac_kinematic_features_cpu(Tensor x, Tensor y, Tensor heading, float seconds_per_step) -> (Tensor, Tensor, Tensor, Tensor)");
+   m.def("wosac_check_identical_rollouts_cpu(Tensor sim_x, Tensor sim_y, Tensor sim_heading, int num_workers) -> bool");
+   m.def("wosac_kinematic_features_mt_cpu(Tensor x, Tensor y, Tensor heading, Tensor eval_indices, int R_use, float seconds_per_step, int num_workers) -> (Tensor, Tensor, Tensor, Tensor)");
+   m.def("wosac_interaction_batch_cpu(Tensor center_x, Tensor center_y, Tensor heading, Tensor valid, Tensor length, Tensor width, Tensor agent_order, Tensor scen_ag_starts, Tensor scen_ag_ends, Tensor eval_to_result, Tensor ref_valid, int E, int R_use, float corner_rounding_factor, float seconds_per_step, int num_workers) -> (Tensor, Tensor, Tensor)");
+   m.def("wosac_map_batch_cpu(Tensor sim_x, Tensor sim_y, Tensor sim_heading, Tensor ref_x, Tensor ref_y, Tensor ref_heading, Tensor ref_valid, Tensor length, Tensor width, Tensor eval_indices, Tensor eval_scen_order, Tensor scen_ev_starts, Tensor scen_ev_ends, Tensor poly_x, Tensor poly_y, Tensor poly_lengths, Tensor poly_pt_offsets, Tensor poly_order, Tensor scen_pl_starts, Tensor scen_pl_ends, int R_sim_use, float cycle_tolerance, float offroad_threshold, int num_workers) -> (Tensor, Tensor, Tensor, Tensor)");
+   m.def("wosac_displacement_error_mt_cpu(Tensor sim_x, Tensor sim_y, Tensor ref_x, Tensor ref_y, Tensor ref_valid, Tensor eval_indices, int R_use, int num_workers) -> (Tensor, Tensor)");
+   m.def("wosac_histogram_ll_timeseries_mt_cpu(Tensor log_values, Tensor sim_values, int R_effective, float min_val, float max_val, int num_bins, float additive_smoothing, bool treat_timesteps_independently, int num_workers) -> Tensor");
    m.def("radius_2d_cuda(Tensor x, Tensor y, Tensor ptr_x, Tensor ptr_y, float r, int max_num_neighbors, bool exclude_self, bool swap_out) -> Tensor");
    m.def("radius_2d_csr_rel_feat_cuda(Tensor pos_src, Tensor head_src, Tensor pos_dst, Tensor head_dst, Tensor head_vec_dst, Tensor ptr_src, Tensor ptr_dst, float r, int max_num_neighbors, bool exclude_self) -> (Tensor, Tensor, Tensor)");
    m.def("temporal_csr_rel_feat_cuda(Tensor mask_win, Tensor pos_a, Tensor head_a, Tensor head_vec_q, int r_start, int q) -> (Tensor, Tensor, Tensor)");
@@ -5703,12 +8054,15 @@ TORCH_LIBRARY_IMPL(pufferlib, CPU, m) {
   m.impl("compute_puff_advantage", &compute_puff_advantage_cpu);
   m.impl("interpolate_polylines_batch", &interpolate_polylines_batch_cpu);
   m.impl("match_map_tokens_cpu", &match_map_tokens_cpu);
+  m.impl("prepare_map_codebook_cpu", &prepare_map_codebook_cpu);
+  m.impl("match_map_tokens_local_cpu", &match_map_tokens_local_cpu);
   m.impl("fourier_embed_eval_cpu", &fourier_embed_eval_cpu);
   m.impl("radius_2d_cpu", &radius_2d_cpu);
   m.impl("smart_edge_attn_cpu", &smart_edge_attn_cpu);
   m.impl("match_tokens_step_cpu", &match_tokens_step_cpu);
   m.impl("prepare_motion_codebook_cpu", &prepare_motion_codebook_cpu);
   m.impl("match_tokens_step_update_cpu", &match_tokens_step_update_cpu);
+  m.impl("match_tokens_multi_type_step_update_cpu", &match_tokens_multi_type_step_update_cpu);
   m.impl("clean_agent_trajectories_cpu", &clean_agent_trajectories_cpu);
   m.impl("signed_distance_to_segments_cpu", &signed_distance_to_segments_cpu);
   m.impl("prepare_road_edge_bvh_cpu", &prepare_road_edge_bvh_cpu);
@@ -5719,6 +8073,12 @@ TORCH_LIBRARY_IMPL(pufferlib, CPU, m) {
   m.impl("wosac_time_to_collision_cpu", &wosac_time_to_collision_cpu);
   m.impl("wosac_histogram_ll_timeseries_cpu", &wosac_histogram_ll_timeseries_cpu);
   m.impl("wosac_kinematic_features_cpu", &wosac_kinematic_features_cpu);
+  m.impl("wosac_check_identical_rollouts_cpu", &wosac_check_identical_rollouts_cpu);
+  m.impl("wosac_kinematic_features_mt_cpu", &wosac_kinematic_features_mt_cpu);
+  m.impl("wosac_interaction_batch_cpu", &wosac_interaction_batch_cpu);
+  m.impl("wosac_map_batch_cpu", &wosac_map_batch_cpu);
+  m.impl("wosac_displacement_error_mt_cpu", &wosac_displacement_error_mt_cpu);
+  m.impl("wosac_histogram_ll_timeseries_mt_cpu", &wosac_histogram_ll_timeseries_mt_cpu);
 }
 
 }

@@ -17,6 +17,28 @@ _TOKENS_DIR = Path(__file__).parent / "smart" / "tokens"
 _MAP_TOKEN_PATH = _TOKENS_DIR / "map_traj_token5.pkl"
 _MAP_CB_CACHE: dict[str, dict] = {}
 
+_MAP_CPP_PROBED = False
+_INTERP_BATCH_OP = None
+_PREPARE_MAP_CB_OP = None
+_MATCH_MAP_OP = None
+_MATCH_MAP_LOCAL_OP = None
+
+
+def _get_map_cpp_ops():
+    global _MAP_CPP_PROBED, _INTERP_BATCH_OP, _PREPARE_MAP_CB_OP, _MATCH_MAP_OP, _MATCH_MAP_LOCAL_OP
+    if not _MAP_CPP_PROBED:
+        _MAP_CPP_PROBED = True
+        try:
+            import pufferlib._C  # noqa: F401
+
+            _INTERP_BATCH_OP = getattr(torch.ops.pufferlib, "interpolate_polylines_batch", None)
+            _PREPARE_MAP_CB_OP = getattr(torch.ops.pufferlib, "prepare_map_codebook_cpu", None)
+            _MATCH_MAP_OP = getattr(torch.ops.pufferlib, "match_map_tokens_cpu", None)
+            _MATCH_MAP_LOCAL_OP = getattr(torch.ops.pufferlib, "match_map_tokens_local_cpu", None)
+        except (ImportError, AttributeError):
+            pass
+    return _INTERP_BATCH_OP, _PREPARE_MAP_CB_OP, _MATCH_MAP_OP, _MATCH_MAP_LOCAL_OP
+
 
 def load_map_codebook(path: str | None = None) -> dict:
     """Load the map token codebook (1024 templates, cached per path)."""
@@ -43,6 +65,13 @@ def load_map_codebook(path: str | None = None) -> dict:
     sample_flat_T_f64 = np.ascontiguousarray(sample_flat_f64.T)  # (6, 1024)
     sample_sq_f64 = np.ascontiguousarray((sample_flat_f64 * sample_flat_f64).sum(axis=1))  # (1024,)
 
+    sample_flat_f64_t = torch.from_numpy(sample_flat_f64)
+    sample_sq_f64_t = torch.from_numpy(sample_sq_f64)
+    _, prep_cb_op, _, _ = _get_map_cpp_ops()
+    map_cb_handle = -1
+    if prep_cb_op is not None and sample_flat_f64.shape[0] > 0:
+        map_cb_handle = int(prep_cb_op(sample_flat_f64_t, sample_sq_f64_t))
+
     result = {
         "traj_src": torch.from_numpy(traj_src).float(),
         "sample_pt": sample_pt,
@@ -50,8 +79,9 @@ def load_map_codebook(path: str | None = None) -> dict:
         "_sample_flat_f64": sample_flat_f64,
         "_sample_flat_T_f64": sample_flat_T_f64,
         "_sample_sq_f64": sample_sq_f64,
-        "_sample_flat_f64_t": torch.from_numpy(sample_flat_f64),
-        "_sample_sq_f64_t": torch.from_numpy(sample_sq_f64),
+        "_sample_flat_f64_t": sample_flat_f64_t,
+        "_sample_sq_f64_t": sample_sq_f64_t,
+        "_map_cb_handle": map_cb_handle,
     }
     _MAP_CB_CACHE[path] = result
     return result
@@ -174,9 +204,8 @@ def tokenize_roads_prepacked(
     if polygon_idx == 0:
         return _empty_pt_token()
 
-    import pufferlib._C  # noqa: F401
-
-    chunks_t, counts_t = torch.ops.pufferlib.interpolate_polylines_batch(px_cat, py_cat, offsets, 0.5, 5.0)
+    interp_op, _, _, _ = _get_map_cpp_ops()
+    chunks_t, counts_t = interp_op(px_cat, py_cat, offsets, 0.5, 5.0)
     if chunks_t.shape[0] == 0:
         return _empty_pt_token()
 
@@ -185,7 +214,9 @@ def tokenize_roads_prepacked(
     all_types = torch.from_numpy(np.repeat(road_types.numpy(), counts_np))
     all_pl_types = torch.from_numpy(np.repeat(pl_types.numpy(), counts_np))
     all_pl_indices = torch.from_numpy(np.repeat(np.arange(polygon_idx, dtype=np.int64), counts_np))
-    return _finalize_tokenized_roads(chunks_np, all_types, all_pl_types, all_pl_indices, polygon_idx, map_codebook, True)
+    return _finalize_tokenized_roads(
+        chunks_np, all_types, all_pl_types, all_pl_indices, polygon_idx, map_codebook, True, chunks_t=chunks_t
+    )
 
 
 def _finalize_tokenized_roads(
@@ -196,11 +227,13 @@ def _finalize_tokenized_roads(
     polygon_idx: int,
     map_codebook: dict,
     use_cpp: bool,
+    chunks_t: torch.Tensor | None = None,
 ) -> dict:
     sample_flat_f64_t = map_codebook.get("_sample_flat_f64_t")
     sample_sq_f64_t = map_codebook.get("_sample_sq_f64_t")
     sample_flat_T_f64 = map_codebook.get("_sample_flat_T_f64")
     sample_sq_f64 = map_codebook.get("_sample_sq_f64")
+    map_cb_handle = int(map_codebook.get("_map_cb_handle", -1))
     if sample_flat_f64_t is None or sample_sq_f64_t is None or sample_flat_T_f64 is None or sample_sq_f64 is None:
         sample_flat_f64 = np.ascontiguousarray(map_codebook["sample_pt"].numpy().reshape(-1, 6), dtype=np.float64)
         sample_flat_T_f64 = np.ascontiguousarray(sample_flat_f64.T)
@@ -210,25 +243,41 @@ def _finalize_tokenized_roads(
 
     M = chunks_np.shape[0]
     traj_pos_np = chunks_np[:, :, :2]  # (M, 3, 2)
-    traj_theta_np = chunks_np[:, 0, 2]  # (M,)
+    traj_theta_np = np.ascontiguousarray(chunks_np[:, 0, 2])  # (M,)
 
-    # Transform to local coordinate frame: (traj_pos - traj_pos[:, 0:1]) @ [[cos, -sin], [sin, cos]]
     cos = np.cos(traj_theta_np)
     sin = np.sin(traj_theta_np)
-    dx = traj_pos_np[:, :, 0] - traj_pos_np[:, 0:1, 0]
-    dy = traj_pos_np[:, :, 1] - traj_pos_np[:, 0:1, 1]
-    traj_flat_f64 = np.empty((M, 6), dtype=np.float64)
-    traj_flat_f64[:, 0::2] = (dx * cos[:, None] + dy * sin[:, None]).astype(np.float64)
-    traj_flat_f64[:, 1::2] = (-dx * sin[:, None] + dy * cos[:, None]).astype(np.float64)
 
     # Exact float64 distance minimization sum_{p=0..2} ||sample_pt - traj_pos_local||^2
     if use_cpp:
-        token_idx = torch.ops.pufferlib.match_map_tokens_cpu(
-            torch.from_numpy(traj_flat_f64),
-            sample_flat_f64_t,
-            sample_sq_f64_t,
-        )
+        _, _, match_map_op, match_map_local_op = _get_map_cpp_ops()
+        if match_map_local_op is not None and chunks_np.dtype == np.float32:
+            ch_t = chunks_t if chunks_t is not None else torch.from_numpy(np.ascontiguousarray(chunks_np))
+            token_idx = match_map_local_op(
+                ch_t,
+                torch.from_numpy(cos),
+                torch.from_numpy(sin),
+                sample_flat_f64_t,
+                sample_sq_f64_t,
+                map_cb_handle,
+            )
+        else:
+            dx = traj_pos_np[:, :, 0] - traj_pos_np[:, 0:1, 0]
+            dy = traj_pos_np[:, :, 1] - traj_pos_np[:, 0:1, 1]
+            traj_flat_f64 = np.empty((M, 6), dtype=np.float64)
+            traj_flat_f64[:, 0::2] = (dx * cos[:, None] + dy * sin[:, None]).astype(np.float64)
+            traj_flat_f64[:, 1::2] = (-dx * sin[:, None] + dy * cos[:, None]).astype(np.float64)
+            token_idx = match_map_op(
+                torch.from_numpy(traj_flat_f64),
+                sample_flat_f64_t,
+                sample_sq_f64_t,
+            )
     else:
+        dx = traj_pos_np[:, :, 0] - traj_pos_np[:, 0:1, 0]
+        dy = traj_pos_np[:, :, 1] - traj_pos_np[:, 0:1, 1]
+        traj_flat_f64 = np.empty((M, 6), dtype=np.float64)
+        traj_flat_f64[:, 0::2] = (dx * cos[:, None] + dy * sin[:, None]).astype(np.float64)
+        traj_flat_f64[:, 1::2] = (-dx * sin[:, None] + dy * cos[:, None]).astype(np.float64)
         scores = sample_sq_f64[None, :] - 2.0 * (traj_flat_f64 @ sample_flat_T_f64)
         token_idx = torch.from_numpy(np.argmin(scores, axis=1).astype(np.int64))
 

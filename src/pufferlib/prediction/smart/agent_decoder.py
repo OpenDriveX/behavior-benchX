@@ -520,7 +520,7 @@ class SMARTAgentDecoder(nn.Module):
 
         mask = data['agent']['agent_valid_mask'].clone()
         mask[:, H_tok:] = True
-        mask[~eval_mask] = False
+        mask = mask & eval_mask.unsqueeze(1)
 
         # Embed ONLY the H_tok historical slots at initialization (slots H_tok..T-1 are built on demand)
         all_token_embs = self._compute_all_token_embs(device)
@@ -576,7 +576,15 @@ class SMARTAgentDecoder(nn.Module):
             ptr_agent_1, ptr_pl_1 = self._build_single_slice_ptrs(
                 data, num_agent, pos_pl_base.shape[0], device
             )
-            can_fuse_pl2a = num_agent <= 300 or int((ptr_agent_1[1:] - ptr_agent_1[:-1]).max().item()) <= 300
+            max_graph_agents = (
+                getattr(data, "_max_graph_nodes", {}).get("agent")
+                if isinstance(data, Batch)
+                else num_agent
+            )
+            if max_graph_agents is not None:
+                can_fuse_pl2a = max_graph_agents <= 300
+            else:
+                can_fuse_pl2a = num_agent <= 300 or int((ptr_agent_1[1:] - ptr_agent_1[:-1]).max().item()) <= 300
             scale_val = self.head_dim ** -0.5
         else:
             pt2a_kv_cache = [
@@ -825,15 +833,17 @@ class SMARTAgentDecoder(nn.Module):
 
             # Predict next token from features at current position
             logits = self.token_predict_head(h_query_out)
-            probs = torch.softmax(logits / temperature, dim=-1)
-
-            if greedy:
-                next_token_idx = probs.argmax(dim=-1, keepdim=True)
+            if greedy and temperature > 0.0:
+                next_token_idx = logits.argmax(dim=-1, keepdim=True)
             else:
-                topk_prob, topk_idx = torch.topk(
-                    probs, k=self.beam_size, dim=-1)
-                sample_idx = torch.multinomial(topk_prob, 1)
-                next_token_idx = topk_idx.gather(-1, sample_idx)
+                probs = torch.softmax(logits / temperature, dim=-1)
+                if greedy:
+                    next_token_idx = probs.argmax(dim=-1, keepdim=True)
+                else:
+                    topk_prob, topk_idx = torch.topk(
+                        probs, k=self.beam_size, dim=-1)
+                    sample_idx = torch.multinomial(topk_prob, 1)
+                    next_token_idx = topk_idx.gather(-1, sample_idx)
 
             next_token_idx = next_token_idx.squeeze(-1)  # (N,)
 
@@ -845,10 +855,9 @@ class SMARTAgentDecoder(nn.Module):
             # Direct 2D codebook lookup: (N, shift+1, 4, 2) without materializing (N, 2048, ...)
             next_token_traj = traj_all_buf[agent_types, next_token_idx]
 
-            # Rotate by current heading and translate to world coords
-            theta = head_a[:, q]
-            cos_t = theta.cos()[:, None, None]
-            sin_t = theta.sin()[:, None, None]
+            # Rotate by current heading (reuse cached cos/sin in head_vector_a) and translate to world coords
+            cos_t = head_vector_a[:, q, 0][:, None, None]
+            sin_t = head_vector_a[:, q, 1][:, None, None]
             tx = next_token_traj[..., 0]
             ty = next_token_traj[..., 1]
             origin = pos_a[:, q, :]
@@ -864,10 +873,8 @@ class SMARTAgentDecoder(nn.Module):
             pred_head[:, t * self.shift:(t + 1) * self.shift] = step_headings
 
             nxt = H_tok + t
-            final_contour = traj_world[:, -1]  # (N, 4, 2)
-            pos_nxt = final_contour.mean(dim=1)
-            diff_final = final_contour[:, 0, :] - final_contour[:, 3, :]
-            head_nxt = torch.atan2(diff_final[:, 1], diff_final[:, 0])
+            pos_nxt = step_positions[:, -1]
+            head_nxt = step_headings[:, -1]
             pos_a[:, nxt] = pos_nxt
             head_a[:, nxt] = head_nxt
 

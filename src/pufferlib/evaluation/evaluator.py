@@ -4,6 +4,7 @@
 """Map evaluator for trajectory planners."""
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import logging
 import math
@@ -30,6 +31,7 @@ from rich.console import Console
 from pufferlib.planning.base import BasePlanner
 from pufferlib.planning.idm import IDMPlanner
 from pufferlib.planning.constant_velocity import ConstantVelocityPlanner
+from pufferlib.planning.pdm import PDMPlanner
 from pufferlib.ocean.drive.drive import Drive
 from pufferlib.ocean.drive import binding
 from pufferlib.viz import plot_simulator_state, VizConfig, compute_axis_limits_for_ego_and_goal
@@ -336,6 +338,169 @@ class Evaluator:
             log.info("Loaded manifest with %d entries from %s", len(mapping), manifest_path)
         return mapping
 
+    def _extract_pure_c_config(self) -> Optional[Dict[str, Any]]:
+        """Detect known pure-C registry configs (IDM/CV/PDM vs IDM/CV) eligible for zero-Python-loop C eval."""
+        if (
+            self.config.viz
+            or self.config.planner_viz
+            or self.config.compute_uncertainty
+            or self.config.episode_length >= 910
+            or not hasattr(binding, "vec_eval_episode_c_native")
+            or not hasattr(binding, "vec_eval_episode_pdm")
+        ):
+            return None
+
+        ego_f = self.ego_planner_factory
+        other_f = self.other_planner_factory
+        if not (isinstance(ego_f, functools.partial) and isinstance(other_f, functools.partial)):
+            return None
+        if not (ego_f.args and isinstance(ego_f.args[0], dict) and other_f.args and isinstance(other_f.args[0], dict)):
+            return None
+
+        from pufferlib.planning.registry import create_ego_planner, create_traffic_controller
+
+        if ego_f.func is not create_ego_planner or other_f.func is not create_traffic_controller:
+            return None
+
+        ego_cfg = ego_f.args[0]
+        other_cfg = other_f.args[0]
+        p_sec = ego_cfg.get("planner")
+        t_sec = other_cfg.get("traffic")
+        if not (isinstance(p_sec, dict) and isinstance(t_sec, dict)):
+            return None
+
+        planner_type = p_sec.get("type")
+        traffic_type = t_sec.get("type")
+        if planner_type not in ("idm", "constant_velocity", "pdm"):
+            return None
+        if traffic_type not in ("idm", "constant_velocity"):
+            return None
+
+        p_sub = p_sec.get(planner_type, {}) or {}
+        t_sub = t_sec.get(traffic_type, {}) or {}
+
+        if planner_type == "pdm":
+            proposal_other = str(p_sub.get("proposal_other", "constant_velocity"))
+            if proposal_other not in ("constant_velocity", "idm"):
+                return None
+
+        return {
+            "planner_type": planner_type,
+            "planner_cfg": p_sub,
+            "traffic_type": traffic_type,
+            "traffic_cfg": t_sub,
+        }
+
+    def _can_use_c_thread_pool(self) -> bool:
+        """Return True when maps can run concurrently in GIL-free C threads with 0 spawn overhead."""
+        if self.config.goal_behavior == 5:
+            return False
+        if self.config.reward_conditioning and not self.config.creward_deterministic:
+            return False
+        return self._extract_pure_c_config() is not None
+
+    def _finalize_c_episode_result(
+        self,
+        env: Drive,
+        ego_agent_idx: int,
+        actual_map_id: int,
+        metrics: MapMetrics,
+        component_names: tuple,
+        component_totals: np.ndarray,
+        component_totals_raw: np.ndarray,
+        ep_res: tuple,
+    ) -> List[Dict[str, Any]]:
+        """Populate MapMetrics & collision_snapshots identically from C episode runner tuple."""
+        (
+            total_reward,
+            num_steps,
+            final_goal_distance,
+            ego_speed_sum,
+            ego_speed_steps,
+            planning_time_ms,
+            has_vec_log,
+            col_payload,
+        ) = ep_res
+        env.tick += int(num_steps)
+        metrics.total_reward = float(total_reward)
+        metrics.num_steps = int(num_steps)
+        metrics.final_goal_distance = float(final_goal_distance)
+        metrics.planning_time_ms = float(planning_time_ms)
+
+        at_fault_steps = 0
+        collision_snapshots: List[Dict[str, Any]] = []
+        if col_payload is not None and len(col_payload) == 9:
+            col_step, other_idx, col_x, col_y, col_ox, col_oy, er, orr, hist_list = col_payload
+            ego_col = {
+                "x": float(col_x), "y": float(col_y),
+                "vx": float(er[2]), "vy": float(er[3]),
+                "heading": float(er[4]), "length": float(er[5]),
+                "width": float(er[6]), "type": int(er[7]),
+            }
+            other_col = {
+                "x": float(col_ox), "y": float(col_oy),
+                "vx": float(orr[2]), "vy": float(orr[3]),
+                "heading": float(orr[4]), "length": float(orr[5]),
+                "width": float(orr[6]), "type": int(orr[7]),
+            }
+            ctype = classify_collision(ego_col, other_col)
+            road_lanes = binding.vec_get_road_lanes(env.c_envs, 0)
+            fault = is_at_fault(
+                ctype, ego_col, other_col,
+                entities=road_lanes,
+                ego_position_history=hist_list,
+            )
+            if fault:
+                at_fault_steps += 1
+            log.debug(
+                "  COLLISION step=%d type=%s fault=%s other_idx=%d",
+                col_step, ctype, fault, other_idx,
+            )
+            _keys = ["x", "y", "vx", "vy", "heading", "length", "width"]
+            collision_snapshots.append({
+                "map_id": actual_map_id,
+                "step": int(col_step),
+                "ego": {k: ego_col.get(k, 0) for k in _keys},
+                "other": {k: other_col.get(k, 0) for k in _keys},
+                "collision_type": ctype.name if hasattr(ctype, "name") else str(ctype),
+                "at_fault": fault,
+                "ego_position_history": hist_list,
+            })
+
+        infos = []
+        if has_vec_log:
+            lg = binding.vec_log(env.c_envs, env.num_agents)
+            if lg:
+                infos.append(lg)
+
+        ego_info = None
+        if infos:
+            ego_info = infos[ego_agent_idx] if len(infos) > ego_agent_idx else infos
+        elif hasattr(env, "get_agent_log"):
+            ego_info = env.get_agent_log(ego_agent_idx)
+        elif hasattr(env, "get_episode_log"):
+            ego_info = env.get_episode_log()
+
+        if isinstance(ego_info, dict) and ego_info:
+            completion_rate = ego_info.get("completion_rate", -1)
+            metrics.goal_reached = completion_rate > 0 if completion_rate != -1 else False
+            metrics.collision_rate = ego_info.get("collision_rate", -1)
+            metrics.offroad_rate = ego_info.get("offroad_rate", -1)
+            metrics.episode_return = ego_info.get("episode_return", -1)
+            metrics.score = ego_info.get("score", -1)
+            metrics.lane_alignment_rate = ego_info.get("lane_alignment_rate", -1)
+            steps_alive = max(ego_info.get("lane_distance_count", 0.0), 1.0)
+            viol = ego_info.get("comfort_violations", 0.0)
+            aligned = ego_info.get("lane_aligned_steps", 0.0)
+            mean_dist = ego_info.get("lane_distance_avg", 0.0)
+            metrics.score_comfort = max(0.0, 1.0 - min(viol / (3.0 * steps_alive), 1.0))
+            metrics.score_l_align = max(0.0, min(aligned / steps_alive, 1.0))
+            metrics.score_l_center = max(0.0, 1.0 - min(mean_dist / 2.0, 1.0))
+
+        metrics.at_fault_collision_rate = 1.0 if at_fault_steps > 0 else 0.0
+        metrics.mean_speed_mps = float(ego_speed_sum) / max(int(ego_speed_steps), 1)
+        return collision_snapshots
+
     def run(self, map_ids: List[int], ego_agent_indices: Optional[Dict[int, int]] = None) -> Dict[str, Any]:
         """
         Run evaluation on specified maps sequentially.
@@ -375,6 +540,61 @@ class Evaluator:
                 else:
                     log.warning("  Skipped map %d (ID=%d)", map_idx, map_id)
                 self._print_dashboard(force=(map_idx == self._total_maps - 1))
+        elif self._can_use_c_thread_pool():
+            log.info(
+                "Running Evaluator across %d GIL-free C threads (%d maps)",
+                pool_size,
+                len(map_ids),
+            )
+            # LPT scheduling by .bin file size minimizes tail stragglers on uneven maps;
+            # results are still aggregated strictly in original map_ids order.
+            data_root = os.environ.get("DRIVE_BINARIES_DATA_ROOT", "")
+            split_dir = os.path.join(data_root, self.config.split)
+            tasks = [
+                (map_idx, map_id, ego_agent_indices.get(map_id, 0))
+                for map_idx, map_id in enumerate(map_ids)
+            ]
+            if os.path.isdir(split_dir) and len(tasks) > pool_size:
+                def _bin_size(t):
+                    try:
+                        return os.stat(os.path.join(split_dir, f"map_{t[1]:06d}.bin")).st_size
+                    except OSError:
+                        return 0
+                scheduled_tasks = sorted(tasks, key=lambda t: (-_bin_size(t), t[0]))
+            else:
+                scheduled_tasks = tasks
+
+            ordered_results: List[Any] = [None] * len(map_ids)
+            saved_env = {k: os.environ.get(k) for k in _WORKER_THREAD_ENV_KEYS}
+
+            def _run_one_thread(task):
+                m_idx, m_id, e_idx = task
+                res = self._evaluate_map(m_idx, m_id, ego_agent_idx=e_idx)
+                if res is None:
+                    return m_idx, None, []
+                return m_idx, res[0], res[1]
+
+            try:
+                for k in _WORKER_THREAD_ENV_KEYS:
+                    os.environ[k] = "1"
+                with ThreadPoolExecutor(max_workers=pool_size) as ex:
+                    for m_idx, metrics, snapshots in ex.map(_run_one_thread, scheduled_tasks):
+                        ordered_results[m_idx] = (metrics, snapshots)
+            finally:
+                for k, old_val in saved_env.items():
+                    if old_val is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old_val
+
+            for map_idx, res in enumerate(ordered_results):
+                metrics, snapshots = res
+                all_collision_snapshots.extend(snapshots)
+                if metrics is not None:
+                    self.all_metrics.append(metrics)
+                else:
+                    log.warning("  Skipped map %d (ID=%d)", map_idx, map_ids[map_idx])
+            self._print_dashboard(force=True)
         else:
             log.info(
                 "Running Evaluator across %d CPU workers (OMP_NUM_THREADS=1 per worker, %d maps)",
@@ -495,6 +715,10 @@ class Evaluator:
             if env is None:
                 return None, []
 
+            pure_c_cfg = self._extract_pure_c_config()
+            if pure_c_cfg is not None and hasattr(binding, "vec_set_skip_observations"):
+                binding.vec_set_skip_observations(env.c_envs, 1)
+
             # Reset and get agent count
             obs, _ = env.reset()
             num_agents = env.num_agents
@@ -510,6 +734,113 @@ class Evaluator:
                         log.warning("Ego entity %d not in active agents for map %d, skipping", ego_agent_idx, map_id)
                         env.close()
                         return None, []
+
+            # Fast zero-Python-loop C path for known pure-C registry configs (IDM/CV/PDM vs IDM/CV):
+            # skips unused observation construction on reset and skips 15-clone DriveBatch allocation for PDM.
+            if pure_c_cfg is not None:
+                MOVEMENT_DYNAMICS = 0
+                MOVEMENT_IDM = 1
+                planner_type = pure_c_cfg["planner_type"]
+                p_sub = pure_c_cfg["planner_cfg"]
+                traffic_type = pure_c_cfg["traffic_type"]
+                t_sub = pure_c_cfg["traffic_cfg"]
+
+                # Configure traffic agents first (exact same call order as create_traffic_controller -> create_ego_planner)
+                if num_agents > 1 and traffic_type == "idm":
+                    other_indices = [i for i in range(num_agents) if i != ego_agent_idx]
+                    binding.vec_set_movement_mode(env.c_envs, other_indices, MOVEMENT_IDM)
+                    binding.vec_set_idm_target_velocity(
+                        env.c_envs, other_indices, float(t_sub.get("target_velocity", 15.0))
+                    )
+                    binding.vec_set_idm_params(
+                        env.c_envs,
+                        float(t_sub.get("min_gap", 1.0)),
+                        float(t_sub.get("headway_time", 1.5)),
+                        float(t_sub.get("accel_max", 1.0)),
+                        float(t_sub.get("decel_max", 2.0)),
+                    )
+
+                metrics = MapMetrics(map_id=actual_map_id)
+                component_names = getattr(env, "REWARD_COMPONENT_NAMES", ())
+                component_totals = np.zeros(len(component_names), dtype=np.float64)
+                component_totals_raw = np.zeros(len(component_names), dtype=np.float64)
+                should_end_on_done = 1 if self.config.goal_behavior >= 2 else 0
+
+                if planner_type == "pdm":
+                    from pufferlib.planning.registry import _build_pdm_config
+
+                    pdm_cfg = _build_pdm_config(p_sub, self.config.episode_length)
+                    max_vel_ms = pdm_cfg.max_velocity if pdm_cfg.max_velocity > 0 else pdm_cfg.max_velocity_kmh / 3.6
+                    vels = np.array(
+                        [frac * max_vel_ms for frac in pdm_cfg.velocity_fractions for _ in pdm_cfg.lateral_offsets],
+                        dtype=np.float32,
+                    )
+                    offs = np.array(
+                        [off for _ in pdm_cfg.velocity_fractions for off in pdm_cfg.lateral_offsets],
+                        dtype=np.float32,
+                    )
+                    binding.vec_set_movement_mode(env.c_envs, [ego_agent_idx], MOVEMENT_IDM)
+                    binding.vec_set_idm_params(
+                        env.c_envs,
+                        pdm_cfg.idm_min_gap,
+                        pdm_cfg.idm_headway_time,
+                        pdm_cfg.idm_accel_max,
+                        pdm_cfg.idm_decel_max,
+                    )
+                    other_mode = MOVEMENT_IDM if pdm_cfg.proposal_other_planner == "idm" else MOVEMENT_DYNAMICS
+                    target_speed_norm = (pdm_cfg.target_speed_kmh / 3.6) / 100.0
+                    ep_res = binding.vec_eval_episode_pdm(
+                        env.c_envs,
+                        ego_agent_idx,
+                        self.config.episode_length,
+                        should_end_on_done,
+                        int(env.report_interval),
+                        vels,
+                        offs,
+                        other_mode,
+                        int(pdm_cfg.horizon),
+                        float(target_speed_norm),
+                        component_totals if len(component_names) > 0 else None,
+                        component_totals_raw if len(component_names) > 0 else None,
+                        0,
+                    )
+                else:
+                    if planner_type == "idm":
+                        binding.vec_set_movement_mode(env.c_envs, [ego_agent_idx], MOVEMENT_IDM)
+                        binding.vec_set_idm_target_velocity(
+                            env.c_envs, [ego_agent_idx], float(p_sub.get("target_velocity", 15.0))
+                        )
+                        binding.vec_set_idm_params(
+                            env.c_envs,
+                            float(p_sub.get("min_gap", 1.0)),
+                            float(p_sub.get("headway_time", 1.5)),
+                            float(p_sub.get("accel_max", 1.0)),
+                            float(p_sub.get("decel_max", 2.0)),
+                        )
+                    ep_res = binding.vec_eval_episode_c_native(
+                        env.c_envs,
+                        ego_agent_idx,
+                        self.config.episode_length,
+                        should_end_on_done,
+                        int(env.report_interval),
+                        component_totals if len(component_names) > 0 else None,
+                        component_totals_raw if len(component_names) > 0 else None,
+                    )
+
+                collision_snapshots = self._finalize_c_episode_result(
+                    env, ego_agent_idx, actual_map_id, metrics,
+                    component_names, component_totals, component_totals_raw, ep_res,
+                )
+                env.close()
+                metrics.total_time_s = time.perf_counter() - map_start_time
+                if len(component_names) > 0:
+                    metrics.reward_components = {
+                        name: float(component_totals[i]) for i, name in enumerate(component_names)
+                    }
+                    metrics.reward_components_raw = {
+                        name: float(component_totals_raw[i]) for i, name in enumerate(component_names)
+                    }
+                return metrics, collision_snapshots
 
             # Create planners
             other_planner = None
@@ -603,6 +934,72 @@ class Evaluator:
             should_end_on_done = self.config.goal_behavior >= 2  # STOP or REMOVE
             extract_trajs = bool(self.config.viz or self.config.planner_viz)
             need_step_components = bool(self.config.viz)
+
+            # Fast C episode runner also works for custom factories returning standard IDM/CV/PDM planners
+            if (
+                not need_full_state
+                and not self.config.compute_uncertainty
+                and self.config.episode_length < 910
+                and hasattr(env, "c_envs")
+                and not hasattr(planners[0], "last_counterfactual_action")
+                and not hasattr(planners[0], "_step_planners")
+                and (other_planner is None or type(other_planner) in (IDMPlanner, ConstantVelocityPlanner))
+            ):
+                ep_res = None
+                if type(planners[0]) in (IDMPlanner, ConstantVelocityPlanner) and hasattr(binding, "vec_eval_episode_c_native"):
+                    ep_res = binding.vec_eval_episode_c_native(
+                        env.c_envs,
+                        ego_agent_idx,
+                        self.config.episode_length,
+                        1 if should_end_on_done else 0,
+                        int(env.report_interval),
+                        component_totals if len(component_names) > 0 else None,
+                        component_totals_raw if len(component_names) > 0 else None,
+                    )
+                elif (
+                    type(planners[0]) is PDMPlanner
+                    and planners[0]._proposal_other_planner is None
+                    and hasattr(binding, "vec_eval_episode_pdm")
+                ):
+                    pdm_p = planners[0]
+                    other_mode = 1 if pdm_p._proposal_other_is_idm else 0
+                    target_speed_norm = (pdm_p.config.target_speed_kmh / 3.6) / 100.0
+                    ep_res = binding.vec_eval_episode_pdm(
+                        env.c_envs,
+                        ego_agent_idx,
+                        self.config.episode_length,
+                        1 if should_end_on_done else 0,
+                        int(env.report_interval),
+                        pdm_p._vel_array,
+                        pdm_p._off_array,
+                        other_mode,
+                        int(pdm_p.horizon),
+                        float(target_speed_norm),
+                        component_totals if len(component_names) > 0 else None,
+                        component_totals_raw if len(component_names) > 0 else None,
+                        0,
+                    )
+                if ep_res is not None:
+                    collision_snapshots = self._finalize_c_episode_result(
+                        env, ego_agent_idx, actual_map_id, metrics,
+                        component_names, component_totals, component_totals_raw, ep_res,
+                    )
+                    if hasattr(ego_planner, "close") and callable(ego_planner.close):
+                        ego_planner.close()
+                    elif hasattr(ego_planner, "batch_env"):
+                        ego_planner.batch_env.close()
+                    if other_planner is not None and hasattr(other_planner, "close") and callable(other_planner.close):
+                        other_planner.close()
+                    env.close()
+                    metrics.total_time_s = time.perf_counter() - map_start_time
+                    if len(component_names) > 0:
+                        metrics.reward_components = {
+                            name: float(component_totals[i]) for i, name in enumerate(component_names)
+                        }
+                        metrics.reward_components_raw = {
+                            name: float(component_totals_raw[i]) for i, name in enumerate(component_names)
+                        }
+                    return metrics, collision_snapshots
 
             step_idx = 0
             done = False
@@ -1929,7 +2326,7 @@ class Evaluator:
 
     def _log_dashboard(self, stats):
         """Write plain-text dashboard to eval.log."""
-        if stats is None:
+        if stats is None or not log.isEnabledFor(logging.INFO):
             return
         n = stats["n"]
         r = stats["reward"]
@@ -1991,7 +2388,7 @@ class Evaluator:
             return
 
         now = time.perf_counter()
-        if not force and self._last_dashboard_render > 0.0 and (now - self._last_dashboard_render) < 0.25:
+        if not force and self._last_dashboard_render > 0.0 and (now - self._last_dashboard_render) < 1.0:
             return
         self._last_dashboard_render = now
 

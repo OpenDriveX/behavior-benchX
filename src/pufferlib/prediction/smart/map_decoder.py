@@ -114,7 +114,7 @@ class SMARTMapDecoder(nn.Module):
 
         return pt_valid_mask, pt_pred_mask, pt_target_mask
 
-    def forward(self, data: HeteroData) -> dict[str, torch.Tensor]:
+    def forward(self, data: HeteroData, compute_ntp: bool = True) -> dict[str, torch.Tensor]:
         # BERT-style random masking during training, static masks during eval
         if self.training:
             pt_valid_mask, pt_pred_mask, pt_target_mask = self._sample_pt_pred(data)
@@ -134,10 +134,8 @@ class SMARTMapDecoder(nn.Module):
         pt_token_emb_src = self.token_emb(token_sample_pt)
         pt_token_emb = pt_token_emb_src[data['pt_token']['token_idx']]
 
-        x_pt = pt_token_emb
-
-        # Zero out embeddings of masked tokens (BERT-style: hide content)
-        x_pt[~pt_valid_mask] = 0.0
+        # Zero out embeddings of masked tokens without GPU boolean-nonzero sync
+        x_pt = torch.where(pt_valid_mask.unsqueeze(-1), pt_token_emb, pt_token_emb.new_zeros(()))
 
         # Add categorical embeddings
         x_pt = (
@@ -229,6 +227,9 @@ class SMARTMapDecoder(nn.Module):
             r_pt2pt = self.r_pt2pt_emb(continuous_inputs=r_pt2pt, categorical_embs=None)
             for i in range(self.num_layers):
                 x_pt = self.pt2pt_layers[i](x_pt, r_pt2pt, edge_index_pt2pt)
+
+        if not compute_ntp:
+            return {'x_pt': x_pt}
 
         # Map next-token prediction (for training loss)
         next_token_prob = self.token_predict_head(x_pt[pt_pred_mask])

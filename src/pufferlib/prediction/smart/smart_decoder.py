@@ -83,7 +83,7 @@ class SMARTDecoder(nn.Module):
                   temperature: float = 1.0,
                   ego_condition: bool = False,
                   max_steps: int = 0) -> Dict[str, torch.Tensor]:
-        map_enc = self.map_encoder(data)
+        map_enc = self.map_encoder(data, compute_ntp=False)
         agent_enc = self.agent_encoder.inference(
             data, map_enc, greedy=greedy, temperature=temperature,
             ego_condition=ego_condition, max_steps=max_steps)
@@ -96,5 +96,5 @@ class SMARTDecoder(nn.Module):
             logits: (N, num_actions) raw logits
             eval_mask: (N,) valid agent mask
         """
-        map_enc = self.map_encoder(data)
+        map_enc = self.map_encoder(data, compute_ntp=False)
         return self.agent_encoder.get_token_logits(data, map_enc)

@@ -31,6 +31,28 @@ _CODEBOOK_RO_ID_CACHE: dict[
 ] = {}
 _CODEBOOK_BLAS_CACHE_MAX = 32
 
+_MOTION_CPP_PROBED = False
+_PREPARE_MOTION_CB_OP = None
+_MATCH_STEP_OP = None
+_MATCH_STEP_UPD_OP = None
+_MATCH_MULTI_STEP_UPD_OP = None
+
+
+def _get_motion_cpp_ops():
+    global _MOTION_CPP_PROBED, _PREPARE_MOTION_CB_OP, _MATCH_STEP_OP, _MATCH_STEP_UPD_OP, _MATCH_MULTI_STEP_UPD_OP
+    if not _MOTION_CPP_PROBED:
+        _MOTION_CPP_PROBED = True
+        try:
+            import pufferlib._C  # noqa: F401
+
+            _PREPARE_MOTION_CB_OP = getattr(torch.ops.pufferlib, "prepare_motion_codebook_cpu", None)
+            _MATCH_STEP_OP = getattr(torch.ops.pufferlib, "match_tokens_step_cpu", None)
+            _MATCH_STEP_UPD_OP = getattr(torch.ops.pufferlib, "match_tokens_step_update_cpu", None)
+            _MATCH_MULTI_STEP_UPD_OP = getattr(torch.ops.pufferlib, "match_tokens_multi_type_step_update_cpu", None)
+        except (ImportError, AttributeError):
+            pass
+    return _PREPARE_MOTION_CB_OP, _MATCH_STEP_OP, _MATCH_STEP_UPD_OP, _MATCH_MULTI_STEP_UPD_OP
+
 
 def load_motion_codebook(path: str | None = None) -> dict:
     """Load the motion token codebook (cached per path)."""
@@ -81,12 +103,9 @@ def _get_codebook_blas_views(
     cb_sum_t = torch.from_numpy(cb_sum)
     cb_handle = -1
     if cb.shape[0] > 0:
-        try:
-            import pufferlib._C  # noqa: F401
-
-            cb_handle = int(torch.ops.pufferlib.prepare_motion_codebook_cpu(cb_t, cb_sum_t))
-        except (ImportError, AttributeError):
-            cb_handle = -1
+        prep_op, _, _, _ = _get_motion_cpp_ops()
+        if prep_op is not None:
+            cb_handle = int(prep_op(cb_t, cb_sum_t))
     if len(_CODEBOOK_BLAS_CACHE) >= _CODEBOOK_BLAS_CACHE_MAX:
         _CODEBOOK_BLAS_CACHE.pop(next(iter(_CODEBOOK_BLAS_CACHE)))
     val = (cb, cb_sum_T, cb_sum_sq, cb_t, cb_sum_t, cb_handle)
@@ -143,12 +162,7 @@ def match_tokens(
 
     # Fused C++ per-step matcher with NumPy cos/sin for 100% bit-exact parity and zero loop allocations
     if positions.dtype == np.float32 and headings.dtype == np.float32:
-        try:
-            import pufferlib._C  # noqa: F401
-
-            _match_step_upd = torch.ops.pufferlib.match_tokens_step_update_cpu
-        except (ImportError, AttributeError):
-            _match_step_upd = None
+        _, _, _match_step_upd, _ = _get_motion_cpp_ops()
         if _match_step_upd is not None:
             num_tokens = (T - 1) // shift
             token_indices_t = torch.empty((N, num_tokens), dtype=torch.int64)
@@ -308,8 +322,92 @@ def compute_token_data(
 ) -> dict:
     """Compute motion token indices for all agents in a scenario."""
     N = positions.shape[0]
+    has_multi_type = agent_types is not None and np.any(agent_types > 0)
 
-    if agent_types is not None and np.any(agent_types > 0):
+    # Ultra-lean fused C++ path: computes 4 corners in registers, skips (N, T, 4, 2)
+    # token_contour & float64 cc_x/cc_y allocations, and outputs token_pos + diff_x/diff_y directly.
+    _, _, _, _match_multi_upd = _get_motion_cpp_ops()
+    if (
+        _match_multi_upd is not None
+        and positions.dtype == np.float32
+        and headings.dtype == np.float32
+        and N > 0
+        and (
+            not has_multi_type
+            or (int(agent_types.min()) >= 0 and int(agent_types.max()) <= 2)
+        )
+    ):
+        if has_multi_type:
+            all_codebooks = load_motion_codebook()
+            cb_map = all_codebooks.get("_ro_token", all_codebooks["token"])
+            _, _, _, _, _, h_veh = _get_codebook_blas_views(cb_map["veh"])
+            _, _, _, _, _, h_ped = _get_codebook_blas_views(cb_map["ped"])
+            _, _, _, _, _, h_cyc = _get_codebook_blas_views(cb_map["cyc"])
+            at_t = torch.from_numpy(np.ascontiguousarray(agent_types, dtype=np.int64))
+        else:
+            if codebook is None:
+                all_codebooks = load_motion_codebook()
+                cb_map = all_codebooks.get("_ro_token", all_codebooks["token"])
+                cb_single = cb_map["veh"]
+            else:
+                cb_single = codebook
+            _, _, _, _, _, h_single = _get_codebook_blas_views(cb_single)
+            h_veh = h_ped = h_cyc = h_single
+            at_t = torch.zeros(N, dtype=torch.int64)
+
+        if h_veh > 0 and h_ped > 0 and h_cyc > 0:
+            T = positions.shape[1]
+            num_tokens = (T - 1) // shift
+            token_idx = torch.empty((N, num_tokens), dtype=torch.int64)
+            token_pos = torch.empty((N, num_tokens, 2), dtype=torch.float32)
+            token_heading = torch.empty((N, num_tokens), dtype=torch.float32)
+            if num_tokens > 0:
+                end_t = num_tokens * shift + 1
+                cur_x_t = torch.from_numpy(np.ascontiguousarray(positions[:, shift:end_t:shift, 0].T))
+                cur_y_t = torch.from_numpy(np.ascontiguousarray(positions[:, shift:end_t:shift, 1].T))
+                cur_h = np.ascontiguousarray(headings[:, shift:end_t:shift].T)
+                cos_cur_t = torch.from_numpy(np.cos(cur_h))
+                sin_cur_t = torch.from_numpy(np.sin(cur_h))
+                valid_prev_t = torch.from_numpy(
+                    np.ascontiguousarray(valid_masks[:, : num_tokens * shift : shift].T, dtype=np.bool_)
+                )
+                prev_pos = np.array(positions[:, 0, :], dtype=np.float32, copy=True, order="C")
+                prev_heading = np.array(headings[:, 0], dtype=np.float32, copy=True, order="C")
+                prev_pos_t = torch.from_numpy(prev_pos)
+                prev_head_t = torch.from_numpy(prev_heading)
+                cos_f32 = np.empty(N, dtype=np.float32)
+                sin_f32 = np.empty(N, dtype=np.float32)
+                cos_t = torch.from_numpy(cos_f32)
+                sin_t = torch.from_numpy(sin_f32)
+                for step_idx in range(num_tokens):
+                    np.cos(prev_heading, out=cos_f32)
+                    np.sin(prev_heading, out=sin_f32)
+                    _match_multi_upd(
+                        cur_x_t[step_idx],
+                        cur_y_t[step_idx],
+                        cos_cur_t[step_idx],
+                        sin_cur_t[step_idx],
+                        prev_pos_t,
+                        prev_head_t,
+                        cos_t,
+                        sin_t,
+                        valid_prev_t[step_idx],
+                        at_t,
+                        h_veh,
+                        h_ped,
+                        h_cyc,
+                        token_idx,
+                        token_pos,
+                        token_heading,
+                        step_idx,
+                    )
+            return {
+                "token_idx": token_idx,
+                "token_pos": token_pos,
+                "token_heading": token_heading,
+            }
+
+    if has_multi_type:
         all_codebooks = load_motion_codebook()
         cb_map = all_codebooks.get("_ro_token", all_codebooks["token"])
         type_to_key = {0: "veh", 1: "ped", 2: "cyc"}

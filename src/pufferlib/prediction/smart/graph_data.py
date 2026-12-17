@@ -126,10 +126,12 @@ class Batch(HeteroData):
         stores: dict[str, NodeStore] | None = None,
         num_graphs: int = 0,
         slice_dict: dict[str, dict[str, torch.Tensor]] | None = None,
+        max_graph_nodes: dict[str, int] | None = None,
     ) -> None:
         super().__init__(stores)
         self.num_graphs = num_graphs
         self._slice_dict: dict[str, dict[str, torch.Tensor]] = slice_dict or {}
+        self._max_graph_nodes: dict[str, int] = max_graph_nodes or {}
 
     @classmethod
     def from_data_list(cls, data_list: Sequence[HeteroData]) -> Batch:
@@ -140,6 +142,7 @@ class Batch(HeteroData):
         node_types = list(data_list[0].node_types)
         stores: dict[str, NodeStore] = {}
         slice_dict: dict[str, dict[str, torch.Tensor]] = {}
+        max_graph_nodes: dict[str, int] = {}
 
         for ntype in node_types:
             out_store = NodeStore()
@@ -148,6 +151,7 @@ class Batch(HeteroData):
             keys = list(first_store.keys())
 
             counts_list = [int(d[ntype].num_nodes) for d in data_list]
+            max_graph_nodes[ntype] = max(counts_list) if counts_list else 0
             counts = torch.tensor(counts_list, dtype=torch.long)
             ptr = torch.zeros(num_graphs + 1, dtype=torch.long)
             torch.cumsum(counts, dim=0, out=ptr[1:])
@@ -165,10 +169,14 @@ class Batch(HeteroData):
                         out_store[key] = torch.stack(vals, dim=0)
                     else:
                         out_store[key] = torch.cat(vals, dim=0)
-                        k_counts = torch.tensor([int(v.shape[0]) for v in vals], dtype=torch.long)
-                        k_ptr = torch.zeros(num_graphs + 1, dtype=torch.long)
-                        torch.cumsum(k_counts, dim=0, out=k_ptr[1:])
-                        ntype_slices[key] = k_ptr
+                        k_counts_list = [int(v.shape[0]) for v in vals]
+                        if k_counts_list == counts_list:
+                            ntype_slices[key] = ptr
+                        else:
+                            k_counts = torch.tensor(k_counts_list, dtype=torch.long)
+                            k_ptr = torch.zeros(num_graphs + 1, dtype=torch.long)
+                            torch.cumsum(k_counts, dim=0, out=k_ptr[1:])
+                            ntype_slices[key] = k_ptr
                 elif isinstance(v0, (int, bool)):
                     out_store[key] = torch.tensor(vals, dtype=torch.long)
                 elif isinstance(v0, float):
@@ -183,7 +191,12 @@ class Batch(HeteroData):
             stores[ntype] = out_store
             slice_dict[ntype] = ntype_slices
 
-        return cls(stores=stores, num_graphs=num_graphs, slice_dict=slice_dict)
+        return cls(
+            stores=stores,
+            num_graphs=num_graphs,
+            slice_dict=slice_dict,
+            max_graph_nodes=max_graph_nodes,
+        )
 
     def clone(self) -> Batch:
         return Batch(
@@ -193,6 +206,7 @@ class Batch(HeteroData):
                 nt: {k: t.clone() for k, t in sd.items()}
                 for nt, sd in self._slice_dict.items()
             },
+            max_graph_nodes=dict(self._max_graph_nodes),
         )
 
 

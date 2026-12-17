@@ -25,11 +25,17 @@ def set_buffers(env, buf=None):
         env.truncations = np.zeros(env.num_agents, dtype=bool)
         env.masks = np.ones(env.num_agents, dtype=bool)
 
-        # TODO: Major kerfuffle on inferring action space dtype. This needs some asserts?
-        atn_space = pufferlib.spaces.joint_space(env.single_action_space, env.num_agents)
-        if isinstance(env.single_action_space, pufferlib.spaces.Box):
-            env.actions = np.zeros(atn_space.shape, dtype=atn_space.dtype)
+        # Infer action buffer shape/dtype directly without allocating a full joint Box
+        act_space = env.single_action_space
+        if isinstance(act_space, pufferlib.spaces.Box):
+            env.actions = np.zeros((env.num_agents, *act_space.shape), dtype=act_space.dtype)
+        elif isinstance(act_space, pufferlib.spaces.MultiDiscrete):
+            n_act = 1 if len(act_space.nvec) == 1 else len(act_space)
+            env.actions = np.zeros((env.num_agents, n_act), dtype=np.int32)
+        elif isinstance(act_space, pufferlib.spaces.Discrete):
+            env.actions = np.zeros((env.num_agents,), dtype=np.int32)
         else:
+            atn_space = pufferlib.spaces.joint_space(act_space, env.num_agents)
             env.actions = np.zeros(atn_space.shape, dtype=np.int32)
     else:
         env.observations = buf["observations"]
@@ -51,9 +57,9 @@ class PufferEnv:
         if self.num_agents < 1:
             raise APIUsageError("num_agents must be >= 1")
 
-        if hasattr(self, "observation_space"):
+        if "observation_space" in self.__dict__ or getattr(self, "_observation_space", None) is not None:
             raise APIUsageError("PufferEnvs must define single_observation_space, not observation_space")
-        if hasattr(self, "action_space"):
+        if "action_space" in self.__dict__ or getattr(self, "_action_space", None) is not None:
             raise APIUsageError("PufferEnvs must define single_action_space, not action_space")
         if not isinstance(self.single_observation_space, pufferlib.spaces.Box):
             raise APIUsageError("Native observation_space must be a Box")
@@ -66,9 +72,29 @@ class PufferEnv:
 
         set_buffers(self, buf)
 
-        self.action_space = pufferlib.spaces.joint_space(self.single_action_space, self.num_agents)
-        self.observation_space = pufferlib.spaces.joint_space(self.single_observation_space, self.num_agents)
+        self._action_space = None
+        self._observation_space = None
         self.agent_ids = np.arange(self.num_agents)
+
+    @property
+    def action_space(self):
+        if self._action_space is None:
+            self._action_space = pufferlib.spaces.joint_space(self.single_action_space, self.num_agents)
+        return self._action_space
+
+    @action_space.setter
+    def action_space(self, value):
+        self._action_space = value
+
+    @property
+    def observation_space(self):
+        if self._observation_space is None:
+            self._observation_space = pufferlib.spaces.joint_space(self.single_observation_space, self.num_agents)
+        return self._observation_space
+
+    @observation_space.setter
+    def observation_space(self, value):
+        self._observation_space = value
 
     @property
     def agent_per_batch(self):

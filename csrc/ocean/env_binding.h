@@ -504,6 +504,24 @@ static PyObject *vec_reset(PyObject *self, PyObject *args) {
     }
     int seed = PyLong_AsLong(seed_arg);
 
+#ifdef ENV_IS_RAND_FREE
+    int all_rand_free = 1;
+    for (int i = 0; i < vec->num_envs; i++) {
+        if (!ENV_IS_RAND_FREE(vec->envs[i])) {
+            all_rand_free = 0;
+            break;
+        }
+    }
+    if (all_rand_free) {
+        Py_BEGIN_ALLOW_THREADS
+        for (int i = 0; i < vec->num_envs; i++) {
+            c_reset(vec->envs[i]);
+        }
+        Py_END_ALLOW_THREADS
+        Py_RETURN_NONE;
+    }
+#endif
+
     for (int i = 0; i < vec->num_envs; i++) {
         // Assumes each process has the same number of environments
         srand(i + seed * vec->num_envs);
@@ -529,6 +547,23 @@ static PyObject *vec_step(PyObject *self, PyObject *arg) {
     // #ifdef _OPENMP
     // #pragma omp parallel for schedule(dynamic)
     // #endif
+#ifdef ENV_IS_RAND_FREE
+    int all_rand_free = 1;
+    for (int i = 0; i < vec->num_envs; i++) {
+        if (!ENV_IS_RAND_FREE(vec->envs[i])) {
+            all_rand_free = 0;
+            break;
+        }
+    }
+    if (all_rand_free) {
+        Py_BEGIN_ALLOW_THREADS
+        for (int i = 0; i < vec->num_envs; i++) {
+            c_step(vec->envs[i]);
+        }
+        Py_END_ALLOW_THREADS
+        Py_RETURN_NONE;
+    }
+#endif
     for (int i = 0; i < vec->num_envs; i++) {
         c_step(vec->envs[i]);
     }
@@ -670,12 +705,14 @@ static PyObject* vec_close(PyObject* self, PyObject* args) {
         return NULL;
     }
 
+    Py_BEGIN_ALLOW_THREADS
     for (int i = 0; i < vec->num_envs; i++) {
         c_close(vec->envs[i]);
         free(vec->envs[i]);
     }
     free(vec->envs);
     free(vec);
+    Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
 

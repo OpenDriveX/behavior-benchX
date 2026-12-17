@@ -698,7 +698,24 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
 
     Returns (gt, sim, sim_valid, agent_state, road_edges) for all maps combined.
     """
-    obs, _ = env.reset()
+    use_c_native_fast = (
+        planner_type in ("idm", "constant_velocity")
+        and not (viz and viz_maps > 0)
+        and hasattr(env, "c_envs")
+    )
+    if use_c_native_fast:
+        from pufferlib.ocean.drive import binding
+
+        has_skip_obs = hasattr(binding, "vec_set_skip_observations")
+        if has_skip_obs:
+            binding.vec_set_skip_observations(env.c_envs, 1)
+        try:
+            obs, _ = env.reset()
+        finally:
+            if has_skip_obs:
+                binding.vec_set_skip_observations(env.c_envs, 0)
+    else:
+        obs, _ = env.reset()
     total_agents = env.num_agents
 
     gt = env.get_ground_truth_trajectories()
@@ -707,6 +724,47 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
 
     if planner_type == "random":
         map_sim, map_sim_valid = _generate_random_trajectories(gt, num_rollouts, sim_steps)
+    elif use_c_native_fast:
+        # Fast C-native multi-rollout stepping: allocate uninitialized buffers (overwritten in C),
+        # skip unused observation construction, and record world trajectories directly into map_sim.
+        from pufferlib.ocean.drive import binding
+
+        map_sim = {
+            "x": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+            "y": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+            "z": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+            "heading": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+            "id": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.int32),
+        }
+        mv_mode = 1 if planner_type == "idm" else 0
+        tv = float(type_cfg.get("target_velocity", 15.0))
+        binding.vec_rollout_c_native(
+            env.c_envs,
+            int(sim_steps),
+            int(num_rollouts),
+            mv_mode,
+            tv,
+            1.0,
+            1.5,
+            1.0,
+            2.0,
+            0,
+            map_sim["x"],
+            map_sim["y"],
+            map_sim["z"],
+            map_sim["heading"],
+            map_sim["id"],
+        )
+        env.tick = sim_steps
+        is_det = (
+            getattr(env, "goal_behavior", 0) != 1
+            and not (getattr(env, "reward_conditioning", 0) and not getattr(env, "creward_deterministic", False))
+        )
+        if is_det and num_rollouts > 1:
+            v0 = _detect_sim_valid(map_sim["x"][:, 0, :])
+            map_sim_valid = np.broadcast_to(v0[:, None, :], (total_agents, num_rollouts, sim_steps)).copy()
+        else:
+            map_sim_valid = _detect_sim_valid(map_sim["x"])
     else:
         map_sim = {
             "x": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.float32),
@@ -805,33 +863,6 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
                 viz_maps=viz_maps,
                 output_dir=output_dir,
             )
-
-        elif planner_type in ("idm", "constant_velocity") and not (viz and viz_maps > 0) and hasattr(env, "c_envs"):
-            # Fast C-native multi-rollout stepping: skips unused observation construction,
-            # records world trajectories directly into map_sim, and parallelizes independent maps via OpenMP.
-            from pufferlib.ocean.drive import binding
-
-            mv_mode = 1 if planner_type == "idm" else 0
-            tv = float(type_cfg.get("target_velocity", 15.0))
-            binding.vec_rollout_c_native(
-                env.c_envs,
-                int(sim_steps),
-                int(num_rollouts),
-                mv_mode,
-                tv,
-                1.0,
-                1.5,
-                1.0,
-                2.0,
-                0,
-                map_sim["x"],
-                map_sim["y"],
-                map_sim["z"],
-                map_sim["heading"],
-                map_sim["id"],
-            )
-            env.tick = sim_steps
-            map_sim_valid = _detect_sim_valid(map_sim["x"])
 
         else:
             # Sequential path for other planners (pdm, viz-enabled idm/cv, etc.)
@@ -1155,7 +1186,11 @@ def _compute_and_collect(evaluator, gt, sim, sim_valid, agent_state, road_edges,
     if n_excluded > 0:
         log.info("Excluded %d agent-steps where sim agent was removed but GT was valid", n_excluded)
 
-    sim["id"][:] = gt["id"][..., np.newaxis]
+    if not (
+        np.array_equal(sim["id"][:, 0:1, 0], gt["id"])
+        and np.array_equal(sim["id"][:, -1:, -1], gt["id"])
+    ):
+        sim["id"][:] = gt["id"][..., np.newaxis]
 
     results = evaluator.compute_metrics(
         gt, sim,

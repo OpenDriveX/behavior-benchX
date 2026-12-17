@@ -20,6 +20,24 @@ from pufferlib.prediction.map_tokenizer import load_map_codebook, tokenize_roads
 from pufferlib.prediction.smart.graph_data import Batch, HeteroData
 from pufferlib.prediction.trajectory_tokenizer import compute_token_data, load_motion_codebook
 
+_DS_CPP_PROBED = False
+_READ_FAST_OP = None
+_CLEAN_TRAJ_OP = None
+
+
+def _get_dataset_cpp_ops():
+    global _DS_CPP_PROBED, _READ_FAST_OP, _CLEAN_TRAJ_OP
+    if not _DS_CPP_PROBED:
+        _DS_CPP_PROBED = True
+        try:
+            import pufferlib._C  # noqa: F401
+
+            _READ_FAST_OP = getattr(torch.ops.pufferlib, "read_binary_scenario_tensors_cpu", None)
+            _CLEAN_TRAJ_OP = getattr(torch.ops.pufferlib, "clean_agent_trajectories_cpu", None)
+        except (ImportError, AttributeError):
+            pass
+    return _READ_FAST_OP, _CLEAN_TRAJ_OP
+
 
 class WaymoBinaryDataset(Dataset):
     """Dataset that loads Waymo .bin files and produces HeteroData for training.
@@ -93,12 +111,7 @@ class WaymoBinaryDataset(Dataset):
                 return torch.load(cache_path, weights_only=False)
             self.cache_misses += 1
 
-        try:
-            import pufferlib._C  # noqa: F401
-
-            _read_fast = torch.ops.pufferlib.read_binary_scenario_tensors_cpu
-        except (ImportError, AttributeError):
-            _read_fast = None
+        _read_fast, _ = _get_dataset_cpp_ops()
 
         if _read_fast is not None:
             T = self.num_historical_steps + self.num_future_steps
@@ -239,12 +252,7 @@ class WaymoBinaryDataset(Dataset):
         center_pos = torch.from_numpy(center_pos_np)
 
         # --- Fill invalid positions with nearest valid + clean >1.0 rad heading jumps ---
-        try:
-            import pufferlib._C  # noqa: F401
-
-            _clean_traj = torch.ops.pufferlib.clean_agent_trajectories_cpu
-        except (ImportError, AttributeError):
-            _clean_traj = None
+        _, _clean_traj = _get_dataset_cpp_ops()
         if _clean_traj is not None and position.is_contiguous() and heading.is_contiguous() and velocity.is_contiguous() and valid_mask.is_contiguous():
             _clean_traj(position, heading, velocity, valid_mask, center_pos)
         else:

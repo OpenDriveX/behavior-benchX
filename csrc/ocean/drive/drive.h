@@ -59,6 +59,14 @@ static inline int bbx_drive_has_avx2(void) {
 #endif
 }
 
+typedef struct StepLeadCache {
+    int rp[8];
+    float dist[8];
+    float speed[8];
+    unsigned char has_leader[8];
+    int count;
+} StepLeadCache;
+
 // Entity Types
 #define NONE 0
 #define VEHICLE 1
@@ -5110,6 +5118,87 @@ static DriveSnapshot* create_snapshot_ex(Drive* env, int save_obs) {
     return snapshot;
 }
 
+static inline int bbx_drive_is_rand_free(const Drive *env) {
+    if (!env) return 1;
+    if (env->goal_behavior == GOAL_SAMPLE_LANE_AHEAD) return 0;
+    if (env->reward_conditioning && !env->creward_deterministic) return 0;
+    return 1;
+}
+
+static void snapshot_refresh_no_obs(DriveSnapshot* snapshot, Drive* env) {
+    if (!snapshot || !env) return;
+    snapshot->timestep = env->timestep;
+    int n_snap = snapshot->num_entities;
+    if (n_snap > env->num_objects) n_snap = env->num_objects;
+    if (n_snap > env->num_entities) n_snap = env->num_entities;
+
+    for (int i = 0; i < n_snap; i++) {
+        Entity* e = &env->entities[i];
+        EntitySnapshot* es = &snapshot->entity_snapshots[i];
+        es->x = e->x;
+        es->y = e->y;
+        es->z = e->z;
+        es->vx = e->vx;
+        es->vy = e->vy;
+        es->vz = e->vz;
+        es->heading = e->heading;
+        es->heading_x = e->heading_x;
+        es->heading_y = e->heading_y;
+        es->collision_state = e->collision_state;
+        es->valid = e->valid;
+        es->respawn_timestep = e->respawn_timestep;
+        es->respawn_count = e->respawn_count;
+        es->collided_before_goal = e->collided_before_goal;
+        es->goals_reached_this_episode = e->goals_reached_this_episode;
+        es->goals_sampled_this_episode = e->goals_sampled_this_episode;
+        es->current_goal_reached = e->current_goal_reached;
+        es->stopped = e->stopped;
+        es->removed = e->removed;
+        es->a_long = e->a_long;
+        es->a_lat = e->a_lat;
+        es->jerk_long = e->jerk_long;
+        es->jerk_lat = e->jerk_lat;
+        es->steering_angle = e->steering_angle;
+        es->creward_delta_goal         = e->creward_delta_goal;
+        es->creward_alpha_collision    = e->creward_alpha_collision;
+        es->creward_alpha_boundary     = e->creward_alpha_boundary;
+        es->creward_alpha_comfort      = e->creward_alpha_comfort;
+        es->creward_alpha_l_align      = e->creward_alpha_l_align;
+        es->creward_alpha_vel_align    = e->creward_alpha_vel_align;
+        es->creward_alpha_l_center     = e->creward_alpha_l_center;
+        es->creward_alpha_center_bias  = e->creward_alpha_center_bias;
+        es->creward_alpha_reverse      = e->creward_alpha_reverse;
+        es->creward_goal_speed         = e->creward_goal_speed;
+        es->goal_position_x = e->goal_position_x;
+        es->goal_position_y = e->goal_position_y;
+        es->movement_mode = e->movement_mode;
+        es->current_lane_idx = e->current_lane_idx;
+        es->idm_target_velocity = e->idm_target_velocity;
+        es->idm_lateral_offset = e->idm_lateral_offset;
+        es->route_size = e->route_size;
+        es->route_progress = e->route_progress;
+        if (es->route_data != e->route_data) {
+            route_data_release(es->route_data);
+            es->route_data = route_data_retain(e->route_data);
+        }
+        memcpy(es->metrics_array, e->metrics_array, 5 * sizeof(float));
+    }
+
+    int act_cnt = env->active_agent_count;
+    if (act_cnt > snapshot->active_agent_count) act_cnt = snapshot->active_agent_count;
+    if (act_cnt > 0) {
+        if (snapshot->logs && env->logs) {
+            memcpy(snapshot->logs, env->logs, (size_t)act_cnt * sizeof(Log));
+        }
+        if (snapshot->rewards && env->rewards) {
+            memcpy(snapshot->rewards, env->rewards, (size_t)act_cnt * sizeof(float));
+        }
+        if (snapshot->terminals && env->terminals) {
+            memcpy(snapshot->terminals, env->terminals, (size_t)act_cnt * sizeof(unsigned char));
+        }
+    }
+}
+
 DriveSnapshot* create_snapshot(Drive* env) {
     return create_snapshot_ex(env, 1);
 }
@@ -6873,7 +6962,7 @@ Entity* find_leading_vehicle(Drive* env, int agent_idx) {
 //   5. V-Max Bezier trajectory + arc-length interpolation → next position
 //   6. Update position & heading from displacement (smooth via Bezier)
 // ============================================================================
-static void move_idm_ex(Drive* env, int agent_idx, const PackedIdmSoA* idm_soa) {
+static void move_idm_ex_cached(Drive* env, int agent_idx, const PackedIdmSoA* idm_soa, StepLeadCache* lead_cache) {
     Entity* agent = &env->entities[agent_idx];
     if (agent->removed) return;
     if (agent->stopped) { agent->vx = 0; agent->vy = 0; return; }
@@ -6890,7 +6979,33 @@ static void move_idm_ex(Drive* env, int agent_idx, const PackedIdmSoA* idm_soa) 
 
     if (agent->route_size >= 2) {
         if (idm_soa != NULL) {
-            lead_dist = find_lead_on_route_soa(env, agent_idx, idm_soa, &lead_speed, &has_leader);
+            if (lead_cache != NULL) {
+                int rp = agent->route_progress;
+                int hit = -1;
+                int cnt = lead_cache->count;
+                for (int ci = 0; ci < cnt; ci++) {
+                    if (lead_cache->rp[ci] == rp) {
+                        hit = ci;
+                        break;
+                    }
+                }
+                if (hit >= 0) {
+                    lead_dist = lead_cache->dist[hit];
+                    lead_speed = lead_cache->speed[hit];
+                    has_leader = (int)lead_cache->has_leader[hit];
+                } else {
+                    lead_dist = find_lead_on_route_soa(env, agent_idx, idm_soa, &lead_speed, &has_leader);
+                    if (cnt < 8) {
+                        lead_cache->rp[cnt] = rp;
+                        lead_cache->dist[cnt] = lead_dist;
+                        lead_cache->speed[cnt] = lead_speed;
+                        lead_cache->has_leader[cnt] = (unsigned char)has_leader;
+                        lead_cache->count = cnt + 1;
+                    }
+                }
+            } else {
+                lead_dist = find_lead_on_route_soa(env, agent_idx, idm_soa, &lead_speed, &has_leader);
+            }
         } else {
             lead_dist = find_lead_on_route_ex(env, agent_idx, NULL, 0, &lead_speed, &has_leader);
         }
@@ -7047,8 +7162,12 @@ static void move_idm_ex(Drive* env, int agent_idx, const PackedIdmSoA* idm_soa) 
     agent->vy = new_speed * agent->heading_y;
 }
 
+static void move_idm_ex(Drive* env, int agent_idx, const PackedIdmSoA* idm_soa) {
+    move_idm_ex_cached(env, agent_idx, idm_soa, NULL);
+}
+
 void move_idm(Drive* env, int agent_idx) {
-    move_idm_ex(env, agent_idx, NULL);
+    move_idm_ex_cached(env, agent_idx, NULL, NULL);
 }
 
 // ============================================================================

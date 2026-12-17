@@ -41,6 +41,9 @@ static PyObject* vec_get_eval_step_snapshot(PyObject* self, PyObject* args);
 static PyObject* vec_get_ego_collision_info(PyObject* self, PyObject* args);
 static PyObject* vec_get_ego_goals_reached(PyObject* self, PyObject* args);
 static PyObject* vec_set_obs_ego_only(PyObject* self, PyObject* args);
+static PyObject* vec_set_skip_observations(PyObject* self, PyObject* args);
+static PyObject* vec_eval_episode_c_native(PyObject* self, PyObject* args);
+static PyObject* vec_eval_episode_pdm(PyObject* self, PyObject* args);
 static PyObject* vec_get_active_agent_speeds(PyObject* self, PyObject* args);
 static PyObject* vec_get_road_lanes(PyObject* self, PyObject* args);
 static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args);
@@ -76,6 +79,9 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args);
     {"vec_get_ego_collision_info", vec_get_ego_collision_info, METH_VARARGS, "Return ego post-step collision state and contact coordinates"}, \
     {"vec_get_ego_goals_reached", vec_get_ego_goals_reached, METH_VARARGS, "Return ego goals_reached_this_episode float without allocating a dict"}, \
     {"vec_set_obs_ego_only", vec_set_obs_ego_only, METH_VARARGS, "Restrict compute_observations to a single ego active index (-1 for all)"}, \
+    {"vec_set_skip_observations", vec_set_skip_observations, METH_VARARGS, "Set skip_observations flag (0 or 1) on all sub-envs"}, \
+    {"vec_eval_episode_c_native", vec_eval_episode_c_native, METH_VARARGS, "Run full pure-C IDM/CV evaluation episode without Python step loop or GIL"}, \
+    {"vec_eval_episode_pdm", vec_eval_episode_pdm, METH_VARARGS, "Run full PDM evaluation episode in C without Python step loop, 15x clones, or GIL"}, \
     {"vec_get_active_agent_speeds", vec_get_active_agent_speeds, METH_VARARGS, "Fill active agent speeds for a sub-env into a float32 buffer"}, \
     {"vec_get_road_lanes", vec_get_road_lanes, METH_VARARGS, "Return minimal ROAD_LANE polyline list for collision classification"}, \
     {"vec_rollout_c_native", vec_rollout_c_native, METH_VARARGS, "Fast C-level multi-rollout stepping for IDM / constant-velocity planners (algo_exact)"}, \
@@ -85,6 +91,7 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args);
     {"extract_tfrecord_connectivity_file", extract_tfrecord_connectivity_file, METH_VARARGS, "Read an uncompressed WOMD TFRecord file with CRC32C verification and extract lane connectivity"}, \
     {"read_binary_scenario_c", read_binary_scenario_c, METH_VARARGS, "Fast C reader for .bin scenario files matching binary_reader.read_binary_scenario"}
 
+#define ENV_IS_RAND_FREE(e) bbx_drive_is_rand_free((const Drive *)(e))
 #include "../env_binding.h"
 
 static int my_put(Env *env, PyObject *args, PyObject *kwargs) {
@@ -510,8 +517,10 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
     float goal_lane_change_prob = (float)unpack(kwargs, "goal_lane_change_prob");
     int use_all_maps = unpack(kwargs, "use_all_maps");
     int specific_map_id = unpack(kwargs, "map_id");  // Default: -1
-    clock_gettime(CLOCK_REALTIME, &ts);
-    srand(ts.tv_nsec);
+    if (specific_map_id < 0 && !use_all_maps) {
+        clock_gettime(CLOCK_REALTIME, &ts);
+        srand(ts.tv_nsec);
+    }
     int total_agent_count = 0;
     int env_count = 0;
     int max_envs = (specific_map_id >= 0) ? 1 : (use_all_maps ? num_maps : num_agents);
@@ -532,6 +541,32 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
         }
     }
 
+    float opt_mix_ppo = 0.0f, opt_mix_idm = 0.0f, opt_mix_expert = 0.0f, opt_idm_def_vel = 0.0f;
+    int has_mix_ppo = 0, has_mix_idm = 0, has_mix_expert = 0, has_idm_rand = 0, has_idm_def_vel = 0;
+    int opt_idm_rand = 0;
+    if (kwargs) {
+        if (PyDict_GetItemString(kwargs, "traffic_mix_ppo")) {
+            opt_mix_ppo = (float)unpack(kwargs, "traffic_mix_ppo");
+            has_mix_ppo = 1;
+        }
+        if (PyDict_GetItemString(kwargs, "traffic_mix_idm")) {
+            opt_mix_idm = (float)unpack(kwargs, "traffic_mix_idm");
+            has_mix_idm = 1;
+        }
+        if (PyDict_GetItemString(kwargs, "traffic_mix_expert")) {
+            opt_mix_expert = (float)unpack(kwargs, "traffic_mix_expert");
+            has_mix_expert = 1;
+        }
+        if (PyDict_GetItemString(kwargs, "idm_random_velocity")) {
+            opt_idm_rand = (int)unpack(kwargs, "idm_random_velocity");
+            has_idm_rand = 1;
+        }
+        if (PyDict_GetItemString(kwargs, "idm_default_velocity")) {
+            opt_idm_def_vel = (float)unpack(kwargs, "idm_default_velocity");
+            has_idm_def_vel = 1;
+        }
+    }
+
     // getting env count
     while ((specific_map_id >= 0 && env_count == 0) ||
            (specific_map_id < 0 && (use_all_maps ? map_idx < max_envs : total_agent_count < num_agents && env_count < max_envs))) {
@@ -546,26 +581,30 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
         env->goal_behavior = goal_behavior;
         env->goal_target_distance = goal_target_distance;
         env->goal_lane_change_prob = goal_lane_change_prob;
-        //snprintf(map_file, sizeof(map_file), "%s/map_%03d.bin", map_dir, map_id);
-        // Set traffic mix params so set_active_agents() classifies correctly
-        if (kwargs && PyDict_GetItemString(kwargs, "traffic_mix_ppo")) {
-            env->traffic_mix_ppo = (float)unpack(kwargs, "traffic_mix_ppo");
-        }
-        if (kwargs && PyDict_GetItemString(kwargs, "traffic_mix_idm")) {
-            env->traffic_mix_idm = (float)unpack(kwargs, "traffic_mix_idm");
-        }
-        if (kwargs && PyDict_GetItemString(kwargs, "traffic_mix_expert")) {
-            env->traffic_mix_expert = (float)unpack(kwargs, "traffic_mix_expert");
-        }
-        if (kwargs && PyDict_GetItemString(kwargs, "idm_random_velocity")) {
-            env->idm_random_velocity = (int)unpack(kwargs, "idm_random_velocity");
-        }
-        if (kwargs && PyDict_GetItemString(kwargs, "idm_default_velocity")) {
-            env->idm_default_velocity = (float)unpack(kwargs, "idm_default_velocity");
-        }
+        if (has_mix_ppo) env->traffic_mix_ppo = opt_mix_ppo;
+        if (has_mix_idm) env->traffic_mix_idm = opt_mix_idm;
+        if (has_mix_expert) env->traffic_mix_expert = opt_mix_expert;
+        if (has_idm_rand) env->idm_random_velocity = opt_idm_rand;
+        if (has_idm_def_vel) env->idm_default_velocity = opt_idm_def_vel;
 
         // Load via LRU MapAsset cache (and keep ref for my_init when return_assets=1 so N>128 never thrashes!)
-        MapAsset *asset = map_asset_get_or_load(map_file);
+        MapAsset *asset = NULL;
+        Py_BEGIN_ALLOW_THREADS
+        asset = map_asset_get_or_load(map_file);
+        if (asset != NULL) {
+            env->sdc_track_index = asset->sdc_track_index;
+            env->num_tracks_to_predict = asset->num_tracks_to_predict;
+            env->tracks_to_predict_indices = asset->tracks_to_predict_indices;
+            env->num_objects = asset->num_objects;
+            env->num_roads = asset->num_roads;
+            env->num_entities = asset->num_entities;
+            env->entities = (Entity *)malloc((size_t)(asset->num_objects > 0 ? asset->num_objects : 1) * sizeof(Entity));
+            if (asset->num_objects > 0) {
+                memcpy(env->entities, asset->template_entities, (size_t)asset->num_objects * sizeof(Entity));
+            }
+            set_active_agents(env);
+        }
+        Py_END_ALLOW_THREADS
         if (asset == NULL) {
             maps_checked++;
             free(env);
@@ -583,18 +622,6 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
             }
             continue;
         }
-        env->sdc_track_index = asset->sdc_track_index;
-        env->num_tracks_to_predict = asset->num_tracks_to_predict;
-        env->tracks_to_predict_indices = asset->tracks_to_predict_indices;
-        env->num_objects = asset->num_objects;
-        env->num_roads = asset->num_roads;
-        env->num_entities = asset->num_entities;
-        // Only copy the mutable object headers (num_objects) needed by set_active_agents
-        env->entities = (Entity *)malloc((size_t)(asset->num_objects > 0 ? asset->num_objects : 1) * sizeof(Entity));
-        if (asset->num_objects > 0) {
-            memcpy(env->entities, asset->template_entities, (size_t)asset->num_objects * sizeof(Entity));
-        }
-        set_active_agents(env);
 
         // Skip map if it doesn't contain any controllable agents
         if (env->active_agent_count == 0) {
@@ -1465,6 +1492,125 @@ static PyObject* vec_restore_snapshot_broadcast(PyObject* self, PyObject* args) 
     Py_RETURN_NONE;
 }
 
+static void bbx_init_cloned_drive(Drive* env, Drive* src, DriveSnapshot* snapshot, int restore_obs) {
+    env->action_type = src->action_type;
+    env->reward_vehicle_collision = src->reward_vehicle_collision;
+    env->reward_offroad_collision = src->reward_offroad_collision;
+    env->reward_speed_limit = src->reward_speed_limit;
+    env->reward_lane_alignment = src->reward_lane_alignment;
+    env->reward_lane_distance = src->reward_lane_distance;
+    env->reward_velocity = src->reward_velocity;
+    env->reward_comfort = src->reward_comfort;
+    env->reward_l_align = src->reward_l_align;
+    env->reward_l_align_vel = src->reward_l_align_vel;
+    env->reward_l_center = src->reward_l_center;
+    env->reward_l_center_bias = src->reward_l_center_bias;
+    env->reward_reverse = src->reward_reverse;
+    env->reward_jerk_legacy = src->reward_jerk_legacy;
+    env->reward_conditioning = src->reward_conditioning;
+    env->reward_components = NULL;
+    env->reward_components_raw = NULL;
+    env->creward_deterministic = src->creward_deterministic;
+    env->emit_jerk_ego_obs = src->emit_jerk_ego_obs;
+    env->ego_entity_idx = src->ego_entity_idx;
+    env->creward_traffic_count = src->creward_traffic_count;
+    for (int j = 0; j < CREWARD_FEATURES; j++) {
+        env->creward_ego[j] = src->creward_ego[j];
+    }
+    for (int p = 0; p < MAX_TRAFFIC_PROFILES; p++) {
+        for (int j = 0; j < CREWARD_FEATURES; j++) {
+            env->creward_traffic[p][j] = src->creward_traffic[p][j];
+        }
+    }
+    env->reward_timestep = src->reward_timestep;
+    env->reward_goal = src->reward_goal;
+    env->reward_goal_post_respawn = src->reward_goal_post_respawn;
+    env->goal_radius = src->goal_radius;
+    env->goal_speed = src->goal_speed;
+    env->dt = src->dt;
+    env->episode_length = src->episode_length;
+    env->termination_mode = src->termination_mode;
+    env->goal_behavior = src->goal_behavior;
+    env->goal_target_distance = src->goal_target_distance;
+    env->goal_lane_change_prob = src->goal_lane_change_prob;
+    env->collision_behavior = src->collision_behavior;
+    env->offroad_behavior = src->offroad_behavior;
+    env->init_mode = src->init_mode;
+    env->control_mode = src->control_mode;
+    env->use_goal_generation = src->use_goal_generation;
+    env->scenario_length = src->scenario_length;
+    env->control_non_vehicles = src->control_non_vehicles;
+    env->max_controlled_agents = src->max_controlled_agents;
+    env->idm_others = src->idm_others;
+    env->human_agent_idx = src->human_agent_idx;
+    env->placeholder_agents = src->placeholder_agents;
+    env->max_obs_partners = src->max_obs_partners;
+    env->num_agents = src->num_agents;
+    env->init_steps = src->init_steps;
+    env->timestep = src->init_steps;
+    env->collision_shrink = src->collision_shrink;
+    env->dynamics_model = src->dynamics_model;
+    env->include_global_state = src->include_global_state;
+    env->map_id = src->map_id;
+    env->idm_min_gap = src->idm_min_gap;
+    env->idm_headway_time = src->idm_headway_time;
+    env->idm_accel_max = src->idm_accel_max;
+    env->idm_decel_max = src->idm_decel_max;
+
+    if (src->map_name) {
+        env->map_name = strdup(src->map_name);
+    }
+    if (src->ini_file) {
+        env->ini_file = strdup(src->ini_file);
+    }
+
+    if (!init_clone_from_env(env, src)) {
+        if (env->active_agent_indices) {
+            free(env->active_agent_indices);
+            env->active_agent_indices = NULL;
+        }
+        if (env->static_agent_indices) {
+            free(env->static_agent_indices);
+            env->static_agent_indices = NULL;
+        }
+        if (env->expert_static_agent_indices) {
+            free(env->expert_static_agent_indices);
+            env->expert_static_agent_indices = NULL;
+        }
+        if (env->logs) {
+            free(env->logs);
+            env->logs = NULL;
+        }
+    }
+
+    env->active_agent_count = src->active_agent_count;
+    env->static_agent_count = src->static_agent_count;
+    env->expert_static_agent_count = src->expert_static_agent_count;
+    env->logs_capacity = src->logs_capacity;
+
+    if (env->active_agent_count > 0) {
+        env->active_agent_indices = (int*)malloc((size_t)env->active_agent_count * sizeof(int));
+        memcpy(env->active_agent_indices, src->active_agent_indices, (size_t)env->active_agent_count * sizeof(int));
+    }
+    if (env->static_agent_count > 0) {
+        env->static_agent_indices = (int*)malloc((size_t)env->static_agent_count * sizeof(int));
+        memcpy(env->static_agent_indices, src->static_agent_indices, (size_t)env->static_agent_count * sizeof(int));
+    }
+    if (env->expert_static_agent_count > 0) {
+        env->expert_static_agent_indices = (int*)malloc((size_t)env->expert_static_agent_count * sizeof(int));
+        memcpy(env->expert_static_agent_indices, src->expert_static_agent_indices, (size_t)env->expert_static_agent_count * sizeof(int));
+    }
+    if (env->active_agent_count > 0) {
+        env->logs = (Log*)calloc((size_t)env->active_agent_count, sizeof(Log));
+        if (src->logs) {
+            memcpy(env->logs, src->logs, (size_t)env->active_agent_count * sizeof(Log));
+        }
+    }
+
+    env->num_actors = env->active_agent_count + env->static_agent_count;
+    restore_snapshot_ex(env, snapshot, restore_obs);
+}
+
 // Clone a single environment into a VecEnv batch
 // Args: src_vec_handle, observations, actions, rewards, terminals, truncations,
 //       collision_rewards, offroad_rewards, goal_rewards, goal_distances, jerk_rewards,
@@ -1711,12 +1857,13 @@ static PyObject* vec_clone_from_env(PyObject* self, PyObject* args) {
     npy_intp lane_dist_stride = PyArray_STRIDE(lane_distances, 0);
     npy_intp lane_align_stride = PyArray_STRIDE(lane_alignments, 0);
 
+    int alloc_failed = 0;
+    Py_BEGIN_ALLOW_THREADS
     for (int i = 0; i < num_envs; i++) {
         Drive* env = (Drive*)calloc(1, sizeof(Drive));
         if (!env) {
-            free_snapshot(snapshot);
-            PyErr_SetString(PyExc_MemoryError, "Failed to allocate environment");
-            return NULL;
+            alloc_failed = 1;
+            break;
         }
         vec->envs[i] = (Env*)env;
 
@@ -1735,129 +1882,23 @@ static PyObject* vec_clone_from_env(PyObject* self, PyObject* args) {
         env->lane_distances = (void*)(lane_dist_base + agent_offset * lane_dist_stride);
         env->lane_alignments = (void*)(lane_align_base + agent_offset * lane_align_stride);
 
-        env->action_type = src->action_type;
-        env->reward_vehicle_collision = src->reward_vehicle_collision;
-        env->reward_offroad_collision = src->reward_offroad_collision;
-        env->reward_speed_limit = src->reward_speed_limit;
-        env->reward_lane_alignment = src->reward_lane_alignment;
-        env->reward_lane_distance = src->reward_lane_distance;
-        env->reward_velocity = src->reward_velocity;
-        env->reward_comfort = src->reward_comfort;
-        env->reward_l_align = src->reward_l_align;
-        env->reward_l_align_vel = src->reward_l_align_vel;
-        env->reward_l_center = src->reward_l_center;
-        env->reward_l_center_bias = src->reward_l_center_bias;
-        env->reward_reverse = src->reward_reverse;
-        env->reward_jerk_legacy = src->reward_jerk_legacy;
-        env->reward_conditioning = src->reward_conditioning;
-        // Cloned CEM envs share the decomposition path but not the buffer;
-        // reward_components stays NULL here (main env keeps its own buffer).
-        env->reward_components = NULL;
-        env->reward_components_raw = NULL;
-        env->creward_deterministic = src->creward_deterministic;
-        env->emit_jerk_ego_obs = src->emit_jerk_ego_obs;
-        env->ego_entity_idx = src->ego_entity_idx;
-        env->creward_traffic_count = src->creward_traffic_count;
-        for (int i = 0; i < CREWARD_FEATURES; i++) {
-            env->creward_ego[i] = src->creward_ego[i];
-        }
-        for (int p = 0; p < MAX_TRAFFIC_PROFILES; p++) {
-            for (int i = 0; i < CREWARD_FEATURES; i++) {
-                env->creward_traffic[p][i] = src->creward_traffic[p][i];
-            }
-        }
-        env->reward_timestep = src->reward_timestep;
-        env->reward_goal = src->reward_goal;
-        env->reward_goal_post_respawn = src->reward_goal_post_respawn;
-        env->goal_radius = src->goal_radius;
-        env->goal_speed = src->goal_speed;
-        env->dt = src->dt;
-        env->episode_length = src->episode_length;
-        env->termination_mode = src->termination_mode;
-        env->goal_behavior = src->goal_behavior;
-        env->goal_target_distance = src->goal_target_distance;
-        env->goal_lane_change_prob = src->goal_lane_change_prob;
-        env->collision_behavior = src->collision_behavior;
-        env->offroad_behavior = src->offroad_behavior;
-        env->init_mode = src->init_mode;
-        env->control_mode = src->control_mode;
-        env->use_goal_generation = src->use_goal_generation;
-        env->scenario_length = src->scenario_length;
-        env->control_non_vehicles = src->control_non_vehicles;
-        env->max_controlled_agents = src->max_controlled_agents;
-        env->idm_others = src->idm_others;
-        env->human_agent_idx = src->human_agent_idx;
-        env->placeholder_agents = src->placeholder_agents;
-        env->max_obs_partners = src->max_obs_partners;
-        env->num_agents = src->num_agents;
-        env->init_steps = src->init_steps;
-        env->timestep = src->init_steps;
-        env->collision_shrink = src->collision_shrink;
-        env->dynamics_model = src->dynamics_model;
-        env->include_global_state = src->include_global_state;
-        env->map_id = src->map_id;
-        env->idm_min_gap = src->idm_min_gap;
-        env->idm_headway_time = src->idm_headway_time;
-        env->idm_accel_max = src->idm_accel_max;
-        env->idm_decel_max = src->idm_decel_max;
-
-        if (src->map_name) {
-            env->map_name = strdup(src->map_name);
-        }
-        if (src->ini_file) {
-            env->ini_file = strdup(src->ini_file);
-        }
-
-        // Fast zero-I/O clone sharing immutable MapAsset when available
-        if (!init_clone_from_env(env, src)) {
-            if (env->active_agent_indices) {
-                free(env->active_agent_indices);
-                env->active_agent_indices = NULL;
-            }
-            if (env->static_agent_indices) {
-                free(env->static_agent_indices);
-                env->static_agent_indices = NULL;
-            }
-            if (env->expert_static_agent_indices) {
-                free(env->expert_static_agent_indices);
-                env->expert_static_agent_indices = NULL;
-            }
-            if (env->logs) {
-                free(env->logs);
-                env->logs = NULL;
-            }
-        }
-
-        env->active_agent_count = src->active_agent_count;
-        env->static_agent_count = src->static_agent_count;
-        env->expert_static_agent_count = src->expert_static_agent_count;
-        env->logs_capacity = src->logs_capacity;
-
-        if (env->active_agent_count > 0) {
-            env->active_agent_indices = (int*)malloc(env->active_agent_count * sizeof(int));
-            memcpy(env->active_agent_indices, src->active_agent_indices, env->active_agent_count * sizeof(int));
-        }
-        if (env->static_agent_count > 0) {
-            env->static_agent_indices = (int*)malloc(env->static_agent_count * sizeof(int));
-            memcpy(env->static_agent_indices, src->static_agent_indices, env->static_agent_count * sizeof(int));
-        }
-        if (env->expert_static_agent_count > 0) {
-            env->expert_static_agent_indices = (int*)malloc(env->expert_static_agent_count * sizeof(int));
-            memcpy(env->expert_static_agent_indices, src->expert_static_agent_indices, env->expert_static_agent_count * sizeof(int));
-        }
-        if (env->active_agent_count > 0) {
-            env->logs = (Log*)calloc(env->active_agent_count, sizeof(Log));
-            if (src->logs) {
-                memcpy(env->logs, src->logs, env->active_agent_count * sizeof(Log));
-            }
-        }
-
-        env->num_actors = env->active_agent_count + env->static_agent_count;
-
-        restore_snapshot(env, snapshot);
+        bbx_init_cloned_drive(env, src, snapshot, 1);
     }
+    Py_END_ALLOW_THREADS
 
     free_snapshot(snapshot);
+    if (alloc_failed) {
+        for (int i = 0; i < num_envs; i++) {
+            if (vec->envs[i]) {
+                c_close((Drive*)vec->envs[i]);
+                free(vec->envs[i]);
+            }
+        }
+        free(vec->envs);
+        free(vec);
+        PyErr_SetString(PyExc_MemoryError, "Failed to allocate environment");
+        return NULL;
+    }
     return PyLong_FromVoidPtr(vec);
 }
 
@@ -2051,18 +2092,32 @@ static PyObject* vec_set_movement_mode(PyObject* self, PyObject* args) {
     int mode = (int)PyLong_AsLong(mode_obj);
 
     Py_ssize_t num_indices = PyList_Size(indices_obj);
+    int idx_stack[128];
+    int* idx_buf = idx_stack;
+    if (num_indices > 128) {
+        idx_buf = (int*)malloc((size_t)num_indices * sizeof(int));
+        if (!idx_buf) {
+            PyErr_NoMemory();
+            return NULL;
+        }
+    }
+    for (Py_ssize_t j = 0; j < num_indices; j++) {
+        PyObject* idx_obj = PyList_GetItem(indices_obj, j);
+        if (!PyLong_Check(idx_obj)) {
+            if (idx_buf != idx_stack) free(idx_buf);
+            PyErr_SetString(PyExc_TypeError, "agent_indices elements must be integers");
+            return NULL;
+        }
+        idx_buf[j] = (int)PyLong_AsLong(idx_obj);
+    }
 
+    Py_BEGIN_ALLOW_THREADS
     for (int i = 0; i < vec->num_envs; i++) {
         Drive* env = vec->envs[i];
         if (!env) continue;
 
         for (Py_ssize_t j = 0; j < num_indices; j++) {
-            PyObject* idx_obj = PyList_GetItem(indices_obj, j);
-            if (!PyLong_Check(idx_obj)) {
-                PyErr_SetString(PyExc_TypeError, "agent_indices elements must be integers");
-                return NULL;
-            }
-            int action_idx = (int)PyLong_AsLong(idx_obj);
+            int action_idx = idx_buf[j];
             if (action_idx < 0 || action_idx >= env->active_agent_count) continue;
             int agent_idx = env->active_agent_indices[action_idx];
             int prev_mode = env->entities[agent_idx].movement_mode;
@@ -2077,7 +2132,9 @@ static PyObject* vec_set_movement_mode(PyObject* self, PyObject* args) {
             }
         }
     }
+    Py_END_ALLOW_THREADS
 
+    if (idx_buf != idx_stack) free(idx_buf);
     Py_RETURN_NONE;
 }
 
@@ -2359,50 +2416,39 @@ static PyObject* vec_get_ego_state(PyObject* self, PyObject* args) {
 //   9: out_coll (f32[N]), 10: out_offr (f32[N]), 11: out_jerk (f32[N]),
 //   12: out_speed (f32[N]), 13: out_lane_dist (f32[N]), 14: out_init_gd (f32[N]),
 //   15: out_final_gd (f32[N]), 16: out_trajs (f32[N, H+1, 2] or None)
-static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
-    if (PyTuple_Size(args) != 17) {
-        PyErr_SetString(PyExc_TypeError, "vec_rollout_pdm requires 17 arguments");
-        return NULL;
+static void bbx_rollout_pdm_core(
+    Drive** envs,
+    int n_clones,
+    int N,
+    DriveSnapshot* snapshot,
+    int ego_action_idx,
+    const float* velocities,
+    const float* offsets,
+    int other_mode,
+    int effective_H,
+    float target_speed_norm,
+    int extract_trajs,
+    int allow_omp,
+    PackedIdmSoA* bg_idm_soa,
+    PackedCollSoA* bg_coll_soa,
+    float* out_coll,
+    float* out_offr,
+    float* out_jerk,
+    float* out_speed,
+    float* out_lane_dist,
+    float* out_init_gd,
+    float* out_final_gd,
+    float* out_trajs,
+    int traj_H1,
+    RouteData** out_ro_route) {
+    if (N <= 0 || n_clones <= 0 || !envs || !envs[0]) {
+        if (out_ro_route) *out_ro_route = NULL;
+        return;
     }
-    VecEnv* vec = unpack_vecenv(args);
-    if (!vec) return NULL;
-
-    DriveSnapshot* snapshot = (DriveSnapshot*)PyLong_AsVoidPtr(PyTuple_GetItem(args, 1));
-    if (!snapshot) {
-        PyErr_SetString(PyExc_ValueError, "Invalid snapshot handle");
-        return NULL;
-    }
-    int ego_action_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 2));
-    float* velocities = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 3));
-    float* offsets = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 4));
-    int other_mode = (int)PyLong_AsLong(PyTuple_GetItem(args, 5));
-    int effective_H = (int)PyLong_AsLong(PyTuple_GetItem(args, 6));
-    float target_speed_norm = (float)PyFloat_AsDouble(PyTuple_GetItem(args, 7));
-    int extract_trajs = (int)PyLong_AsLong(PyTuple_GetItem(args, 8));
-
-    float* out_coll = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 9));
-    float* out_offr = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 10));
-    float* out_jerk = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 11));
-    float* out_speed = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 12));
-    float* out_lane_dist = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 13));
-    float* out_init_gd = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 14));
-    float* out_final_gd = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 15));
-
-    float* out_trajs = NULL;
-    int traj_H1 = 0;
-    PyObject* trajs_obj = PyTuple_GetItem(args, 16);
-    if (extract_trajs && trajs_obj != Py_None) {
-        PyArrayObject* trajs_arr = (PyArrayObject*)trajs_obj;
-        out_trajs = (float*)PyArray_DATA(trajs_arr);
-        traj_H1 = (int)PyArray_DIM(trajs_arr, 1);
-    }
-
-    int N = vec->num_envs;
-    if (N <= 0) Py_RETURN_NONE;
 
     // 1. Pre-build shared ego route on clone 0 and retain its immutable RouteData
     //    (zero malloc/memcpy, 100% OpenMP-safe via atomic refcounting).
-    Drive* e0 = (Drive*)vec->envs[0];
+    Drive* e0 = envs[0];
     restore_snapshot_ex(e0, snapshot, 0);
     RouteData* ro_route = NULL;
     int ro_route_progress = 0;
@@ -2423,7 +2469,7 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
     }
 
     // OpenMP is 100% deterministic when c_step never calls rand() (goal_behavior 1/2/3/4, no creward)
-    int can_omp = (N >= 4 && !e0->reward_conditioning &&
+    int can_omp = (allow_omp && n_clones >= N && N >= 4 && !e0->reward_conditioning &&
                    (e0->goal_behavior == GOAL_GENERATE_NEW ||
                     e0->goal_behavior == GOAL_STOP ||
                     e0->goal_behavior == GOAL_REMOVE ||
@@ -2439,6 +2485,7 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                          ? e0->active_agent_indices[ego_action_idx] : -1;
     if (N >= 2 && effective_H > 0 && effective_H <= 128 &&
         other_mode == MOVEMENT_DYNAMICS &&
+        bg_idm_soa != NULL && bg_coll_soa != NULL &&
         bg_ego_ent_idx >= 0 &&
         (e0->active_agent_count > 1 || e0->termination_mode != 1) &&
         !e0->reward_conditioning && !e0->idm_others &&
@@ -2459,338 +2506,357 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
         }
     }
 
-    // Reusable SoA scratch buffers for shared background pass (GIL-protected, effective_H <= 128)
-    static PackedIdmSoA* s_bg_idm_soa = NULL;
-    static PackedCollSoA* s_bg_coll_soa = NULL;
     unsigned char bg_is_reset[128];
     int bg_other_alive[128];
     int bg_min_other_alive_after[128];
     int bg_last_vcoll_t[MAX_AGENTS];
+    unsigned char bg_offroad_checked_ok[MAX_AGENTS];
     int any_bg_reset = 0;
     int e0_dirty = 0;
     // Save e0's pre-rollout goal_distances[ego_action_idx] before using e0 for background pass
     float e0_saved_init_gd = (e0->goal_distances && bg_ego_ent_idx >= 0) ? e0->goal_distances[ego_action_idx] : 0.0f;
 
     if (can_shared_bg) {
-        if (!s_bg_idm_soa) s_bg_idm_soa = (PackedIdmSoA*)malloc(128 * sizeof(PackedIdmSoA));
-        if (!s_bg_coll_soa) s_bg_coll_soa = (PackedCollSoA*)malloc(128 * sizeof(PackedCollSoA));
-        if (!s_bg_idm_soa || !s_bg_coll_soa) can_shared_bg = 0;
-        if (can_shared_bg) {
-            memset(bg_is_reset, 0, (size_t)effective_H);
-            // Prepare e0 from snapshot with non-ego active agents set to MOVEMENT_DYNAMICS (action=[0,0])
-            // and ego parked at INVALID_POSITION so it never interferes with background collisions.
-            e0_dirty = 1;
-            int n_act = e0->num_actors;
-            int act_cnt = e0->active_agent_count;
-            const int* act_idx = e0->active_agent_indices;
-            const int* sta_idx = e0->static_agent_indices;
-            Entity* ents = e0->entities;
-            for (int a = 0; a < act_cnt && a < MAX_AGENTS; a++) {
-                bg_last_vcoll_t[a] = -1;
+        memset(bg_is_reset, 0, (size_t)effective_H);
+        memset(bg_offroad_checked_ok, 0, sizeof(bg_offroad_checked_ok));
+        // Prepare e0 from snapshot with non-ego active agents set to MOVEMENT_DYNAMICS (action=[0,0])
+        // and ego parked at INVALID_POSITION so it never interferes with background collisions.
+        e0_dirty = 1;
+        int n_act = e0->num_actors;
+        int act_cnt = e0->active_agent_count;
+        const int* act_idx = e0->active_agent_indices;
+        const int* sta_idx = e0->static_agent_indices;
+        Entity* ents = e0->entities;
+        for (int a = 0; a < act_cnt && a < MAX_AGENTS; a++) {
+            bg_last_vcoll_t[a] = -1;
+        }
+        for (int a = 0; a < act_cnt; a++) {
+            if (a == ego_action_idx) continue;
+            ents[act_idx[a]].movement_mode = MOVEMENT_DYNAMICS;
+        }
+        if (e0->actions && act_cnt > 0) {
+            memset(e0->actions, 0, (size_t)act_cnt * 2 * sizeof(float));
+        }
+        ents[bg_ego_ent_idx].x = INVALID_POSITION;
+        ents[bg_ego_ent_idx].y = INVALID_POSITION;
+        ents[bg_ego_ent_idx].removed = 1;
+
+        // Precompute invariant half-dims and circumradii once across the entire horizon
+        float pre_hl[MAX_AGENTS], pre_hw[MAX_AGENTS], pre_r[MAX_AGENTS];
+        int n_pre = (n_act < MAX_AGENTS) ? n_act : MAX_AGENTS;
+        for (int j = 0; j < n_pre; j++) {
+            int idx_e = (j < act_cnt) ? act_idx[j] : sta_idx[j - act_cnt];
+            if (idx_e == -1) {
+                pre_hl[j] = pre_hw[j] = pre_r[j] = 0.0f;
+                continue;
             }
+            float hl = ents[idx_e].length * 0.5f;
+            float hw = ents[idx_e].width * 0.5f;
+            pre_hl[j] = hl;
+            pre_hw[j] = hw;
+            pre_r[j] = sqrtf(hl * hl + hw * hw);
+        }
+
+        int need_coll = (e0->collision_behavior == STOP_AGENT || e0->collision_behavior == REMOVE_AGENT);
+        int need_offr = (e0->offroad_behavior == STOP_AGENT || e0->offroad_behavior == REMOVE_AGENT);
+        const int use_avx2 = bbx_drive_has_avx2();
+        (void)use_avx2;
+
+        for (int t = 0; t < effective_H; t++) {
+            e0->timestep++;
+            int other_alive = 0;
             for (int a = 0; a < act_cnt; a++) {
                 if (a == ego_action_idx) continue;
-                ents[act_idx[a]].movement_mode = MOVEMENT_DYNAMICS;
-            }
-            if (e0->actions && act_cnt > 0) {
-                memset(e0->actions, 0, (size_t)act_cnt * 2 * sizeof(float));
-            }
-            ents[bg_ego_ent_idx].x = INVALID_POSITION;
-            ents[bg_ego_ent_idx].y = INVALID_POSITION;
-            ents[bg_ego_ent_idx].removed = 1;
-
-            // Precompute invariant half-dims and circumradii once across the entire horizon
-            float pre_hl[MAX_AGENTS], pre_hw[MAX_AGENTS], pre_r[MAX_AGENTS];
-            int n_pre = (n_act < MAX_AGENTS) ? n_act : MAX_AGENTS;
-            for (int j = 0; j < n_pre; j++) {
-                int idx_e = (j < act_cnt) ? act_idx[j] : sta_idx[j - act_cnt];
-                if (idx_e == -1) {
-                    pre_hl[j] = pre_hw[j] = pre_r[j] = 0.0f;
-                    continue;
+                int ai = act_idx[a];
+                if ((ents[ai].respawn_count + ents[ai].stopped + ents[ai].removed) == 0) {
+                    other_alive++;
                 }
-                float hl = ents[idx_e].length * 0.5f;
-                float hw = ents[idx_e].width * 0.5f;
-                pre_hl[j] = hl;
-                pre_hw[j] = hw;
-                pre_r[j] = sqrtf(hl * hl + hw * hw);
             }
-
-            int need_coll = (e0->collision_behavior == STOP_AGENT || e0->collision_behavior == REMOVE_AGENT);
-            int need_offr = (e0->offroad_behavior == STOP_AGENT || e0->offroad_behavior == REMOVE_AGENT);
-            const int use_avx2 = bbx_drive_has_avx2();
-            (void)use_avx2;
-
-            for (int t = 0; t < effective_H; t++) {
-                e0->timestep++;
-                int other_alive = 0;
+            bg_other_alive[t] = other_alive;
+            if (e0->termination_mode == 1 && other_alive == 0) {
+                // All non-ego agents dead; whether c_reset fires depends on ego's own state -> fallback
+                can_shared_bg = 0;
+                break;
+            }
+            if (e0->timestep == e0->episode_length) {
+                bg_is_reset[t] = 1;
+                any_bg_reset = 1;
+                memset(bg_offroad_checked_ok, 0, sizeof(bg_offroad_checked_ok));
+                bg_idm_soa[t].count = 0;
+                float* s_rc = e0->reward_components;
+                float* s_rcr = e0->reward_components_raw;
+                e0->reward_components = NULL;
+                e0->reward_components_raw = NULL;
+                e0->skip_observations = 1;
+                c_reset(e0);
+                e0->skip_observations = 0;
+                e0->reward_components = s_rc;
+                e0->reward_components_raw = s_rcr;
                 for (int a = 0; a < act_cnt; a++) {
                     if (a == ego_action_idx) continue;
-                    int ai = act_idx[a];
-                    if ((ents[ai].respawn_count + ents[ai].stopped + ents[ai].removed) == 0) {
-                        other_alive++;
-                    }
+                    ents[act_idx[a]].movement_mode = MOVEMENT_DYNAMICS;
                 }
-                bg_other_alive[t] = other_alive;
-                if (e0->termination_mode == 1 && other_alive == 0) {
-                    // All non-ego agents dead; whether c_reset fires depends on ego's own state -> fallback
-                    can_shared_bg = 0;
-                    break;
-                }
-                if (e0->timestep == e0->episode_length) {
-                    bg_is_reset[t] = 1;
-                    any_bg_reset = 1;
-                    s_bg_idm_soa[t].count = 0;
-                    float* s_rc = e0->reward_components;
-                    float* s_rcr = e0->reward_components_raw;
-                    e0->reward_components = NULL;
-                    e0->reward_components_raw = NULL;
-                    e0->skip_observations = 1;
-                    c_reset(e0);
-                    e0->skip_observations = 0;
-                    e0->reward_components = s_rc;
-                    e0->reward_components_raw = s_rcr;
-                    for (int a = 0; a < act_cnt; a++) {
-                        if (a == ego_action_idx) continue;
-                        ents[act_idx[a]].movement_mode = MOVEMENT_DYNAMICS;
-                    }
-                    // Snapshot post-reset non-ego actors for exact ego reset-time metrics check
-                    PackedCollSoA* csoa = &s_bg_coll_soa[t];
-                    int ncoll = 0;
-                    for (int j = 0; j < n_pre && ncoll < MAX_AGENTS; j++) {
-                        int idx_e = (j < act_cnt) ? act_idx[j] : sta_idx[j - act_cnt];
-                        if (idx_e == -1 || idx_e == bg_ego_ent_idx) continue;
-                        Entity* e = &ents[idx_e];
-                        if (e->respawn_timestep != -1) continue;
-                        csoa->x[ncoll] = e->x; csoa->y[ncoll] = e->y;
-                        csoa->hl[ncoll] = pre_hl[j]; csoa->hw[ncoll] = pre_hw[j];
-                        csoa->hx[ncoll] = e->heading_x; csoa->hy[ncoll] = e->heading_y;
-                        csoa->r[ncoll] = pre_r[j];
-                        csoa->idx[ncoll] = idx_e;
-                        ncoll++;
-                    }
-                    csoa->count = ncoll;
-                    for (int p = 0; p < 8; p++) {
-                        csoa->x[ncoll + p] = NAN; csoa->y[ncoll + p] = NAN; csoa->r[ncoll + p] = 0.0f;
-                    }
-                    ents[bg_ego_ent_idx].x = INVALID_POSITION;
-                    ents[bg_ego_ent_idx].y = INVALID_POSITION;
-                    ents[bg_ego_ent_idx].removed = 1;
-                    continue;
-                }
-
-                // 1. Move static expert agents
-                for (int si = 0; si < e0->expert_static_agent_count; si++) {
-                    int expert_idx = e0->expert_static_agent_indices[si];
-                    if (ents[expert_idx].x == INVALID_POSITION) continue;
-                    move_expert(e0, e0->actions, expert_idx);
-                }
-                // 2. Move non-ego active agents BEFORE ego_action_idx
-                for (int a = 0; a < ego_action_idx; a++) {
-                    int ai = act_idx[a];
-                    ents[ai].collision_state = 0;
-                    move_dynamics(e0, a, ai);
-                }
-                // 3. Snapshot exact actor kinematics visible to ego during move_idm (SoA, valid-only)
-                PackedIdmSoA* isoa = &s_bg_idm_soa[t];
-                int nidm = 0;
-                for (int ii = 0; ii < n_pre && nidm < MAX_AGENTS; ii++) {
-                    int idx_e = (ii < act_cnt) ? act_idx[ii] : sta_idx[ii - act_cnt];
-                    if (idx_e == -1 || idx_e == bg_ego_ent_idx) continue;
-                    Entity* o = &ents[idx_e];
-                    if (o->type < VEHICLE || o->type > CYCLIST) continue;
-                    if (o->x == INVALID_POSITION || o->removed) continue;
-                    isoa->ent_idx[nidm] = idx_e;
-                    isoa->x[nidm] = o->x; isoa->y[nidm] = o->y;
-                    isoa->hl[nidm] = pre_hl[ii]; isoa->hw[nidm] = pre_hw[ii];
-                    isoa->c[nidm] = o->heading_x; isoa->s[nidm] = o->heading_y;
-                    isoa->vx[nidm] = o->vx; isoa->vy[nidm] = o->vy;
-                    isoa->r[nidm] = pre_r[ii];
-                    nidm++;
-                }
-                isoa->count = nidm;
-                for (int p = 0; p < 8; p++) {
-                    isoa->x[nidm + p] = NAN; isoa->y[nidm + p] = NAN; isoa->r[nidm + p] = 0.0f;
-                }
-
-                // 4. Move non-ego active agents AFTER ego_action_idx
-                for (int a = ego_action_idx + 1; a < act_cnt; a++) {
-                    int ai = act_idx[a];
-                    ents[ai].collision_state = 0;
-                    move_dynamics(e0, a, ai);
-                }
-                // 5. Snapshot exact collision actors at post-move step t+1 (SoA, excluding ego)
-                PackedCollSoA* csoa = &s_bg_coll_soa[t];
-                int coll_act_slot[MAX_AGENTS];
-                int act_coll_pos[MAX_AGENTS];
+                // Snapshot post-reset non-ego actors for exact ego reset-time metrics check
+                PackedCollSoA* csoa = &bg_coll_soa[t];
                 int ncoll = 0;
-                for (int a = 0; a < act_cnt && a < MAX_AGENTS; a++) act_coll_pos[a] = -1;
                 for (int j = 0; j < n_pre && ncoll < MAX_AGENTS; j++) {
                     int idx_e = (j < act_cnt) ? act_idx[j] : sta_idx[j - act_cnt];
                     if (idx_e == -1 || idx_e == bg_ego_ent_idx) continue;
                     Entity* e = &ents[idx_e];
                     if (e->respawn_timestep != -1) continue;
-                    int cslot = ncoll++;
-                    csoa->x[cslot] = e->x; csoa->y[cslot] = e->y;
-                    csoa->hl[cslot] = pre_hl[j]; csoa->hw[cslot] = pre_hw[j];
-                    csoa->hx[cslot] = e->heading_x; csoa->hy[cslot] = e->heading_y;
-                    csoa->r[cslot] = pre_r[j];
-                    csoa->idx[cslot] = idx_e;
-                    if (j < act_cnt) {
-                        coll_act_slot[cslot] = j;
-                        act_coll_pos[j] = cslot;
-                    } else {
-                        coll_act_slot[cslot] = -1;
-                    }
+                    csoa->x[ncoll] = e->x; csoa->y[ncoll] = e->y;
+                    csoa->hl[ncoll] = pre_hl[j]; csoa->hw[ncoll] = pre_hw[j];
+                    csoa->hx[ncoll] = e->heading_x; csoa->hy[ncoll] = e->heading_y;
+                    csoa->r[ncoll] = pre_r[j];
+                    csoa->idx[ncoll] = idx_e;
+                    ncoll++;
                 }
                 csoa->count = ncoll;
                 for (int p = 0; p < 8; p++) {
                     csoa->x[ncoll + p] = NAN; csoa->y[ncoll + p] = NAN; csoa->r[ncoll + p] = 0.0f;
                 }
+                ents[bg_ego_ent_idx].x = INVALID_POSITION;
+                ents[bg_ego_ent_idx].y = INVALID_POSITION;
+                ents[bg_ego_ent_idx].removed = 1;
+                continue;
+            }
 
-                // 6. Update non-ego stopped/removed transitions identically to c_step
-                // Use AVX2-accelerated collision_check_soa + track bg_last_vcoll_t[a]
-                unsigned char bg_vcoll[MAX_AGENTS];
-                if (act_cnt > 0 && act_cnt <= MAX_AGENTS) {
-                    memset(bg_vcoll, 0, (size_t)act_cnt);
+            // 1. Move static expert agents
+            for (int si = 0; si < e0->expert_static_agent_count; si++) {
+                int expert_idx = e0->expert_static_agent_indices[si];
+                if (ents[expert_idx].x == INVALID_POSITION) continue;
+                move_expert(e0, e0->actions, expert_idx);
+            }
+            // 2. Move non-ego active agents BEFORE ego_action_idx
+            for (int a = 0; a < ego_action_idx; a++) {
+                int ai = act_idx[a];
+                ents[ai].collision_state = 0;
+                move_dynamics(e0, a, ai);
+            }
+            // 3. Snapshot exact actor kinematics visible to ego during move_idm (SoA, valid-only)
+            PackedIdmSoA* isoa = &bg_idm_soa[t];
+            int nidm = 0;
+            for (int ii = 0; ii < n_pre && nidm < MAX_AGENTS; ii++) {
+                int idx_e = (ii < act_cnt) ? act_idx[ii] : sta_idx[ii - act_cnt];
+                if (idx_e == -1 || idx_e == bg_ego_ent_idx) continue;
+                Entity* o = &ents[idx_e];
+                if (o->type < VEHICLE || o->type > CYCLIST) continue;
+                if (o->x == INVALID_POSITION || o->removed) continue;
+                isoa->ent_idx[nidm] = idx_e;
+                isoa->x[nidm] = o->x; isoa->y[nidm] = o->y;
+                isoa->hl[nidm] = pre_hl[ii]; isoa->hw[nidm] = pre_hw[ii];
+                isoa->c[nidm] = o->heading_x; isoa->s[nidm] = o->heading_y;
+                isoa->vx[nidm] = o->vx; isoa->vy[nidm] = o->vy;
+                isoa->r[nidm] = pre_r[ii];
+                nidm++;
+            }
+            isoa->count = nidm;
+            for (int p = 0; p < 8; p++) {
+                isoa->x[nidm + p] = NAN; isoa->y[nidm + p] = NAN; isoa->r[nidm + p] = 0.0f;
+            }
+
+            // 4. Move non-ego active agents AFTER ego_action_idx
+            for (int a = ego_action_idx + 1; a < act_cnt; a++) {
+                int ai = act_idx[a];
+                ents[ai].collision_state = 0;
+                move_dynamics(e0, a, ai);
+            }
+            // 5. Snapshot exact collision actors at post-move step t+1 (SoA, excluding ego)
+            PackedCollSoA* csoa = &bg_coll_soa[t];
+            int coll_act_slot[MAX_AGENTS];
+            int act_coll_pos[MAX_AGENTS];
+            int ncoll = 0;
+            for (int a = 0; a < act_cnt && a < MAX_AGENTS; a++) act_coll_pos[a] = -1;
+            for (int j = 0; j < n_pre && ncoll < MAX_AGENTS; j++) {
+                int idx_e = (j < act_cnt) ? act_idx[j] : sta_idx[j - act_cnt];
+                if (idx_e == -1 || idx_e == bg_ego_ent_idx) continue;
+                Entity* e = &ents[idx_e];
+                if (e->respawn_timestep != -1) continue;
+                int cslot = ncoll++;
+                csoa->x[cslot] = e->x; csoa->y[cslot] = e->y;
+                csoa->hl[cslot] = pre_hl[j]; csoa->hw[cslot] = pre_hw[j];
+                csoa->hx[cslot] = e->heading_x; csoa->hy[cslot] = e->heading_y;
+                csoa->r[cslot] = pre_r[j];
+                csoa->idx[cslot] = idx_e;
+                if (j < act_cnt) {
+                    coll_act_slot[cslot] = j;
+                    act_coll_pos[j] = cslot;
+                } else {
+                    coll_act_slot[cslot] = -1;
                 }
-                if ((need_coll || need_offr) && act_cnt <= MAX_AGENTS) {
+            }
+            csoa->count = ncoll;
+            for (int p = 0; p < 8; p++) {
+                csoa->x[ncoll + p] = NAN; csoa->y[ncoll + p] = NAN; csoa->r[ncoll + p] = 0.0f;
+            }
+
+            // 6. Update non-ego stopped/removed transitions identically to c_step
+            unsigned char bg_vcoll[MAX_AGENTS];
+            if (act_cnt > 0 && act_cnt <= MAX_AGENTS) {
+                memset(bg_vcoll, 0, (size_t)act_cnt);
+            }
+            if ((need_coll || need_offr) && act_cnt <= MAX_AGENTS) {
 #if BBX_HAVE_X86_SIMD
-                    if (use_avx2 && ncoll >= 8) {
-                        for (int a = 0; a < act_cnt; a++) {
-                            if (a == ego_action_idx) continue;
-                            int ai = act_idx[a];
-                            Entity* cur = &ents[ai];
-                            if (cur->removed == 1 || cur->stopped == 1 ||
-                                cur->x == INVALID_POSITION || cur->respawn_timestep != -1) {
-                                continue;
+                if (use_avx2 && ncoll >= 8) {
+                    for (int a = 0; a < act_cnt; a++) {
+                        if (a == ego_action_idx) continue;
+                        int ai = act_idx[a];
+                        Entity* cur = &ents[ai];
+                        if (cur->removed == 1 || cur->stopped == 1 ||
+                            cur->x == INVALID_POSITION || cur->respawn_timestep != -1) {
+                            continue;
+                        }
+                        if (bg_vcoll[a]) {
+                            continue;
+                        }
+                        int ci = act_coll_pos[a];
+                        if (ci < 0) continue;
+                        int hit_ent = bbx_drive_coll_check_soa_avx2(
+                            csoa, ai, csoa->x[ci], csoa->y[ci], csoa->hl[ci], csoa->hw[ci],
+                            csoa->hx[ci], csoa->hy[ci], csoa->r[ci]);
+                        if (hit_ent != -1) {
+                            bg_vcoll[a] = 1;
+                            bg_last_vcoll_t[a] = t;
+                        }
+                    }
+                } else
+#endif
+                {
+                    for (int a = 0; a < act_cnt; a++) {
+                        if (a == ego_action_idx) continue;
+                        int ai = act_idx[a];
+                        Entity* cur = &ents[ai];
+                        if (cur->removed == 1 || cur->stopped == 1 ||
+                            cur->x == INVALID_POSITION || cur->respawn_timestep != -1) {
+                            continue;
+                        }
+                        int ci = act_coll_pos[a];
+                        if (ci < 0) continue;
+                        float ax1 = csoa->x[ci], ay1 = csoa->y[ci], r1 = csoa->r[ci];
+                        for (int j = 0; j < ncoll; j++) {
+                            if (j == ci) continue;
+                            int j_act = coll_act_slot[j];
+                            if (j_act >= 0 && j_act < a) {
+                                Entity* je = &ents[act_idx[j_act]];
+                                if (je->removed == 0 && je->stopped == 0 && je->x != INVALID_POSITION) {
+                                    continue;
+                                }
                             }
-                            if (bg_vcoll[a]) {
-                                continue;
-                            }
-                            int ci = act_coll_pos[a];
-                            if (ci < 0) continue;
-                            int hit_ent = bbx_drive_coll_check_soa_avx2(
-                                csoa, ai, csoa->x[ci], csoa->y[ci], csoa->hl[ci], csoa->hw[ci],
-                                csoa->hx[ci], csoa->hy[ci], csoa->r[ci]);
-                            if (hit_ent != -1) {
+                            float dx = csoa->x[j] - ax1;
+                            float dy = csoa->y[j] - ay1;
+                            float mr = r1 + csoa->r[j] + 1e-3f;
+                            float mr2 = mr * mr;
+                            if (mr2 > 225.0f) mr2 = 225.0f;
+                            if (dx * dx + dy * dy > mr2) continue;
+                            if (obb_overlap_cs(ax1, ay1, csoa->hl[ci], csoa->hw[ci], csoa->hx[ci], csoa->hy[ci],
+                                               csoa->x[j], csoa->y[j], csoa->hl[j], csoa->hw[j], csoa->hx[j], csoa->hy[j])) {
                                 bg_vcoll[a] = 1;
                                 bg_last_vcoll_t[a] = t;
-                            }
-                        }
-                    } else
-#endif
-                    {
-                        for (int a = 0; a < act_cnt; a++) {
-                            if (a == ego_action_idx) continue;
-                            int ai = act_idx[a];
-                            Entity* cur = &ents[ai];
-                            if (cur->removed == 1 || cur->stopped == 1 ||
-                                cur->x == INVALID_POSITION || cur->respawn_timestep != -1) {
-                                continue;
-                            }
-                            int ci = act_coll_pos[a];
-                            if (ci < 0) continue;
-                            float ax1 = csoa->x[ci], ay1 = csoa->y[ci], r1 = csoa->r[ci];
-                            for (int j = 0; j < ncoll; j++) {
-                                if (j == ci) continue;
-                                int j_act = coll_act_slot[j];
-                                if (j_act >= 0 && j_act < a) {
-                                    Entity* je = &ents[act_idx[j_act]];
-                                    if (je->removed == 0 && je->stopped == 0 && je->x != INVALID_POSITION) {
-                                        continue;
-                                    }
-                                }
-                                float dx = csoa->x[j] - ax1;
-                                float dy = csoa->y[j] - ay1;
-                                float mr = r1 + csoa->r[j] + 1e-3f;
-                                float mr2 = mr * mr;
-                                if (mr2 > 225.0f) mr2 = 225.0f;
-                                if (dx * dx + dy * dy > mr2) continue;
-                                if (obb_overlap_cs(ax1, ay1, csoa->hl[ci], csoa->hw[ci], csoa->hx[ci], csoa->hy[ci],
-                                                   csoa->x[j], csoa->y[j], csoa->hl[j], csoa->hw[j], csoa->hx[j], csoa->hy[j])) {
-                                    bg_vcoll[a] = 1;
-                                    bg_last_vcoll_t[a] = t;
-                                    if (j_act >= 0) {
-                                        bg_vcoll[j_act] = 1;
-                                        bg_last_vcoll_t[j_act] = t;
-                                    }
+                                if (j_act >= 0) {
+                                    bg_vcoll[j_act] = 1;
+                                    bg_last_vcoll_t[j_act] = t;
                                 }
                             }
                         }
                     }
                 }
-                for (int a = 0; a < act_cnt; a++) {
-                    if (a == ego_action_idx) continue;
-                    int ai = act_idx[a];
-                    Entity* cur = &ents[ai];
-                    cur->collision_state = 0;
-                    if (cur->removed == 1 || cur->stopped == 1) continue;
-                    int collided = 0;
-                    if (need_coll || need_offr) {
-                        int hit_v = (act_cnt <= MAX_AGENTS)
-                            ? (int)bg_vcoll[a]
-                            : (collision_check_soa(csoa, e0, ai) != -1);
-                        if (hit_v) {
-                            collided = VEHICLE_COLLISION;
-                        } else if (need_offr && check_offroad_only_fast(e0, ai)) {
-                            collided = OFFROAD;
-                        }
-                    }
-                    cur->collision_state = collided;
-                    if (collided == VEHICLE_COLLISION) {
-                        if (e0->collision_behavior == STOP_AGENT && !cur->stopped) cur->stopped = 1;
-                        else if (e0->collision_behavior == REMOVE_AGENT && !cur->removed) cur->removed = 1;
-                    } else if (collided == OFFROAD) {
-                        if (e0->offroad_behavior == STOP_AGENT && !cur->stopped) cur->stopped = 1;
-                        else if (e0->offroad_behavior == REMOVE_AGENT && !cur->removed) cur->removed = 1;
-                    }
-                    if ((e0->goal_behavior == GOAL_REMOVE || e0->goal_behavior == GOAL_STOP) &&
-                        !cur->current_goal_reached) {
-                        float dist_g = relative_distance_2d(cur->x, cur->y, cur->goal_position_x, cur->goal_position_y);
-                        if (dist_g < e0->goal_radius) {
-                            float spd = sqrtf(cur->vx * cur->vx + cur->vy * cur->vy);
-                            if (spd <= e0->goal_speed) {
-                                if (e0->goal_behavior == GOAL_REMOVE) {
-                                    if (cur->removed != 1) cur->removed = 1;
+            }
+            for (int a = 0; a < act_cnt; a++) {
+                if (a == ego_action_idx) continue;
+                int ai = act_idx[a];
+                Entity* cur = &ents[ai];
+                cur->collision_state = 0;
+                if (cur->removed == 1 || cur->stopped == 1) continue;
+                int collided = 0;
+                if (need_coll || need_offr) {
+                    int hit_v = (act_cnt <= MAX_AGENTS)
+                        ? (int)bg_vcoll[a]
+                        : (collision_check_soa(csoa, e0, ai) != -1);
+                    if (hit_v) {
+                        collided = VEHICLE_COLLISION;
+                    } else if (need_offr) {
+                        // Stationary constant-velocity agents never move between steps:
+                        // once offroad-clear on static road edges, skip redundant checks.
+                        if (act_cnt <= MAX_AGENTS && cur->vx == 0.0f && cur->vy == 0.0f) {
+                            if (!bg_offroad_checked_ok[a]) {
+                                if (check_offroad_only_fast(e0, ai)) {
+                                    collided = OFFROAD;
                                 } else {
-                                    if (cur->stopped != 1) cur->stopped = 1;
+                                    bg_offroad_checked_ok[a] = 1;
                                 }
+                            }
+                        } else {
+                            if (act_cnt <= MAX_AGENTS) bg_offroad_checked_ok[a] = 0;
+                            if (check_offroad_only_fast(e0, ai)) {
+                                collided = OFFROAD;
                             }
                         }
                     }
                 }
-                for (int a = 0; a < act_cnt; a++) {
-                    if (a == ego_action_idx) continue;
-                    int ai = act_idx[a];
-                    if (ents[ai].stopped == 1) {
-                        ents[ai].vx = ents[ai].vy = 0.0f;
-                    } else if (ents[ai].removed == 1) {
-                        ents[ai].x = ents[ai].y = -10000.0f;
+                cur->collision_state = collided;
+                if (collided == VEHICLE_COLLISION) {
+                    if (e0->collision_behavior == STOP_AGENT && !cur->stopped) cur->stopped = 1;
+                    else if (e0->collision_behavior == REMOVE_AGENT && !cur->removed) cur->removed = 1;
+                } else if (collided == OFFROAD) {
+                    if (e0->offroad_behavior == STOP_AGENT && !cur->stopped) cur->stopped = 1;
+                    else if (e0->offroad_behavior == REMOVE_AGENT && !cur->removed) cur->removed = 1;
+                }
+                if ((e0->goal_behavior == GOAL_REMOVE || e0->goal_behavior == GOAL_STOP) &&
+                    !cur->current_goal_reached) {
+                    float dist_g = relative_distance_2d(cur->x, cur->y, cur->goal_position_x, cur->goal_position_y);
+                    if (dist_g < e0->goal_radius) {
+                        float spd = sqrtf(cur->vx * cur->vx + cur->vy * cur->vy);
+                        if (spd <= e0->goal_speed) {
+                            if (e0->goal_behavior == GOAL_REMOVE) {
+                                if (cur->removed != 1) cur->removed = 1;
+                            } else {
+                                if (cur->stopped != 1) cur->stopped = 1;
+                            }
+                        }
                     }
                 }
             }
-            if (can_shared_bg) {
-                int running_min = INT_MAX;
-                for (int t = effective_H - 1; t >= 0; t--) {
-                    bg_min_other_alive_after[t] = running_min;
-                    if (bg_other_alive[t] < running_min) running_min = bg_other_alive[t];
+            for (int a = 0; a < act_cnt; a++) {
+                if (a == ego_action_idx) continue;
+                int ai = act_idx[a];
+                if (ents[ai].stopped == 1) {
+                    ents[ai].vx = ents[ai].vy = 0.0f;
+                } else if (ents[ai].removed == 1) {
+                    ents[ai].x = ents[ai].y = -10000.0f;
                 }
             }
+        }
+        if (can_shared_bg) {
+            int running_min = INT_MAX;
+            for (int t = effective_H - 1; t >= 0; t--) {
+                bg_min_other_alive_after[t] = running_min;
+                if (bg_other_alive[t] < running_min) running_min = bg_other_alive[t];
+            }
+        }
+    }
+
+    StepLeadCache lead_cache[128];
+    int use_lead_cache = (can_shared_bg && !can_omp && effective_H <= 128 && ro_route != NULL);
+    if (use_lead_cache) {
+        for (int t = 0; t < effective_H; t++) {
+            lead_cache[t].count = 0;
         }
     }
 
     int idx;
     #pragma omp parallel for schedule(static) if(can_omp)
     for (idx = 0; idx < N; idx++) {
-        Drive* env = (Drive*)vec->envs[idx];
+        Drive* env = (n_clones == 1) ? envs[0] : envs[idx];
         if (!env) continue;
 
         int ego_ent_idx = (ego_action_idx >= 0 && ego_action_idx < env->active_agent_count)
                           ? env->active_agent_indices[ego_action_idx] : -1;
-        float init_gd_val = (idx == 0 && e0_dirty)
-            ? e0_saved_init_gd
-            : ((env->goal_distances && ego_ent_idx >= 0) ? env->goal_distances[ego_action_idx] : 0.0f);
-        out_init_gd[idx] = init_gd_val;
+        if (out_init_gd) {
+            float init_gd_val = ((idx == 0 || n_clones == 1) && e0_dirty)
+                ? e0_saved_init_gd
+                : ((env->goal_distances && ego_ent_idx >= 0) ? env->goal_distances[ego_action_idx] : 0.0f);
+            out_init_gd[idx] = init_gd_val;
+        }
 
         if (can_shared_bg && ego_ent_idx >= 0) {
             // Fast 1-agent ego rollout against precomputed shared background
@@ -2851,7 +2917,6 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
             for (int t = 0; t < effective_H; t++) {
                 int prev_done = done_flag;
                 if (bg_is_reset[t]) {
-                    // Exact ego reset matching set_start_position + c_reset at episode_length
                     env->timestep = env->init_steps;
                     int step = env->init_steps;
                     if (step >= ego->array_size) step = ego->array_size - 1;
@@ -2885,14 +2950,13 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                         ego->goals_reached_this_episode = 0.0f;
                         ego->goals_sampled_this_episode = 1.0f;
                         ego->route_progress = 0;
-                        compute_agent_metrics_ex(env, ego_ent_idx, ego_action_idx, &s_bg_coll_soa[t]);
+                        compute_agent_metrics_ex(env, ego_ent_idx, ego_action_idx, &bg_coll_soa[t]);
                         if (ego->collision_state == VEHICLE_COLLISION ||
                             (ego->stopped == 1 && env->termination_mode == 1 && (t + 1 < effective_H))) {
                             need_fallback = 1;
                             break;
                         }
                     }
-                    // c_step zeros reward/dist arrays before c_reset(); return
                     if (env->goal_distances) env->goal_distances[ego_action_idx] = 0.0f;
                     if (!prev_done) {
                         final_gd = 0.0f;
@@ -2922,7 +2986,7 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
 
                 ego->collision_state = 0;
                 float prev_vx = ego->vx, prev_vy = ego->vy;
-                move_idm_ex(env, ego_ent_idx, &s_bg_idm_soa[t]);
+                move_idm_ex_cached(env, ego_ent_idx, &bg_idm_soa[t], use_lead_cache ? &lead_cache[t] : NULL);
 
                 // Classic acceleration / jerk
                 float delta_vx = ego->vx - prev_vx;
@@ -2946,7 +3010,7 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                     }
                     term_ego = 1;
                 } else {
-                    compute_agent_metrics_ex(env, ego_ent_idx, ego_action_idx, &s_bg_coll_soa[t]);
+                    compute_agent_metrics_ex(env, ego_ent_idx, ego_action_idx, &bg_coll_soa[t]);
                     int cstate = ego->collision_state;
                     if (cstate == VEHICLE_COLLISION) {
                         int need_fb = 0;
@@ -2955,7 +3019,7 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                         } else if (env->termination_mode == 1 && (t + 1 < effective_H)) {
                             if (env->collision_behavior == REMOVE_AGENT && !any_bg_reset &&
                                 env->active_agent_count <= MAX_AGENTS) {
-                                const PackedCollSoA* csoa_t = &s_bg_coll_soa[t];
+                                const PackedCollSoA* csoa_t = &bg_coll_soa[t];
                                 int nc_t = csoa_t->count;
                                 float ex1 = ego->x, ey1 = ego->y;
                                 float hl1 = ego->length * 0.5f, hw1 = ego->width * 0.5f;
@@ -3027,8 +3091,6 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                     }
                     if (ego->stopped == 1) {
                         if (env->termination_mode == 1 && (t + 1 < effective_H)) {
-                            // Stopped ego stays physically on the road and can be hit by non-ego
-                            // vehicles on later steps, potentially triggering c_reset.
                             need_fallback = 1;
                             break;
                         }
@@ -3097,7 +3159,7 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
 
         if (idx > 0 || e0_dirty) {
             restore_snapshot_ex(env, snapshot, 0);
-            if (idx == 0 && e0_dirty && env->goal_distances && ego_ent_idx >= 0) {
+            if ((idx == 0 || n_clones == 1) && e0_dirty && env->goal_distances && ego_ent_idx >= 0) {
                 env->goal_distances[ego_action_idx] = e0_saved_init_gd;
             }
             if (ego_action_idx >= 0 && ego_action_idx < env->active_agent_count) {
@@ -3203,8 +3265,6 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
                     }
                 }
 
-                // When termination_mode == 0 AND remaining horizon cannot reach episode_length (no c_reset possible),
-                // and ego is stopped/removed, all subsequent steps produce zero reward and frozen trajectory.
                 if (done_flag && env->termination_mode == 0 &&
                     (env->timestep + (effective_H - 1 - t) < env->episode_length) &&
                     (env->entities[ego_ent_idx].stopped || env->entities[ego_ent_idx].removed)) {
@@ -3237,8 +3297,79 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
         out_final_gd[idx] = final_gd;
     }
 
-    route_data_release(ro_route);
+    if (out_ro_route) {
+        *out_ro_route = ro_route;
+    } else {
+        route_data_release(ro_route);
+    }
+}
 
+static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
+    if (PyTuple_Size(args) != 17) {
+        PyErr_SetString(PyExc_TypeError, "vec_rollout_pdm requires 17 arguments");
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+
+    DriveSnapshot* snapshot = (DriveSnapshot*)PyLong_AsVoidPtr(PyTuple_GetItem(args, 1));
+    if (!snapshot) {
+        PyErr_SetString(PyExc_ValueError, "Invalid snapshot handle");
+        return NULL;
+    }
+    int ego_action_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 2));
+    float* velocities = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 3));
+    float* offsets = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 4));
+    int other_mode = (int)PyLong_AsLong(PyTuple_GetItem(args, 5));
+    int effective_H = (int)PyLong_AsLong(PyTuple_GetItem(args, 6));
+    float target_speed_norm = (float)PyFloat_AsDouble(PyTuple_GetItem(args, 7));
+    int extract_trajs = (int)PyLong_AsLong(PyTuple_GetItem(args, 8));
+
+    float* out_coll = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 9));
+    float* out_offr = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 10));
+    float* out_jerk = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 11));
+    float* out_speed = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 12));
+    float* out_lane_dist = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 13));
+    float* out_init_gd = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 14));
+    float* out_final_gd = (float*)PyArray_DATA((PyArrayObject*)PyTuple_GetItem(args, 15));
+
+    float* out_trajs = NULL;
+    int traj_H1 = 0;
+    PyObject* trajs_obj = PyTuple_GetItem(args, 16);
+    if (extract_trajs && trajs_obj != Py_None) {
+        PyArrayObject* trajs_arr = (PyArrayObject*)trajs_obj;
+        out_trajs = (float*)PyArray_DATA(trajs_arr);
+        traj_H1 = (int)PyArray_DIM(trajs_arr, 1);
+    }
+
+    int N = vec->num_envs;
+    if (N <= 0) Py_RETURN_NONE;
+
+    int need_bg_buf = (N >= 2 && effective_H > 0 && effective_H <= 128 && other_mode == MOVEMENT_DYNAMICS);
+    PackedIdmSoA* bg_idm_soa = need_bg_buf ? (PackedIdmSoA*)malloc((size_t)effective_H * sizeof(PackedIdmSoA)) : NULL;
+    PackedCollSoA* bg_coll_soa = need_bg_buf ? (PackedCollSoA*)malloc((size_t)effective_H * sizeof(PackedCollSoA)) : NULL;
+
+    int rand_free = bbx_drive_is_rand_free((const Drive*)vec->envs[0]);
+    if (rand_free) {
+        Py_BEGIN_ALLOW_THREADS
+        bbx_rollout_pdm_core(
+            (Drive**)vec->envs, N, N, snapshot, ego_action_idx,
+            velocities, offsets, other_mode, effective_H, target_speed_norm,
+            extract_trajs, 1, bg_idm_soa, bg_coll_soa,
+            out_coll, out_offr, out_jerk, out_speed, out_lane_dist,
+            out_init_gd, out_final_gd, out_trajs, traj_H1, NULL);
+        Py_END_ALLOW_THREADS
+    } else {
+        bbx_rollout_pdm_core(
+            (Drive**)vec->envs, N, N, snapshot, ego_action_idx,
+            velocities, offsets, other_mode, effective_H, target_speed_norm,
+            extract_trajs, 0, bg_idm_soa, bg_coll_soa,
+            out_coll, out_offr, out_jerk, out_speed, out_lane_dist,
+            out_init_gd, out_final_gd, out_trajs, traj_H1, NULL);
+    }
+
+    free(bg_idm_soa);
+    free(bg_coll_soa);
     Py_RETURN_NONE;
 }
 
@@ -3375,6 +3506,570 @@ static PyObject* vec_set_obs_ego_only(PyObject* self, PyObject* args) {
         if (env) env->obs_ego_only_idx = ego_action_idx;
     }
     Py_RETURN_NONE;
+}
+
+static PyObject* vec_set_skip_observations(PyObject* self, PyObject* args) {
+    if (PyTuple_Size(args) != 2) {
+        PyErr_SetString(PyExc_TypeError, "vec_set_skip_observations requires (vec_handle, skip_flag)");
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    int skip_flag = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
+    if (PyErr_Occurred()) return NULL;
+    for (int i = 0; i < vec->num_envs; i++) {
+        Drive* env = (Drive*)vec->envs[i];
+        if (env) env->skip_observations = skip_flag ? 1 : 0;
+    }
+    Py_RETURN_NONE;
+}
+
+typedef struct BbxEvalEpisodeResult {
+    double total_reward;
+    double final_goal_distance;
+    double ego_speed_sum;
+    double planning_time_ms;
+    int num_steps;
+    int ego_speed_steps;
+    int has_vec_log;
+    int had_collision;
+    int col_valid_rows;
+    int col_step;
+    int col_other_idx;
+    float col_x, col_y, col_ox, col_oy;
+    float col_ego_row[8];
+    float col_other_row[8];
+    double col_hist_x[4];
+    double col_hist_y[4];
+    int col_hist_len;
+} BbxEvalEpisodeResult;
+
+static inline double bbx_monotonic_ms(void) {
+    struct timespec t_now;
+    clock_gettime(CLOCK_MONOTONIC, &t_now);
+    return (double)t_now.tv_sec * 1000.0 + (double)t_now.tv_nsec * 1e-6;
+}
+
+static inline void bbx_eval_ego_goal_obs(const Drive* env, int ego_action_idx, float* out_obs0, float* out_obs1) {
+    for (int p = 0; p <= ego_action_idx; p++) {
+        if (env->entities[env->active_agent_indices[p]].type > 3) {
+            *out_obs0 = 0.0f;
+            *out_obs1 = 0.0f;
+            return;
+        }
+    }
+    const Entity* ego = &env->entities[env->active_agent_indices[ego_action_idx]];
+    float cos_h = ego->heading_x;
+    float sin_h = ego->heading_y;
+    float gx = ego->goal_position_x - ego->x;
+    float gy = ego->goal_position_y - ego->y;
+    float rel_gx = gx * cos_h + gy * sin_h;
+    float rel_gy = -gx * sin_h + gy * cos_h;
+    *out_obs0 = rel_gx * 0.005f;
+    *out_obs1 = rel_gy * 0.005f;
+}
+
+static int bbx_eval_step_advance(
+    Drive* env,
+    int ego_action_idx,
+    int step_idx,
+    int episode_length,
+    int should_end_on_done,
+    int report_interval,
+    int* tick_io,
+    float* pre_vxh_buf,
+    int pre_obj_cap,
+    double* hist_x,
+    double* hist_y,
+    int* hist_count_io,
+    double* comp_totals,
+    double* comp_totals_raw,
+    BbxEvalEpisodeResult* res) {
+    int n_obj = env->num_objects;
+    int ego_ent_idx = env->active_agent_indices[ego_action_idx];
+    const Entity* ego = &env->entities[ego_ent_idx];
+    float pre_ego_x = ego->x;
+    float pre_ego_y = ego->y;
+    float pre_ego_vx = ego->vx;
+    float pre_ego_vy = ego->vy;
+
+    if (!res->had_collision && pre_vxh_buf) {
+        int n_copy = (n_obj < pre_obj_cap) ? n_obj : pre_obj_cap;
+        for (int i = 0; i < n_copy; i++) {
+            const Entity* e = &env->entities[i];
+            float* dst = pre_vxh_buf + (size_t)i * 3;
+            dst[0] = e->vx;
+            dst[1] = e->vy;
+            dst[2] = e->heading;
+        }
+    }
+
+    int na = env->active_agent_count;
+    if (na > 0) {
+        memset(env->terminals, 0, (size_t)na * sizeof(unsigned char));
+        memset(env->truncations, 0, (size_t)na * sizeof(unsigned char));
+    }
+
+    c_step(env);
+    (*tick_io)++;
+
+    res->total_reward += (double)env->rewards[ego_action_idx];
+    res->num_steps++;
+
+    if (env->reward_components && comp_totals) {
+        const float* rcp = env->reward_components + (size_t)ego_action_idx * REWARD_COMPONENT_COUNT;
+        for (int c = 0; c < REWARD_COMPONENT_COUNT; c++) {
+            comp_totals[c] += (double)rcp[c];
+        }
+    }
+    if (env->reward_components_raw && comp_totals_raw) {
+        const float* rcrp = env->reward_components_raw + (size_t)ego_action_idx * REWARD_COMPONENT_COUNT;
+        for (int c = 0; c < REWARD_COMPONENT_COUNT; c++) {
+            comp_totals_raw[c] += (double)rcrp[c];
+        }
+    }
+
+    if (!env->terminals[ego_action_idx]) {
+        float obs0 = 0.0f, obs1 = 0.0f;
+        bbx_eval_ego_goal_obs(env, ego_action_idx, &obs0, &obs1);
+        res->final_goal_distance = hypot((double)obs0, (double)obs1);
+    }
+
+    if (ego_ent_idx >= 0 && pre_ego_x > -9000.0f) {
+        int hc = *hist_count_io;
+        if (hc < 4) {
+            hist_x[hc] = (double)pre_ego_x;
+            hist_y[hc] = (double)pre_ego_y;
+            *hist_count_io = hc + 1;
+        } else {
+            hist_x[0] = hist_x[1]; hist_x[1] = hist_x[2]; hist_x[2] = hist_x[3]; hist_x[3] = (double)pre_ego_x;
+            hist_y[0] = hist_y[1]; hist_y[1] = hist_y[2]; hist_y[2] = hist_y[3]; hist_y[3] = (double)pre_ego_y;
+        }
+        res->ego_speed_sum += hypot((double)pre_ego_vx, (double)pre_ego_vy);
+        res->ego_speed_steps++;
+    }
+
+    if (!res->had_collision && ego->collision_state == 1) {
+        res->had_collision = 1;
+        res->col_step = step_idx;
+        res->col_other_idx = ego->collided_with_index;
+        res->col_x = ego->collision_x;
+        res->col_y = ego->collision_y;
+        res->col_ox = ego->collision_other_x;
+        res->col_oy = ego->collision_other_y;
+        if (pre_vxh_buf && res->col_other_idx >= 0 && res->col_other_idx < pre_obj_cap &&
+            ego_ent_idx >= 0 && ego_ent_idx < pre_obj_cap) {
+            res->col_valid_rows = 1;
+            const float* ev = pre_vxh_buf + (size_t)ego_ent_idx * 3;
+            const float* ov = pre_vxh_buf + (size_t)res->col_other_idx * 3;
+            const Entity* oe = &env->entities[res->col_other_idx];
+            res->col_ego_row[0] = ego->collision_x;
+            res->col_ego_row[1] = ego->collision_y;
+            res->col_ego_row[2] = ev[0];
+            res->col_ego_row[3] = ev[1];
+            res->col_ego_row[4] = ev[2];
+            res->col_ego_row[5] = ego->length;
+            res->col_ego_row[6] = ego->width;
+            res->col_ego_row[7] = (float)ego->type;
+            res->col_other_row[0] = ego->collision_other_x;
+            res->col_other_row[1] = ego->collision_other_y;
+            res->col_other_row[2] = ov[0];
+            res->col_other_row[3] = ov[1];
+            res->col_other_row[4] = ov[2];
+            res->col_other_row[5] = oe->length;
+            res->col_other_row[6] = oe->width;
+            res->col_other_row[7] = (float)oe->type;
+            res->col_hist_len = *hist_count_io;
+            for (int h = 0; h < res->col_hist_len; h++) {
+                res->col_hist_x[h] = hist_x[h];
+                res->col_hist_y[h] = hist_y[h];
+            }
+        }
+    }
+
+    int next_step = step_idx + 1;
+    int ego_reached_goal = (ego->goals_reached_this_episode > 0.0f);
+    int done = (env->truncations[ego_action_idx] != 0 ||
+                next_step >= episode_length ||
+                (should_end_on_done && env->terminals[ego_action_idx] != 0) ||
+                ego_reached_goal);
+
+    if (report_interval > 0 && ((*tick_io) % report_interval == 0)) {
+        if (env->log.n >= (float)env->num_agents) {
+            if (done) {
+                res->has_vec_log = 1;
+            } else {
+                memset(&env->log, 0, sizeof(Log));
+            }
+        }
+    }
+    return done;
+}
+
+static PyObject* bbx_build_eval_episode_return(const BbxEvalEpisodeResult* res) {
+    PyObject* col_obj = Py_None;
+    if (res->had_collision) {
+        if (res->col_valid_rows) {
+            PyObject* hist_list = PyList_New(res->col_hist_len);
+            if (!hist_list) return NULL;
+            for (int h = 0; h < res->col_hist_len; h++) {
+                PyObject* pt = Py_BuildValue("(dd)", res->col_hist_x[h], res->col_hist_y[h]);
+                if (!pt) { Py_DECREF(hist_list); return NULL; }
+                PyList_SET_ITEM(hist_list, h, pt);
+            }
+            col_obj = Py_BuildValue(
+                "(iiffff(ffffffff)(ffffffff)O)",
+                res->col_step, res->col_other_idx,
+                res->col_x, res->col_y, res->col_ox, res->col_oy,
+                res->col_ego_row[0], res->col_ego_row[1], res->col_ego_row[2], res->col_ego_row[3],
+                res->col_ego_row[4], res->col_ego_row[5], res->col_ego_row[6], res->col_ego_row[7],
+                res->col_other_row[0], res->col_other_row[1], res->col_other_row[2], res->col_other_row[3],
+                res->col_other_row[4], res->col_other_row[5], res->col_other_row[6], res->col_other_row[7],
+                hist_list);
+            Py_DECREF(hist_list);
+            if (!col_obj) return NULL;
+        } else {
+            col_obj = Py_BuildValue("(ii)", res->col_step, res->col_other_idx);
+            if (!col_obj) return NULL;
+        }
+    } else {
+        Py_INCREF(Py_None);
+    }
+
+    PyObject* ret = Py_BuildValue(
+        "(diddidiO)",
+        res->total_reward,
+        res->num_steps,
+        res->final_goal_distance,
+        res->ego_speed_sum,
+        res->ego_speed_steps,
+        res->planning_time_ms,
+        res->has_vec_log,
+        col_obj);
+    Py_DECREF(col_obj);
+    return ret;
+}
+
+// Run a complete pure-C IDM/CV evaluation episode in one GIL-free C call.
+// Args: (vec_handle, ego_action_idx, episode_length, should_end_on_done,
+//        report_interval, comp_totals_f64, comp_totals_raw_f64)
+static PyObject* vec_eval_episode_c_native(PyObject* self, PyObject* args) {
+    if (PyTuple_Size(args) != 7) {
+        PyErr_SetString(PyExc_TypeError, "vec_eval_episode_c_native requires 7 arguments");
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    Drive* env = (vec->num_envs > 0) ? (Drive*)vec->envs[0] : NULL;
+    int ego_action_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
+    int episode_length = (int)PyLong_AsLong(PyTuple_GetItem(args, 2));
+    int should_end_on_done = (int)PyLong_AsLong(PyTuple_GetItem(args, 3));
+    int report_interval = (int)PyLong_AsLong(PyTuple_GetItem(args, 4));
+    if (PyErr_Occurred()) return NULL;
+
+    PyObject* ct_obj = PyTuple_GetItem(args, 5);
+    PyObject* ctr_obj = PyTuple_GetItem(args, 6);
+    double* comp_totals = NULL;
+    double* comp_totals_raw = NULL;
+    if (ct_obj != Py_None && PyArray_Check(ct_obj)) {
+        PyArrayObject* a = (PyArrayObject*)ct_obj;
+        if (PyArray_TYPE(a) == NPY_FLOAT64 && PyArray_ISCONTIGUOUS(a) && PyArray_SIZE(a) >= REWARD_COMPONENT_COUNT) {
+            comp_totals = (double*)PyArray_DATA(a);
+        }
+    }
+    if (ctr_obj != Py_None && PyArray_Check(ctr_obj)) {
+        PyArrayObject* a = (PyArrayObject*)ctr_obj;
+        if (PyArray_TYPE(a) == NPY_FLOAT64 && PyArray_ISCONTIGUOUS(a) && PyArray_SIZE(a) >= REWARD_COMPONENT_COUNT) {
+            comp_totals_raw = (double*)PyArray_DATA(a);
+        }
+    }
+
+    BbxEvalEpisodeResult res;
+    memset(&res, 0, sizeof(res));
+    res.final_goal_distance = INFINITY;
+    res.col_step = -1;
+    res.col_other_idx = -1;
+
+    if (!env || ego_action_idx < 0 || ego_action_idx >= env->active_agent_count || episode_length <= 0) {
+        return bbx_build_eval_episode_return(&res);
+    }
+
+    int n_obj = env->num_objects;
+    float pre_vxh_stack[256 * 3];
+    float* pre_vxh_buf = (n_obj <= 256) ? pre_vxh_stack : (float*)malloc((size_t)n_obj * 3 * sizeof(float));
+    int pre_obj_cap = pre_vxh_buf ? n_obj : 0;
+
+    int rand_free = bbx_drive_is_rand_free(env);
+    int saved_skip = env->skip_observations;
+    env->skip_observations = 1;
+    if (env->actions && env->active_agent_count > 0) {
+        size_t abytes = (env->action_type == 1)
+            ? (size_t)env->active_agent_count * 2 * sizeof(float)
+            : (size_t)env->active_agent_count * sizeof(int);
+        memset(env->actions, 0, abytes);
+    }
+
+    double hist_x[4] = {0}, hist_y[4] = {0};
+    int hist_count = 0;
+    int tick = 0;
+
+    if (rand_free) {
+        Py_BEGIN_ALLOW_THREADS
+        for (int step_idx = 0; step_idx < episode_length; step_idx++) {
+            int done = bbx_eval_step_advance(
+                env, ego_action_idx, step_idx, episode_length, should_end_on_done,
+                report_interval, &tick, pre_vxh_buf, pre_obj_cap,
+                hist_x, hist_y, &hist_count, comp_totals, comp_totals_raw, &res);
+            if (done) break;
+        }
+        Py_END_ALLOW_THREADS
+    } else {
+        for (int step_idx = 0; step_idx < episode_length; step_idx++) {
+            int done = bbx_eval_step_advance(
+                env, ego_action_idx, step_idx, episode_length, should_end_on_done,
+                report_interval, &tick, pre_vxh_buf, pre_obj_cap,
+                hist_x, hist_y, &hist_count, comp_totals, comp_totals_raw, &res);
+            if (done) break;
+        }
+    }
+
+    env->skip_observations = saved_skip;
+    if (pre_vxh_buf && pre_vxh_buf != pre_vxh_stack) free(pre_vxh_buf);
+    return bbx_build_eval_episode_return(&res);
+}
+
+// Run a complete pure-C PDM evaluation episode in one GIL-free C call using a
+// single reusable scratch Drive clone, a single reusable DriveSnapshot, and
+// exact float32 proposal scoring matching PDMPlanner._evaluate_proposals().
+// Args (13):
+//   (vec_handle, ego_action_idx, episode_length, should_end_on_done, report_interval,
+//    velocities_f32, offsets_f32, other_mode, horizon, target_speed_norm,
+//    comp_totals_f64, comp_totals_raw_f64, allow_omp)
+static PyObject* vec_eval_episode_pdm(PyObject* self, PyObject* args) {
+    if (PyTuple_Size(args) != 13) {
+        PyErr_SetString(PyExc_TypeError, "vec_eval_episode_pdm requires 13 arguments");
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    Drive* env = (vec->num_envs > 0) ? (Drive*)vec->envs[0] : NULL;
+    int ego_action_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
+    int episode_length = (int)PyLong_AsLong(PyTuple_GetItem(args, 2));
+    int should_end_on_done = (int)PyLong_AsLong(PyTuple_GetItem(args, 3));
+    int report_interval = (int)PyLong_AsLong(PyTuple_GetItem(args, 4));
+    PyObject* vel_obj = PyTuple_GetItem(args, 5);
+    PyObject* off_obj = PyTuple_GetItem(args, 6);
+    int other_mode = (int)PyLong_AsLong(PyTuple_GetItem(args, 7));
+    int horizon = (int)PyLong_AsLong(PyTuple_GetItem(args, 8));
+    float target_speed_norm = (float)PyFloat_AsDouble(PyTuple_GetItem(args, 9));
+    PyObject* ct_obj = PyTuple_GetItem(args, 10);
+    PyObject* ctr_obj = PyTuple_GetItem(args, 11);
+    int allow_omp = (int)PyLong_AsLong(PyTuple_GetItem(args, 12));
+    (void)allow_omp;
+    if (PyErr_Occurred()) return NULL;
+
+    if (!PyArray_Check(vel_obj) || !PyArray_Check(off_obj)) {
+        PyErr_SetString(PyExc_TypeError, "velocities and offsets must be NumPy float32 arrays");
+        return NULL;
+    }
+    PyArrayObject* vel_arr = (PyArrayObject*)vel_obj;
+    PyArrayObject* off_arr = (PyArrayObject*)off_obj;
+    if (PyArray_TYPE(vel_arr) != NPY_FLOAT32 || PyArray_TYPE(off_arr) != NPY_FLOAT32 ||
+        !PyArray_ISCONTIGUOUS(vel_arr) || !PyArray_ISCONTIGUOUS(off_arr) ||
+        PyArray_SIZE(vel_arr) != PyArray_SIZE(off_arr)) {
+        PyErr_SetString(PyExc_ValueError, "velocities and offsets must be contiguous float32 arrays of equal length");
+        return NULL;
+    }
+    int N = (int)PyArray_SIZE(vel_arr);
+    const float* velocities = (const float*)PyArray_DATA(vel_arr);
+    const float* offsets = (const float*)PyArray_DATA(off_arr);
+
+    double* comp_totals = NULL;
+    double* comp_totals_raw = NULL;
+    if (ct_obj != Py_None && PyArray_Check(ct_obj)) {
+        PyArrayObject* a = (PyArrayObject*)ct_obj;
+        if (PyArray_TYPE(a) == NPY_FLOAT64 && PyArray_ISCONTIGUOUS(a) && PyArray_SIZE(a) >= REWARD_COMPONENT_COUNT) {
+            comp_totals = (double*)PyArray_DATA(a);
+        }
+    }
+    if (ctr_obj != Py_None && PyArray_Check(ctr_obj)) {
+        PyArrayObject* a = (PyArrayObject*)ctr_obj;
+        if (PyArray_TYPE(a) == NPY_FLOAT64 && PyArray_ISCONTIGUOUS(a) && PyArray_SIZE(a) >= REWARD_COMPONENT_COUNT) {
+            comp_totals_raw = (double*)PyArray_DATA(a);
+        }
+    }
+
+    BbxEvalEpisodeResult res;
+    memset(&res, 0, sizeof(res));
+    res.final_goal_distance = INFINITY;
+    res.col_step = -1;
+    res.col_other_idx = -1;
+
+    if (!env || N <= 0 || ego_action_idx < 0 || ego_action_idx >= env->active_agent_count || episode_length <= 0) {
+        return bbx_build_eval_episode_return(&res);
+    }
+
+    int na = env->num_agents > 0 ? env->num_agents : 1;
+    int n_obj = env->num_objects;
+    int rand_free = bbx_drive_is_rand_free(env);
+    int alloc_err = 0;
+
+    PyThreadState* _save = NULL;
+    if (rand_free) _save = PyEval_SaveThread();
+
+    // Allocate 1 lightweight scratch clone + tiny per-agent arrays (no observation buffer!)
+    Drive* scratch = (Drive*)calloc(1, sizeof(Drive));
+    float* scratch_f = (float*)calloc((size_t)na * 10, sizeof(float)); // actions(2) + rew + 7 decomposed
+    unsigned char* scratch_b = (unsigned char*)calloc((size_t)na * 2, sizeof(unsigned char)); // term + trunc
+    DriveSnapshot* snap = create_snapshot_ex(env, 0);
+    int bg_cap = (other_mode == MOVEMENT_DYNAMICS && horizon > 0) ? (horizon <= 128 ? horizon : 128) : 0;
+    PackedIdmSoA* bg_idm_soa = (bg_cap > 0) ? (PackedIdmSoA*)malloc((size_t)bg_cap * sizeof(PackedIdmSoA)) : NULL;
+    PackedCollSoA* bg_coll_soa = (bg_cap > 0) ? (PackedCollSoA*)malloc((size_t)bg_cap * sizeof(PackedCollSoA)) : NULL;
+    float* scores_buf = (float*)malloc((size_t)N * 6 * sizeof(float));
+    float pre_vxh_stack[256 * 3];
+    float* pre_vxh_buf = (n_obj <= 256) ? pre_vxh_stack : (float*)malloc((size_t)n_obj * 3 * sizeof(float));
+    int pre_obj_cap = pre_vxh_buf ? n_obj : 0;
+
+    if (!scratch || !scratch_f || !scratch_b || !snap || !scores_buf ||
+        (bg_cap > 0 && (!bg_idm_soa || !bg_coll_soa))) {
+        alloc_err = 1;
+    } else {
+        scratch->observations = NULL;
+        scratch->actions = scratch_f;
+        scratch->rewards = scratch_f + (size_t)na * 2;
+        scratch->collision_rewards = scratch_f + (size_t)na * 3;
+        scratch->offroad_rewards = scratch_f + (size_t)na * 4;
+        scratch->goal_rewards = scratch_f + (size_t)na * 5;
+        scratch->goal_distances = scratch_f + (size_t)na * 6;
+        scratch->jerk_rewards = scratch_f + (size_t)na * 7;
+        scratch->lane_distances = scratch_f + (size_t)na * 8;
+        scratch->lane_alignments = scratch_f + (size_t)na * 9;
+        scratch->terminals = scratch_b;
+        scratch->truncations = scratch_b + (size_t)na;
+        bbx_init_cloned_drive(scratch, env, snap, 0);
+        scratch->skip_observations = 1;
+
+        float* out_coll = scores_buf;
+        float* out_offr = scores_buf + (size_t)N;
+        float* out_jerk = scores_buf + (size_t)N * 2;
+        float* out_speed = scores_buf + (size_t)N * 3;
+        float* out_lane_dist = scores_buf + (size_t)N * 4;
+        float* out_final_gd = scores_buf + (size_t)N * 5;
+
+        int saved_skip = env->skip_observations;
+        env->skip_observations = 1;
+        if (env->actions && env->active_agent_count > 0) {
+            size_t abytes = (env->action_type == 1)
+                ? (size_t)env->active_agent_count * 2 * sizeof(float)
+                : (size_t)env->active_agent_count * sizeof(int);
+            memset(env->actions, 0, abytes);
+        }
+
+        double hist_x[4] = {0}, hist_y[4] = {0};
+        int hist_count = 0;
+        int tick = 0;
+        int ego_ent_idx = env->active_agent_indices[ego_action_idx];
+
+        for (int step_idx = 0; step_idx < episode_length; step_idx++) {
+            double t0_ms = bbx_monotonic_ms();
+            if (step_idx > 0) {
+                snapshot_refresh_no_obs(snap, env);
+            }
+            int effective_H = episode_length - step_idx;
+            if (effective_H > horizon) effective_H = horizon;
+            if (effective_H < 0) effective_H = 0;
+
+            memset(scores_buf, 0, (size_t)N * 6 * sizeof(float));
+            RouteData* step_ro_route = NULL;
+            bbx_rollout_pdm_core(
+                &scratch, 1, N, snap, ego_action_idx,
+                velocities, offsets, other_mode, effective_H, target_speed_norm,
+                0, 0, bg_idm_soa, bg_coll_soa,
+                out_coll, out_offr, out_jerk, out_speed, out_lane_dist,
+                NULL, out_final_gd, NULL, 0, &step_ro_route);
+
+            // Exact float32 scoring matching PDMPlanner._evaluate_proposals() (fp-contract=off)
+            float gd_min = out_final_gd[0], gd_max = out_final_gd[0];
+            float ld_min = out_lane_dist[0], ld_max = out_lane_dist[0];
+            float jk_min = out_jerk[0], jk_max = out_jerk[0];
+            for (int k = 1; k < N; k++) {
+                if (out_final_gd[k] < gd_min) gd_min = out_final_gd[k];
+                if (out_final_gd[k] > gd_max) gd_max = out_final_gd[k];
+                if (out_lane_dist[k] < ld_min) ld_min = out_lane_dist[k];
+                if (out_lane_dist[k] > ld_max) ld_max = out_lane_dist[k];
+                if (out_jerk[k] < jk_min) jk_min = out_jerk[k];
+                if (out_jerk[k] > jk_max) jk_max = out_jerk[k];
+            }
+            float gd_span = gd_max - gd_min;
+            float ld_span = ld_max - ld_min;
+            float jk_span = jk_max - jk_min;
+            int best_idx = 0;
+            float best_cost = INFINITY;
+            for (int k = 0; k < N; k++) {
+                float gds = (gd_max > gd_min) ? (2.0f * (1.0f - (out_final_gd[k] - gd_min) / gd_span)) : 2.0f;
+                float lds = (ld_max > ld_min) ? (1.0f - (out_lane_dist[k] - ld_min) / ld_span) : 1.0f;
+                float sps = (out_speed[k] < 0.0f) ? 0.0f : 1.0f;
+                float jks = (jk_max > jk_min) ? ((out_jerk[k] - jk_min) / jk_span) : 1.0f;
+                float rew = ((gds + lds) + sps) + jks;
+                if (out_coll[k] < 0.0f || out_offr[k] < 0.0f) {
+                    rew = 0.0f;
+                }
+                float cost = -rew;
+                if (k == 0 || cost < best_cost) {
+                    best_cost = cost;
+                    best_idx = k;
+                }
+            }
+
+            // Apply winning proposal to real env's ego agent
+            Entity* ego = &env->entities[ego_ent_idx];
+            int prev_m = ego->movement_mode;
+            ego->movement_mode = MOVEMENT_IDM;
+            ego->idm_target_velocity = velocities[best_idx];
+            ego->idm_lateral_offset = offsets[best_idx];
+            if (prev_m != MOVEMENT_IDM || ego->route_size == 0) {
+                if (step_ro_route != NULL) {
+                    if (ego->route_data != step_ro_route) {
+                        free_entity_routes(ego);
+                        ego->route_data = route_data_retain(step_ro_route);
+                        ego->route_x = step_ro_route->x;
+                        ego->route_y = step_ro_route->y;
+                        ego->route_heading = step_ro_route->heading;
+                        ego->route_size = step_ro_route->size;
+                        ego->route_cap = step_ro_route->size;
+                    }
+                } else {
+                    build_route_for_agent(env, ego_ent_idx);
+                }
+            }
+            route_data_release(step_ro_route);
+            res.planning_time_ms += (bbx_monotonic_ms() - t0_ms);
+
+            int done = bbx_eval_step_advance(
+                env, ego_action_idx, step_idx, episode_length, should_end_on_done,
+                report_interval, &tick, pre_vxh_buf, pre_obj_cap,
+                hist_x, hist_y, &hist_count, comp_totals, comp_totals_raw, &res);
+            if (done) break;
+        }
+        env->skip_observations = saved_skip;
+        c_close(scratch);
+    }
+
+    if (snap) free_snapshot(snap);
+    free(scratch);
+    free(scratch_f);
+    free(scratch_b);
+    free(bg_idm_soa);
+    free(bg_coll_soa);
+    free(scores_buf);
+    if (pre_vxh_buf && pre_vxh_buf != pre_vxh_stack) free(pre_vxh_buf);
+
+    if (_save) PyEval_RestoreThread(_save);
+    if (alloc_err) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    return bbx_build_eval_episode_return(&res);
 }
 
 // Fill out_speeds[0..min(active_agent_count, len)-1] with sqrt(vx^2 + vy^2) for sub-env env_idx.
@@ -3628,12 +4323,13 @@ static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args) {
     // rollouts r = 1..num_rollouts-1 are bit-identical to r = 0: simulate r = 0 once and broadcast.
     int sim_rollouts = is_det ? 1 : num_rollouts;
 
+    Py_BEGIN_ALLOW_THREADS
     for (int r = 0; r < sim_rollouts; r++) {
         // 1. Reset serially in exact vec_reset(vec, seed) order to preserve srand() determinism
         for (int e = 0; e < N; e++) {
             Drive* env = (Drive*)vec->envs[e];
             if (!env) continue;
-            srand(e + seed * N);
+            if (!is_det) srand(e + seed * N);
             c_reset(env);
             if (movement_mode == MOVEMENT_IDM) {
                 env->idm_min_gap = idm_min_gap;
@@ -3705,20 +4401,33 @@ static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args) {
         int lim_ag = (total_agents < max_agents_out) ? total_agents : max_agents_out;
         size_t s_fbytes = (size_t)sim_steps * sizeof(float);
         size_t s_ibytes = (size_t)sim_steps * sizeof(int);
-        int ag;
-        #pragma omp parallel for schedule(static) if(lim_ag >= 64)
-        for (ag = 0; ag < lim_ag; ag++) {
-            size_t src = ((size_t)ag * (size_t)out_R) * (size_t)out_S;
-            for (int r = 1; r < num_rollouts; r++) {
-                size_t dst = ((size_t)ag * (size_t)out_R + (size_t)r) * (size_t)out_S;
-                memcpy(x_out + dst, x_out + src, s_fbytes);
-                memcpy(y_out + dst, y_out + src, s_fbytes);
-                memcpy(z_out + dst, z_out + src, s_fbytes);
-                memcpy(h_out + dst, h_out + src, s_fbytes);
-                memcpy(id_out + dst, id_out + src, s_ibytes);
+        float* f_arrs[4] = {x_out, y_out, z_out, h_out};
+        // Stream one array at a time for sequential TLB/prefetcher locality across ~550 MB buffers
+        for (int arr_i = 0; arr_i < 4; arr_i++) {
+            float* arr = f_arrs[arr_i];
+            int ag;
+            #pragma omp parallel for schedule(static) if(lim_ag >= 64)
+            for (ag = 0; ag < lim_ag; ag++) {
+                size_t src = ((size_t)ag * (size_t)out_R) * (size_t)out_S;
+                const float* src_p = arr + src;
+                for (int r = 1; r < num_rollouts; r++) {
+                    memcpy(arr + src + (size_t)r * (size_t)out_S, src_p, s_fbytes);
+                }
+            }
+        }
+        {
+            int ag;
+            #pragma omp parallel for schedule(static) if(lim_ag >= 64)
+            for (ag = 0; ag < lim_ag; ag++) {
+                size_t src = ((size_t)ag * (size_t)out_R) * (size_t)out_S;
+                const int* src_p = id_out + src;
+                for (int r = 1; r < num_rollouts; r++) {
+                    memcpy(id_out + src + (size_t)r * (size_t)out_S, src_p, s_ibytes);
+                }
             }
         }
     }
+    Py_END_ALLOW_THREADS
 
     for (int e = 0; e < N; e++) {
         Drive* env = (Drive*)vec->envs[e];
