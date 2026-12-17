@@ -206,18 +206,23 @@ def _build_pdm_config(cfg: dict, episode_length: int = 91):
 
 
 def _build_ppo_config(cfg: dict):
+    from pufferlib.hardware import resolve_device
     from pufferlib.planning.policy import PPOConfig
+
     return PPOConfig(
         weights_path=str(cfg.get("weights_path", "")),
-        device=str(cfg.get("device", "cuda")),
+        device=resolve_device(cfg.get("device", "auto"), workload="ppo_inference"),
     )
 
 
 def _build_smart_config(cfg: dict):
+    from pufferlib.hardware import resolve_device
     from pufferlib.planning.smart import SMARTConfig
+
     return SMARTConfig(
         weights_path=str(cfg.get("weights_path", "")),
-        device=str(cfg.get("device", "cuda")),
+        device=resolve_device(cfg.get("device", "auto"), workload="smart_inference"),
+        batch_size=cfg.get("batch_size", "auto"),
         temperature=float(cfg.get("temperature", 1.0)),
         greedy=bool(cfg.get("greedy", False)),
         repredict_interval=int(cfg.get("repredict_interval", 5)),
@@ -225,20 +230,24 @@ def _build_smart_config(cfg: dict):
 
 
 def _build_conditioned_config(cfg: dict):
+    from pufferlib.hardware import resolve_device
     from pufferlib.planning.policy import PPOConfig
+
     return PPOConfig(
         weights_path=str(cfg.get("weights_path", "")),
-        device=str(cfg.get("device", "cuda")),
+        device=resolve_device(cfg.get("device", "auto"), workload="ppo_inference"),
         policy_class_name="DriveConditioned",
         reward_conditioning=True,
     )
 
 
 def _build_conditioned_paper_config(cfg: dict):
+    from pufferlib.hardware import resolve_device
     from pufferlib.planning.conditioned_paper import ConditionedPaperConfig
+
     return ConditionedPaperConfig(
         weights_path=str(cfg.get("weights_path", "")),
-        device=str(cfg.get("device", "cuda")),
+        device=resolve_device(cfg.get("device", "auto"), workload="ppo_inference"),
         input_size=int(cfg.get("input_size", 128)),
         hidden_size=int(cfg.get("hidden_size", 1024)),
         stochastic=str(cfg.get("stochastic", "false")).lower() in ("true", "1", "yes"),
@@ -246,10 +255,12 @@ def _build_conditioned_paper_config(cfg: dict):
 
 
 def _build_conditioned_jerk_config(cfg: dict):
+    from pufferlib.hardware import resolve_device
     from pufferlib.planning.conditioned_jerk import ConditionedJerkConfig
+
     return ConditionedJerkConfig(
         weights_path=str(cfg.get("weights_path", "")),
-        device=str(cfg.get("device", "cuda")),
+        device=resolve_device(cfg.get("device", "auto"), workload="ppo_inference"),
         input_size=int(cfg.get("input_size", 64)),
         hidden_size=int(cfg.get("hidden_size", 256)),
         stochastic=str(cfg.get("stochastic", "false")).lower() in ("true", "1", "yes"),
@@ -257,22 +268,25 @@ def _build_conditioned_jerk_config(cfg: dict):
 
 
 def _build_world_model_config(cfg: dict):
+    from pufferlib.hardware import resolve_device
     from pufferlib.planning.policy import WorldModelConfig
+
     return WorldModelConfig(
         weights_path=str(cfg.get("weights_path", "")),
-        device=str(cfg.get("device", "cuda")),
+        device=resolve_device(cfg.get("device", "auto"), workload="neural_inference"),
     )
 
 
 def _build_hybrid_config(cfg: dict, episode_length: int = 91):
+    from pufferlib.hardware import resolve_device
     from pufferlib.planning.hybrid import HybridConfig
-    from pufferlib.planning.policy import PPOConfig
     from pufferlib.planning.pdm import PDMConfig
+    from pufferlib.planning.policy import PPOConfig
     from pufferlib.planning.ppo_rollout import PPORolloutConfig
 
     ppo_config = PPOConfig(
         weights_path=str(cfg.get("ppo_weights_path", "")),
-        device=str(cfg.get("device", "cuda")),
+        device=resolve_device(cfg.get("device", "auto"), workload="ppo_inference"),
     )
     pdm_config = PDMConfig(horizon=40, episode_length=episode_length)
     ensemble_str = cfg.get("ensemble_weights", "")

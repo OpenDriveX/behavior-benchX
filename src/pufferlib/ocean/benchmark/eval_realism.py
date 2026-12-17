@@ -238,10 +238,12 @@ def _create_all_agent_planner(planner_type, type_cfg, env, num_agents, action_co
         return step_fn
 
     elif planner_type == "smart":
-        from pufferlib.planning.smart import SMARTPlanner, SMARTConfig
+        from pufferlib.hardware import resolve_device
+        from pufferlib.planning.smart import SMARTConfig, SMARTPlanner
+
         smart_cfg = SMARTConfig(
             weights_path=str(type_cfg.get("weights_path", "")),
-            device=str(type_cfg.get("device", "cuda")),
+            device=resolve_device(type_cfg.get("device", "auto"), workload="smart_inference"),
             temperature=float(type_cfg.get("temperature", 1.0)),
             greedy=bool(type_cfg.get("greedy", False)),
             repredict_interval=int(type_cfg.get("repredict_interval", 1)),
@@ -265,10 +267,12 @@ def _create_all_agent_planner(planner_type, type_cfg, env, num_agents, action_co
         return step_fn
 
     elif planner_type == "ppo":
-        from pufferlib.planning.policy import PPOPlanner, PPOConfig
+        from pufferlib.hardware import resolve_device
+        from pufferlib.planning.policy import PPOConfig, PPOPlanner
+
         ppo_cfg = PPOConfig(
             weights_path=str(type_cfg.get("weights_path", "")),
-            device=str(type_cfg.get("device", "cuda")),
+            device=resolve_device(type_cfg.get("device", "auto"), workload="ppo_inference"),
             stochastic=bool(type_cfg.get("stochastic", False)),
             temperature=float(type_cfg.get("temperature", 1.0)),
         )
@@ -561,7 +565,15 @@ def _run_ppo_family_rollouts(
         missing_label = "PPO"
         loaded_label = "PPO"
 
-    ppo_device = torch.device(str(type_cfg.get("device", "cuda")))
+    from pufferlib.hardware import resolve_batch_size, resolve_device
+
+    ppo_device_str = resolve_device(type_cfg.get("device", "auto"), workload="ppo_inference")
+    ppo_device = torch.device(ppo_device_str)
+    ppo_batch_size = resolve_batch_size(
+        type_cfg.get("batch_size", "auto"),
+        workload="ppo_inference",
+        device=ppo_device_str,
+    )
     weights_path = str(type_cfg.get("weights_path", ""))
     hidden_size = 256
 
@@ -609,8 +621,30 @@ def _run_ppo_family_rollouts(
             _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
 
             with torch.no_grad():
-                ob_tensor = torch.as_tensor(obs[:total_agents]).float().to(ppo_device)
-                logits, _ = policy.forward_eval(ob_tensor, lstm_state)
+                if total_agents <= ppo_batch_size:
+                    ob_tensor = torch.as_tensor(obs[:total_agents]).float().to(ppo_device)
+                    logits, _ = policy.forward_eval(ob_tensor, lstm_state)
+                else:
+                    chunk_logits_list = []
+                    for a0 in range(0, total_agents, ppo_batch_size):
+                        a1 = min(a0 + ppo_batch_size, total_agents)
+                        ob_chunk = torch.as_tensor(obs[a0:a1]).float().to(ppo_device)
+                        chunk_state = {
+                            "lstm_h": lstm_state["lstm_h"][a0:a1],
+                            "lstm_c": lstm_state["lstm_c"][a0:a1],
+                        }
+                        c_logits, _ = policy.forward_eval(ob_chunk, chunk_state)
+                        lstm_state["lstm_h"][a0:a1] = chunk_state["lstm_h"]
+                        lstm_state["lstm_c"][a0:a1] = chunk_state["lstm_c"]
+                        chunk_logits_list.append(c_logits)
+                    if isinstance(chunk_logits_list[0], torch.Tensor):
+                        logits = torch.cat(chunk_logits_list, dim=0)
+                    else:
+                        n_heads = len(chunk_logits_list[0])
+                        logits = [
+                            torch.cat([c[h] for c in chunk_logits_list], dim=0)
+                            for h in range(n_heads)
+                        ]
                 if ppo_temperature != 1.0:
                     if isinstance(logits, torch.Tensor):
                         logits = logits / ppo_temperature
@@ -685,12 +719,14 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
 
         if planner_type == "smart":
             # Batched SMART inference: one forward pass for all maps
+            from pufferlib.hardware import resolve_batch_size, resolve_device
             from pufferlib.planning.smart import BatchSMARTController, SMARTConfig, SMARTPlanner
             ac_lb, ac_ub = action_config.bounds
 
+            smart_device_str = resolve_device(type_cfg.get("device", "auto"), workload="smart_inference")
             smart_cfg = SMARTConfig(
                 weights_path=str(type_cfg.get("weights_path", "")),
-                device=str(type_cfg.get("device", "cuda")),
+                device=smart_device_str,
                 temperature=float(type_cfg.get("temperature", 1.0)),
                 greedy=bool(type_cfg.get("greedy", False)),
                 repredict_interval=int(type_cfg.get("repredict_interval", 1)),
@@ -707,12 +743,19 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
                 )
                 planners.append(planner)
 
+            model_dev = next(smart_model.parameters()).device
+            smart_chunk = resolve_batch_size(
+                type_cfg.get("batch_size", "auto"),
+                workload="smart_inference",
+                device=str(model_dev),
+            )
             batch_ctrl = BatchSMARTController(
                 planners=planners,
                 model=smart_model,
-                device=next(smart_model.parameters()).device,
+                device=model_dev,
                 greedy=smart_cfg.greedy,
                 temperature=smart_cfg.temperature,
+                inference_chunk_size=smart_chunk,
             )
 
             import time as _time
@@ -983,8 +1026,14 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
             sim[key][:, rollout_idx, :num_hist] = gt[key][:, 0, :num_hist]
         sim["id"][:, rollout_idx, :] = gt["id"][:, 0, np.newaxis]
 
-        # Chunked batch inference using dataset.py data
-        CHUNK_SIZE = 50
+        # Chunked batch inference using dataset.py data (VRAM-scaled under "auto", manual wins)
+        from pufferlib.hardware import resolve_batch_size
+
+        CHUNK_SIZE = resolve_batch_size(
+            type_cfg.get("batch_size", "auto"),
+            workload="smart_inference",
+            device=str(model_device),
+        )
         all_pred_traj = [None] * len(data_list)
         all_pred_head = [None] * len(data_list)
 
@@ -1007,7 +1056,8 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
             pred_head = result["pred_head"].cpu().numpy()
 
             del batch_data, result
-            torch.cuda.empty_cache()
+            if model_device.type == "cuda" and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
 
             # Split predictions by scenario
             if len(chunk) == 1:
@@ -1065,7 +1115,8 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
 
         elapsed = _time.perf_counter() - _t_rollout
         log.info("  Rollout %d/%d  (%.1fs)", rollout_idx + 1, num_rollouts, elapsed)
-        torch.cuda.empty_cache()
+        if model_device.type == "cuda" and torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
 
     return gt, sim, sim_valid, agent_state, road_edges
 
@@ -1427,7 +1478,8 @@ def main():
     num_rollouts = int(realism_cfg.get("num_rollouts", 32))
     init_steps = int(realism_cfg.get("init_steps", 10))
     episode_length = int(realism_cfg.get("episode_length", 91))
-    device = str(realism_cfg.get("device", "cuda"))
+    raw_metrics_device = realism_cfg.get("device", "auto")
+    raw_num_workers = realism_cfg.get("num_workers", "auto")
     sim_steps = episode_length - init_steps  # 81
     viz = str(realism_cfg.get("viz", "False")).lower() in ("true", "1", "yes")
     viz_maps = int(realism_cfg.get("viz_maps", 5))
@@ -1441,6 +1493,22 @@ def main():
 
     map_ids = _parse_map_ids(config.get("map_ids"), split)
     num_target_maps = len(map_ids)
+
+    from pufferlib.hardware import recommend_realism_config
+
+    hw_plan = recommend_realism_config(
+        planner_type=planner_type,
+        metrics_device=raw_metrics_device,
+        planner_device=type_cfg.get("device", "auto") if isinstance(type_cfg, dict) else "auto",
+        num_workers=raw_num_workers,
+        batch_size=type_cfg.get("batch_size", "auto") if isinstance(type_cfg, dict) else "auto",
+        num_maps=num_target_maps,
+    )
+    device = hw_plan.metrics_device
+    resolved_type_cfg = dict(type_cfg) if isinstance(type_cfg, dict) else {}
+    resolved_type_cfg["device"] = hw_plan.planner_device
+    if hw_plan.batch_size is not None:
+        resolved_type_cfg["batch_size"] = hw_plan.batch_size
 
     # Output directory
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S") + f"_wosac_{planner_type}"
@@ -1481,6 +1549,13 @@ def main():
     log.info("Maps:        %d  (%s)", num_target_maps, config.get("map_ids", "all"))
     log.info("Rollouts:    %d", num_rollouts)
     log.info("Init steps:  %d  |  Sim steps: %d", init_steps, sim_steps)
+    log.info(
+        "Hardware:    metrics=%s (workers=%d) | planner=%s%s",
+        hw_plan.metrics_device,
+        hw_plan.num_workers,
+        hw_plan.planner_device,
+        f" (batch_size={hw_plan.batch_size})" if hw_plan.batch_size is not None else "",
+    )
     if viz:
         log.info("Viz:         ON  (first %d maps)", viz_maps)
     log.info("=" * 60)
@@ -1496,6 +1571,7 @@ def main():
         "eval": {
             "wosac_init_steps": init_steps,
             "wosac_num_rollouts": num_rollouts,
+            "num_workers": raw_num_workers,
         },
         "train": {"device": device},
     }
@@ -1507,8 +1583,8 @@ def main():
     if planner_type == "smart":
         from pufferlib.planning.smart import load_smart_model
         smart_model, motion_cb, map_cb = load_smart_model(
-            str(type_cfg.get("weights_path", "")),
-            str(type_cfg.get("device", "cuda")),
+            str(resolved_type_cfg.get("weights_path", "")),
+            hw_plan.planner_device,
         )
         smart_codebooks = (motion_cb, map_cb)
 
@@ -1572,14 +1648,14 @@ def main():
     # --- Dispatch by eval_mode ---
     if eval_mode == "closed_loop":
         gt, sim, sim_valid, agent_state, road_edges = _evaluate_batch(
-            env, planner_type, type_cfg, action_config,
+            env, planner_type, resolved_type_cfg, action_config,
             num_rollouts, sim_steps, episode_length,
             smart_model=smart_model, smart_codebooks=smart_codebooks,
             viz=viz, viz_maps=viz_maps, output_dir=output_dir,
         )
     elif eval_mode == "open_loop":
         gt, sim, sim_valid, agent_state, road_edges = _evaluate_open_loop(
-            env, planner_type, type_cfg, action_config,
+            env, planner_type, resolved_type_cfg, action_config,
             num_rollouts, sim_steps, episode_length,
             smart_model, smart_codebooks,
         )
@@ -1597,7 +1673,8 @@ def main():
     )
 
     env.close()
-    torch.cuda.empty_cache()
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
     gc.collect()
 
     if results is None or len(results) == 0:

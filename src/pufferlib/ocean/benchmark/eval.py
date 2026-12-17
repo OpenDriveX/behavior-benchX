@@ -189,6 +189,20 @@ def main():
                  "emit_jerk_ego_obs=1; classic-trained planners wrapped in ClassicObsView",
                  eval_dynamics)
 
+    from pufferlib.hardware import recommend_eval_config
+
+    raw_num_workers = eval_cfg.get("num_workers", "auto")
+    traffic_type_val = traffic_cfg.get("type", "idm")
+    traffic_type_cfg = traffic_cfg.get(traffic_type_val, {})
+    eval_hw_plan = recommend_eval_config(
+        planner_type=planner_type,
+        traffic_type=traffic_type_val,
+        planner_device=planner_type_cfg.get("device", "auto") if isinstance(planner_type_cfg, dict) else "auto",
+        traffic_device=traffic_type_cfg.get("device", "auto") if isinstance(traffic_type_cfg, dict) else "auto",
+        num_workers=raw_num_workers,
+        num_maps=len(map_ids),
+    )
+
     evaluator_config = EvaluatorConfig(
         episode_length=int(eval_cfg.get("episode_length", 91)),
         action_type=str(eval_cfg.get("action_type", "continuous")),
@@ -202,6 +216,7 @@ def main():
         termination_mode=int(eval_cfg.get("termination_mode", 1)),
         collision_behavior=int(eval_cfg.get("collision_behavior", 2)),
         offroad_behavior=int(eval_cfg.get("offroad_behavior", 2)),
+        num_workers=raw_num_workers,
         compute_uncertainty=compute_uncertainty,
         ensemble_weight_paths=ensemble_paths,
         dynamics_model=eval_dynamics,
@@ -226,6 +241,7 @@ def main():
     log.info("Output:        %s", output_dir)
     log.info("Config saved:  %s", config_path)
     log.info("Maps:          %d  |  Split: %s", len(map_ids), split)
+    log.info("Hardware:      %s (configured num_workers=%s)", eval_hw_plan.reason, raw_num_workers)
     log.info("Episodes:      length=%d", int(eval_cfg.get("episode_length", 91)))
     log.info("Action type:   %s", eval_cfg.get("action_type", "continuous"))
     log.info("-" * 60)

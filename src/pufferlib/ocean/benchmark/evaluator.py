@@ -7,17 +7,167 @@
 
 """WOSAC evaluation class for PufferDrive."""
 
-import torch
+import configparser
+import multiprocessing as mp
+import os
+import sys
+from typing import Dict
+
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from typing import Dict
-import matplotlib.pyplot as plt
-import configparser
-import os
+import torch
 
 import pufferlib
-from pufferlib.ocean.benchmark import metrics
-from pufferlib.ocean.benchmark import estimators
+from pufferlib.hardware import is_auto, resolve_device, resolve_num_workers
+from pufferlib.ocean.benchmark import estimators, metrics
+
+
+_WOSAC_WORKER_THREAD_ENV_KEYS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+
+def shard_wosac_inputs_by_scenario(
+    ground_truth_trajectories: Dict,
+    simulated_trajectories: Dict,
+    agent_state: Dict,
+    road_edge_polylines: Dict,
+    num_shards: int,
+) -> list[tuple[Dict, Dict, Dict, Dict]]:
+    """Partition WOSAC inputs into disjoint shards grouped strictly by ``scenario_id`` (``unique_map_id``).
+
+    Guarantees that all agents (both evaluated and non-evaluated obstacles) and
+    all road-edge polylines sharing the same ``scenario_id`` stay together in
+    the exact same shard, preserving bit-exact WOSAC interaction, map, and
+    log-likelihood aggregation invariance.
+    """
+    n_req = max(1, int(num_shards))
+    eval_mask = np.asarray(ground_truth_trajectories["id"])[:, 0] >= 0
+    sids_flat = np.asarray(ground_truth_trajectories["scenario_id"]).reshape(-1)
+    active_sids = np.unique(sids_flat[eval_mask])
+    n_shards = max(1, min(n_req, int(active_sids.size)))
+    if n_shards <= 1:
+        return [(ground_truth_trajectories, simulated_trajectories, agent_state, road_edge_polylines)]
+
+    num_agents = int(sids_flat.size)
+    ag_order = np.argsort(sids_flat, kind="stable")
+    ag_sorted = sids_flat[ag_order]
+    ag_splits = np.flatnonzero(ag_sorted[1:] != ag_sorted[:-1]) + 1
+    ag_starts = np.concatenate(([0], ag_splits))
+    ag_ends = np.concatenate((ag_splits, [num_agents]))
+    sid_to_agents = {int(ag_sorted[s]): ag_order[s:e] for s, e in zip(ag_starts, ag_ends) if e > s}
+
+    re_lengths = np.asarray(road_edge_polylines["lengths"])
+    re_sids = np.asarray(road_edge_polylines["scenario_id"])
+    re_x = np.asarray(road_edge_polylines["x"])
+    re_y = np.asarray(road_edge_polylines["y"])
+    poly_bounds = np.cumsum(np.concatenate(([0], re_lengths)))
+    if re_sids.size > 0:
+        pl_order = np.argsort(re_sids, kind="stable")
+        pl_sorted = re_sids[pl_order]
+        pl_splits = np.flatnonzero(pl_sorted[1:] != pl_sorted[:-1]) + 1
+        pl_starts = np.concatenate(([0], pl_splits))
+        pl_ends = np.concatenate((pl_splits, [re_sids.size]))
+        sid_to_polys = {int(pl_sorted[s]): pl_order[s:e] for s, e in zip(pl_starts, pl_ends) if e > s}
+    else:
+        sid_to_polys = {}
+
+    # Deterministic LPT load balancing over complete scenario_id groups (weight ~ A^2 for pairwise interaction)
+    sid_list = [int(s) for s in active_sids]
+    sid_list.sort(key=lambda sid: (-(sid_to_agents[sid].size ** 2), sid))
+    shard_bins: list[list[int]] = [[] for _ in range(n_shards)]
+    shard_loads = [0] * n_shards
+    for sid in sid_list:
+        target_bin = min(range(n_shards), key=lambda b: (shard_loads[b], b))
+        shard_bins[target_bin].append(sid)
+        shard_loads[target_bin] += sid_to_agents[sid].size ** 2
+
+    shards: list[tuple[Dict, Dict, Dict, Dict]] = []
+    for bin_sids in shard_bins:
+        if not bin_sids:
+            continue
+        bin_sids.sort()
+        ag_idx = np.sort(np.concatenate([sid_to_agents[sid] for sid in bin_sids]))
+
+        shard_gt = {
+            k: (
+                np.ascontiguousarray(v[ag_idx])
+                if isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == num_agents
+                else v
+            )
+            for k, v in ground_truth_trajectories.items()
+        }
+        shard_sim = {
+            k: (
+                np.ascontiguousarray(v[ag_idx])
+                if isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == num_agents
+                else v
+            )
+            for k, v in simulated_trajectories.items()
+        }
+        shard_state = {
+            k: (
+                np.ascontiguousarray(v[ag_idx])
+                if isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == num_agents
+                else v
+            )
+            for k, v in agent_state.items()
+        }
+
+        poly_lists = [sid_to_polys[sid] for sid in bin_sids if sid in sid_to_polys]
+        if poly_lists:
+            pl_idx = np.sort(np.concatenate(poly_lists))
+            s_lengths = np.ascontiguousarray(re_lengths[pl_idx])
+            s_sids = np.ascontiguousarray(re_sids[pl_idx])
+            if pl_idx.size > 0 and (pl_idx[-1] - pl_idx[0] + 1 == pl_idx.size) and (
+                pl_idx.size == 1 or np.all(np.diff(pl_idx) == 1)
+            ):
+                p0 = int(poly_bounds[pl_idx[0]])
+                p1 = int(poly_bounds[pl_idx[-1] + 1])
+                s_x = np.ascontiguousarray(re_x[p0:p1])
+                s_y = np.ascontiguousarray(re_y[p0:p1])
+            else:
+                s_x = np.ascontiguousarray(
+                    np.concatenate([re_x[poly_bounds[i] : poly_bounds[i + 1]] for i in pl_idx])
+                )
+                s_y = np.ascontiguousarray(
+                    np.concatenate([re_y[poly_bounds[i] : poly_bounds[i + 1]] for i in pl_idx])
+                )
+            shard_re = {"x": s_x, "y": s_y, "lengths": s_lengths, "scenario_id": s_sids}
+        else:
+            shard_re = {
+                "x": np.empty(0, dtype=re_x.dtype),
+                "y": np.empty(0, dtype=re_y.dtype),
+                "lengths": np.empty(0, dtype=re_lengths.dtype),
+                "scenario_id": np.empty(0, dtype=re_sids.dtype),
+            }
+        shards.append((shard_gt, shard_sim, shard_state, shard_re))
+
+    return shards
+
+
+def _wosac_metrics_worker_init() -> None:
+    """Configure spawned WOSAC worker with single-threaded OpenMP/PyTorch."""
+    for key in _WOSAC_WORKER_THREAD_ENV_KEYS:
+        os.environ[key] = "1"
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            torch_mod.set_num_threads(1)
+        except Exception:
+            pass
+
+
+def _wosac_metrics_worker_run(payload):
+    """Compute per-scenario WOSAC DataFrame for one unique_map_id-grouped shard."""
+    worker_cfg, shard_gt, shard_sim, shard_state, shard_re = payload
+    ev = WOSACEvaluator(worker_cfg)
+    return ev._compute_metrics_scene_df(shard_gt, shard_sim, shard_state, shard_re)
 
 
 _METRIC_FIELD_NAMES = [
@@ -42,7 +192,13 @@ class WOSACEvaluator:
         self.init_steps = config.get("eval", {}).get("wosac_init_steps", 0)
         self.sim_steps = self.num_steps - self.init_steps
         self.num_rollouts = config.get("eval", {}).get("wosac_num_rollouts", 32)
-        self.device = config.get("train", {}).get("device", "cuda")
+        raw_device = config.get("train", {}).get("device", "auto")
+        self.device = resolve_device(raw_device, workload="wosac_metrics")
+        self._raw_num_workers = config.get("eval", {}).get(
+            "num_workers",
+            config.get("realism", {}).get("num_workers", 1),
+        )
+        self.resolved_num_workers = 1
 
         wosac_metrics_path = os.path.join(os.path.dirname(__file__), "wosac.ini")
         self.metrics_config = configparser.ConfigParser()
@@ -84,7 +240,7 @@ class WOSACEvaluator:
 
         driver = puffer_env.driver_env
         num_agents = puffer_env.observation_space.shape[0]
-        device = args["train"]["device"]
+        device = resolve_device(args["train"]["device"], workload="ppo_inference")
 
         trajectories = {
             "x": np.zeros((num_agents, self.num_rollouts, self.sim_steps), dtype=np.float32),
@@ -127,6 +283,25 @@ class WOSACEvaluator:
 
         return trajectories
 
+    def _resolve_metric_workers(self, num_unique_scenarios: int, num_rollouts: int, num_workers=None) -> int:
+        req = self._raw_num_workers if num_workers is None else num_workers
+        if num_unique_scenarios <= 1:
+            return 1
+        if str(self.device).strip().lower().startswith("cuda"):
+            return 1
+        if not is_auto(req):
+            return max(1, min(resolve_num_workers(req, workload="wosac_metrics"), num_unique_scenarios))
+        # Under "auto", amortize spawn startup only when scenario * rollout work warrants multiprocessing
+        if num_unique_scenarios < 4 or (num_unique_scenarios * max(1, num_rollouts)) < 32:
+            return 1
+        target = resolve_num_workers(
+            "auto",
+            workload="wosac_metrics",
+            device="cpu",
+            num_items=num_unique_scenarios,
+        )
+        return max(1, min(target, num_unique_scenarios))
+
     def compute_metrics(
         self,
         ground_truth_trajectories: Dict,
@@ -134,6 +309,7 @@ class WOSACEvaluator:
         agent_state: Dict,
         road_edge_polylines: Dict,
         aggregate_results: bool = False,
+        num_workers=None,
     ) -> Dict:
         """Compute realism metrics comparing simulated and ground truth trajectories.
 
@@ -142,12 +318,104 @@ class WOSACEvaluator:
             simulated_trajectories: Dict with keys ['x', 'y', 'z', 'heading', 'id']
             agent_state: Dict with length and width of agents.
             road_edge_polylines: Dict with keys ['x', 'y', 'lengths', 'scenario_id']
+            aggregate_results: If True return aggregate dict, else per-scenario DataFrame.
+            num_workers: Optional override for CPU scenario-group sharding workers
+                (``"auto"`` or positive int). Manual overrides always win.
 
         Note: z-position currently not used.
 
         Returns:
-            Dictionary with scores per scenario_id
+            Dictionary with scores per scenario_id (or aggregate dict)
         """
+        eval_mask = np.asarray(ground_truth_trajectories["id"])[:, 0] >= 0
+        sids_flat = np.asarray(ground_truth_trajectories["scenario_id"]).reshape(-1)
+        num_unique = int(np.unique(sids_flat[eval_mask]).size)
+        num_rollouts = int(simulated_trajectories["x"].shape[1])
+        effective_workers = self._resolve_metric_workers(num_unique, num_rollouts, num_workers=num_workers)
+        self.resolved_num_workers = effective_workers
+
+        if effective_workers <= 1:
+            scene_level_results = self._compute_metrics_scene_df(
+                ground_truth_trajectories,
+                simulated_trajectories,
+                agent_state,
+                road_edge_polylines,
+            )
+        else:
+            shards = shard_wosac_inputs_by_scenario(
+                ground_truth_trajectories,
+                simulated_trajectories,
+                agent_state,
+                road_edge_polylines,
+                num_shards=effective_workers,
+            )
+            if len(shards) <= 1:
+                self.resolved_num_workers = 1
+                scene_level_results = self._compute_metrics_scene_df(
+                    ground_truth_trajectories,
+                    simulated_trajectories,
+                    agent_state,
+                    road_edge_polylines,
+                )
+            else:
+                self.resolved_num_workers = len(shards)
+                worker_cfg = {
+                    "eval": {
+                        "wosac_init_steps": self.init_steps,
+                        "wosac_num_rollouts": self.num_rollouts,
+                        "num_workers": 1,
+                    },
+                    "train": {"device": "cpu"},
+                }
+                payloads = [(worker_cfg, s_gt, s_sim, s_st, s_re) for (s_gt, s_sim, s_st, s_re) in shards]
+                saved_env = {k: os.environ.get(k) for k in _WOSAC_WORKER_THREAD_ENV_KEYS}
+                ctx = mp.get_context("spawn")
+                try:
+                    for k in _WOSAC_WORKER_THREAD_ENV_KEYS:
+                        os.environ[k] = "1"
+                    pool = ctx.Pool(processes=len(shards), initializer=_wosac_metrics_worker_init)
+                finally:
+                    for k, old_val in saved_env.items():
+                        if old_val is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = old_val
+
+                try:
+                    shard_dfs = pool.map(_wosac_metrics_worker_run, payloads)
+                    pool.close()
+                    pool.join()
+                except BaseException:
+                    pool.terminate()
+                    pool.join()
+                    raise
+
+                non_empty = [df for df in shard_dfs if df is not None and len(df) > 0]
+                scene_level_results = pd.concat(non_empty, axis=0).sort_index() if non_empty else pd.DataFrame()
+
+        if aggregate_results:
+            aggregate_metrics = scene_level_results.mean().to_dict()
+            aggregate_metrics["total_num_agents"] = scene_level_results["num_agents"].sum()
+            # Convert numpy types to Python native types
+            return {k: v.item() if hasattr(v, "item") else v for k, v in aggregate_metrics.items()}
+        else:
+            print("\n Scene-level results:\n")
+            print(scene_level_results)
+
+            print(f"\n Overall realism meta score: {scene_level_results['realism_meta_score'].mean():.4f}")
+            print(f"\n Overall minADE: {scene_level_results['min_ade'].mean():.4f}")
+            print(f"\n Overall ADE: {scene_level_results['ade'].mean():.4f}")
+
+            return scene_level_results
+
+    def _compute_metrics_scene_df(
+        self,
+        ground_truth_trajectories: Dict,
+        simulated_trajectories: Dict,
+        agent_state: Dict,
+        road_edge_polylines: Dict,
+    ) -> pd.DataFrame:
+        """Compute per-scenario WOSAC DataFrame on a single shard/process."""
         # Ensure the id order matches exactly for simulated and ground truth
         assert np.array_equal(simulated_trajectories["id"][:, 0:1, 0], ground_truth_trajectories["id"]), (
             "Agent IDs don't match between simulated and ground truth trajectories"
@@ -549,23 +817,7 @@ class WOSACEvaluator:
         scene_level_results = scene_level_results[
             ["num_agents"] + [col for col in scene_level_results.columns if col != "num_agents"]
         ]
-
-        if aggregate_results:
-            aggregate_metrics = scene_level_results.mean().to_dict()
-            aggregate_metrics["total_num_agents"] = scene_level_results["num_agents"].sum()
-            # Convert numpy types to Python native types
-            return {k: v.item() if hasattr(v, "item") else v for k, v in aggregate_metrics.items()}
-        else:
-            print("\n Scene-level results:\n")
-            print(scene_level_results)
-
-            print(f"\n Overall realism meta score: {scene_level_results['realism_meta_score'].mean():.4f}")
-            print(f"\n Overall minADE: {scene_level_results['min_ade'].mean():.4f}")
-            print(f"\n Overall ADE: {scene_level_results['ade'].mean():.4f}")
-
-            # print(f"\n Full agent-level results:\n")
-            # print(df)
-            return scene_level_results
+        return scene_level_results
 
     def _quick_sanity_check(self, gt_trajectories, simulated_trajectories, agent_idx=None, max_agents_to_plot=10):
         if agent_idx is None:
@@ -718,7 +970,7 @@ class HumanReplayEvaluator:
         import pufferlib
 
         num_agents = puffer_env.observation_space.shape[0]
-        device = args["train"]["device"]
+        device = resolve_device(args["train"]["device"], workload="ppo_inference")
 
         obs, info = puffer_env.reset()
         state = {}

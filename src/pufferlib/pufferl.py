@@ -276,7 +276,10 @@ class PuffeRL:
         if total_agents > segments:
             raise pufferlib.APIUsageError(f"Total agents {total_agents} <= segments {segments}")
 
-        device = config["device"]
+        from pufferlib.hardware import resolve_device
+
+        device = resolve_device(config["device"], workload="training")
+        config["device"] = device
         self.observations = torch.zeros(
             segments,
             horizon+1,
@@ -1703,7 +1706,10 @@ def eval(env_name, args=None, vecenv=None, policy=None):
         ob, info = vecenv.reset()
         driver = vecenv.driver_env
         num_agents = vecenv.observation_space.shape[0]
-        device = args["train"]["device"]
+        from pufferlib.hardware import resolve_device
+
+        device = resolve_device(args["train"]["device"], workload="ppo_inference")
+        args["train"]["device"] = device
 
         # Rebuild visualize binary if saving frames (for C-based rendering)
         if args["save_frames"] > 0:
@@ -1980,7 +1986,10 @@ def load_policy(args, vecenv, env_name=""):
     module_name = "pufferlib.ocean" if package == "ocean" else f"pufferlib.environments.{package}"
     env_module = importlib.import_module(module_name)
 
-    device = args["train"]["device"]
+    from pufferlib.hardware import resolve_device
+
+    device = resolve_device(args["train"]["device"], workload="training")
+    args["train"]["device"] = device
     policy_cls = getattr(env_module.torch, args["policy_name"])
     policy = policy_cls(vecenv.driver_env, **args["policy"])
 

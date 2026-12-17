@@ -40,7 +40,7 @@ log = logging.getLogger("planning")
 @dataclass
 class ConditionedPaperConfig:
     weights_path: str = ""
-    device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    device: str = "auto"
     input_size: int = 128
     hidden_size: int = 1024
     stochastic: bool = False
@@ -82,7 +82,9 @@ class ConditionedPaperPlanner(BasePlanner):
         self.env = env
         self.agent_idx = agent_idx
         self.config = config
-        self.device = torch.device(config.device)
+        from pufferlib.hardware import resolve_device
+
+        self.device = torch.device(resolve_device(config.device, workload="ppo_inference"))
 
         from pufferlib.ocean.torch import DriveConditionedPaper
         from pufferlib.ocean.drive.drive import Drive

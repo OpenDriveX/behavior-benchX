@@ -134,6 +134,7 @@ src = ["src"]
 include = [
     "benchmarks/benchmark_behavior_benchx.py",
     "data_utils/womd/tfrecord_reader.py",
+    "src/pufferlib/hardware.py",
     "src/pufferlib/nuplan_integration/pdm/utils/pdm_enums.py",
     "src/pufferlib/prediction/map_tokenizer.py",
     "src/pufferlib/prediction/trajectory_tokenizer.py",
@@ -143,6 +144,7 @@ include = [
     "src/pufferlib/prediction/smart/radius_ops.py",
     "tests/test_behavior_benchx_equivalence.py",
     "tests/test_drive_render.py",
+    "tests/test_hardware_adaptive.py",
     "tests/test_import_performance.py",
 ]
 

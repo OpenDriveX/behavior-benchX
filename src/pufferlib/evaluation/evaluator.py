@@ -4,9 +4,13 @@
 """Map evaluator for trajectory planners."""
 
 from collections import deque
+import functools
 import logging
 import math
+import multiprocessing as mp
 import os
+import pickle
+import sys
 import time
 import glob as globlib
 from dataclasses import dataclass
@@ -41,6 +45,61 @@ log = logging.getLogger("evaluator")
 # Type aliases for planner factory functions
 EgoPlannerFactory = Callable[[Drive, ActionConfig, Optional[BasePlanner], int], BasePlanner]
 OtherPlannerFactory = Callable[[Drive, ActionConfig, int], BasePlanner]
+
+_WORKER_THREAD_ENV_KEYS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+_WORKER_EVALUATOR: Optional["Evaluator"] = None
+
+
+def _evaluator_worker_init(
+    config: EvaluatorConfig,
+    ego_planner_factory: EgoPlannerFactory,
+    other_planner_factory: OtherPlannerFactory,
+) -> None:
+    """Initialize one spawned worker process with single-threaded native BLAS/OpenMP."""
+    global _WORKER_EVALUATOR
+    for key in _WORKER_THREAD_ENV_KEYS:
+        os.environ[key] = "1"
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            torch_mod.set_num_threads(1)
+        except Exception:
+            pass
+    _WORKER_EVALUATOR = Evaluator(config, ego_planner_factory, other_planner_factory)
+
+
+def _evaluator_worker_run(task: tuple[int, int, int]):
+    """Evaluate one map in a spawned worker process and return deterministic payload."""
+    assert _WORKER_EVALUATOR is not None
+    map_idx, map_id, ego_idx = task
+    ev = _WORKER_EVALUATOR
+    ev._step_aleatoric_all.clear()
+    ev._step_epistemic_all.clear()
+    ev._step_value_variance_all.clear()
+    ev._step_rewards_all.clear()
+    ev._hybrid_map_data.clear()
+
+    res = ev._evaluate_map(map_idx, map_id, ego_agent_idx=ego_idx)
+    if res is None:
+        metrics, snapshots = None, []
+    else:
+        metrics, snapshots = res
+
+    step_unc = (
+        list(ev._step_aleatoric_all),
+        list(ev._step_epistemic_all),
+        list(ev._step_value_variance_all),
+        list(ev._step_rewards_all),
+    )
+    hybrid_entries = list(ev._hybrid_map_data)
+    return map_idx, metrics, snapshots, step_unc, hybrid_entries
 
 
 class ActionConverter:
@@ -182,6 +241,69 @@ class Evaluator:
         self._step_epistemic_all: List[float] = []
         self._step_value_variance_all: List[float] = []
         self._step_rewards_all: List[float] = []
+        self.resolved_num_workers: int = 1
+
+    def _resolve_num_workers(self, map_ids: List[int]) -> int:
+        """Resolve effective worker count for ``run()`` respecting manual override and safety."""
+        from pufferlib.hardware import is_auto, recommend_eval_config, resolve_num_workers
+
+        num_maps = len(map_ids)
+        if num_maps <= 1:
+            return 1
+
+        req = getattr(self.config, "num_workers", "auto")
+        if not is_auto(req):
+            target = resolve_num_workers(req, workload="drive_eval")
+        else:
+            planner_type = None
+            traffic_type = None
+            planner_device = "auto"
+            traffic_device = "auto"
+            for factory in (self.ego_planner_factory, self.other_planner_factory):
+                if isinstance(factory, functools.partial) and factory.args and isinstance(factory.args[0], dict):
+                    cfg_dict = factory.args[0]
+                    p_sec = cfg_dict.get("planner")
+                    t_sec = cfg_dict.get("traffic")
+                    if isinstance(p_sec, dict) and isinstance(t_sec, dict):
+                        planner_type = p_sec.get("type", "pdm")
+                        traffic_type = t_sec.get("type", "idm")
+                        p_sub = p_sec.get(planner_type, {})
+                        t_sub = t_sec.get(traffic_type, {})
+                        if isinstance(p_sub, dict):
+                            planner_device = p_sub.get("device", "auto")
+                        if isinstance(t_sub, dict):
+                            traffic_device = t_sub.get("device", "auto")
+                        break
+            if planner_type is not None and traffic_type is not None:
+                plan = recommend_eval_config(
+                    planner_type=planner_type,
+                    traffic_type=traffic_type,
+                    planner_device=planner_device,
+                    traffic_device=traffic_device,
+                    num_workers="auto",
+                    num_maps=num_maps,
+                )
+                target = plan.num_workers
+            else:
+                target = resolve_num_workers("auto", workload="drive_eval", num_items=num_maps)
+
+        pool_size = max(1, min(target, num_maps))
+        if pool_size <= 1:
+            return 1
+
+        # Duplicate map_ids with viz enabled would contend on map_{map_id:03d}/ directories
+        if (self.config.viz or self.config.planner_viz) and len(set(map_ids)) < num_maps:
+            log.info("Duplicate map_ids with visualization enabled; falling back to num_workers=1")
+            return 1
+
+        # Verify factories and config can be pickled for spawn workers
+        try:
+            pickle.dumps((self.config, self.ego_planner_factory, self.other_planner_factory))
+        except (pickle.PicklingError, TypeError, AttributeError):
+            log.info("Planner factories are not picklable; falling back to sequential num_workers=1")
+            return 1
+
+        return pool_size
 
     def _load_manifest(self) -> Dict[int, int]:
         """Load ego_agent_idx mapping from manifest.csv in the split directory.
@@ -240,15 +362,75 @@ class Evaluator:
         total_start = self._start_time
         all_collision_snapshots = []
 
-        for map_idx, map_id in enumerate(map_ids):
-            ego_idx = ego_agent_indices.get(map_id, 0)
-            metrics, snapshots = self._evaluate_map(map_idx, map_id, ego_agent_idx=ego_idx)
-            all_collision_snapshots.extend(snapshots)
-            if metrics is not None:
-                self.all_metrics.append(metrics)
-            else:
-                log.warning("  Skipped map %d (ID=%d)", map_idx, map_id)
-            self._print_dashboard(force=(map_idx == self._total_maps - 1))
+        pool_size = self._resolve_num_workers(map_ids)
+        self.resolved_num_workers = pool_size
+
+        if pool_size <= 1:
+            for map_idx, map_id in enumerate(map_ids):
+                ego_idx = ego_agent_indices.get(map_id, 0)
+                metrics, snapshots = self._evaluate_map(map_idx, map_id, ego_agent_idx=ego_idx)
+                all_collision_snapshots.extend(snapshots)
+                if metrics is not None:
+                    self.all_metrics.append(metrics)
+                else:
+                    log.warning("  Skipped map %d (ID=%d)", map_idx, map_id)
+                self._print_dashboard(force=(map_idx == self._total_maps - 1))
+        else:
+            log.info(
+                "Running Evaluator across %d CPU workers (OMP_NUM_THREADS=1 per worker, %d maps)",
+                pool_size,
+                len(map_ids),
+            )
+            tasks = [
+                (map_idx, map_id, ego_agent_indices.get(map_id, 0))
+                for map_idx, map_id in enumerate(map_ids)
+            ]
+            ordered_results: List[Any] = [None] * len(map_ids)
+            saved_env = {k: os.environ.get(k) for k in _WORKER_THREAD_ENV_KEYS}
+            ctx = mp.get_context("spawn")
+            try:
+                for k in _WORKER_THREAD_ENV_KEYS:
+                    os.environ[k] = "1"
+                pool = ctx.Pool(
+                    processes=pool_size,
+                    initializer=_evaluator_worker_init,
+                    initargs=(self.config, self.ego_planner_factory, self.other_planner_factory),
+                )
+            finally:
+                for k, old_val in saved_env.items():
+                    if old_val is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old_val
+
+            chunksize = max(1, len(tasks) // (pool_size * 4))
+            try:
+                for res in pool.imap_unordered(_evaluator_worker_run, tasks, chunksize=chunksize):
+                    ordered_results[res[0]] = res
+                pool.close()
+                pool.join()
+            except BaseException:
+                pool.terminate()
+                pool.join()
+                raise
+
+            # Aggregate strictly in original map_ids order for deterministic parity
+            for map_idx, res in enumerate(ordered_results):
+                _, metrics, snapshots, step_unc, hybrid_entries = res
+                all_collision_snapshots.extend(snapshots)
+                if step_unc:
+                    al_s, ep_s, vv_s, rw_s = step_unc
+                    self._step_aleatoric_all.extend(al_s)
+                    self._step_epistemic_all.extend(ep_s)
+                    self._step_value_variance_all.extend(vv_s)
+                    self._step_rewards_all.extend(rw_s)
+                if hybrid_entries:
+                    self._hybrid_map_data.extend(hybrid_entries)
+                if metrics is not None:
+                    self.all_metrics.append(metrics)
+                else:
+                    log.warning("  Skipped map %d (ID=%d)", map_idx, map_ids[map_idx])
+            self._print_dashboard(force=True)
 
         total_time = time.perf_counter() - total_start
 
@@ -311,7 +493,7 @@ class Evaluator:
             # Create environment
             env = self._create_env(map_id, human_agent_idx=ego_agent_idx)
             if env is None:
-                return None
+                return None, []
 
             # Reset and get agent count
             obs, _ = env.reset()

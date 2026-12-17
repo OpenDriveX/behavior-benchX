@@ -308,9 +308,9 @@ class Multiprocessing:
         if num_workers is None:
             num_workers = num_envs
 
-        import psutil
+        from pufferlib.hardware import probe_hardware
 
-        cpu_cores = psutil.cpu_count(logical=False)
+        cpu_cores = probe_hardware().effective_physical_cores
         if num_workers > cpu_cores and not overwork:
             raise pufferlib.APIUsageError(
                 " ".join(
@@ -773,6 +773,10 @@ class Ray:
 
 
 def make(env_creator_or_creators, env_args=None, env_kwargs=None, backend=PufferEnv, num_envs=1, seed=0, **kwargs):
+    if num_envs == "auto":
+        from pufferlib.hardware import resolve_num_workers
+
+        num_envs = resolve_num_workers("auto", workload="vector_env")
     if num_envs < 1:
         raise pufferlib.APIUsageError("num_envs must be at least 1")
     if num_envs != int(num_envs):
@@ -801,7 +805,9 @@ def make(env_creator_or_creators, env_args=None, env_kwargs=None, backend=Puffer
 
     if "num_workers" in kwargs:
         if kwargs["num_workers"] == "auto":
-            kwargs["num_workers"] = num_envs
+            from pufferlib.hardware import resolve_vector_num_workers
+
+            kwargs["num_workers"] = resolve_vector_num_workers("auto", num_envs=num_envs)
 
         # TODO: None?
         envs_per_worker = num_envs / kwargs["num_workers"]
@@ -810,10 +816,13 @@ def make(env_creator_or_creators, env_args=None, env_kwargs=None, backend=Puffer
 
         if "batch_size" in kwargs:
             if kwargs["batch_size"] == "auto":
-                if num_envs == 1:
-                    kwargs["batch_size"] = 1
+                epw = int(envs_per_worker)
+                nw = int(kwargs["num_workers"])
+                if num_envs == 1 or nw == 1:
+                    kwargs["batch_size"] = num_envs
                 else:
-                    kwargs["batch_size"] = num_envs // 2
+                    wpb = next((d for d in range(nw // 2, 0, -1) if nw % d == 0), 1)
+                    kwargs["batch_size"] = wpb * epw
 
             batch_size = kwargs["batch_size"]
             if batch_size is None:

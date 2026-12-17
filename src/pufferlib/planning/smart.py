@@ -30,10 +30,17 @@ from pufferlib.prediction.trajectory_tokenizer import compute_token_data, load_m
 log = logging.getLogger(__name__)
 
 
-def load_smart_model(weights_path, device="cuda"):
+def load_smart_model(weights_path, device="auto"):
     """Load SMART model and codebooks once. Returns (model, motion_codebook_data, map_codebook)."""
-    device = device if torch.cuda.is_available() else "cpu"
-    device = torch.device(device)
+    from pufferlib.hardware import is_auto, resolve_device
+
+    if is_auto(device):
+        resolved = resolve_device("auto", workload="smart_inference")
+    else:
+        resolved = str(device).strip()
+        if resolved.lower().startswith("cuda") and not torch.cuda.is_available():
+            resolved = "cpu"
+    device = torch.device(resolved)
 
     if weights_path:
         ckpt = torch.load(weights_path, map_location="cpu", weights_only=False)
@@ -61,7 +68,8 @@ class SMARTConfig:
     """Configuration for SMART planner."""
 
     weights_path: str = ""
-    device: str = "cuda"
+    device: str = "auto"
+    batch_size: int | str = "auto"
     temperature: float = 1.0
     greedy: bool = False
     repredict_interval: int = 5  # Re-run inference every N steps (=shift for autoregressive)
@@ -167,8 +175,15 @@ class SMARTPlanner(BasePlanner):
             self.model = model
             self.device = next(model.parameters()).device
         else:
-            device = config.device if torch.cuda.is_available() else "cpu"
-            self.device = torch.device(device)
+            from pufferlib.hardware import is_auto, resolve_device
+
+            if is_auto(config.device):
+                resolved_dev = resolve_device("auto", workload="smart_inference")
+            else:
+                resolved_dev = str(config.device).strip()
+                if resolved_dev.lower().startswith("cuda") and not torch.cuda.is_available():
+                    resolved_dev = "cpu"
+            self.device = torch.device(resolved_dev)
             ckpt = torch.load(config.weights_path, map_location="cpu", weights_only=False)
             model_cfg = ckpt.get("config", {})
             if 'model' in model_cfg and isinstance(model_cfg['model'], dict):
@@ -948,13 +963,19 @@ class BatchSMARTController:
     """
 
     def __init__(self, planners, model, device, greedy=False, temperature=1.0,
-                 inference_chunk_size=50):
+                 inference_chunk_size="auto"):
+        from pufferlib.hardware import resolve_batch_size
+
         self.planners = planners
         self.model = model
         self.device = device
         self.greedy = greedy
         self.temperature = temperature
-        self.inference_chunk_size = inference_chunk_size
+        self.inference_chunk_size = resolve_batch_size(
+            inference_chunk_size,
+            workload="smart_inference",
+            device=str(device),
+        )
         self._state_cap = 0
         self._all_x = None
         self._all_y = None

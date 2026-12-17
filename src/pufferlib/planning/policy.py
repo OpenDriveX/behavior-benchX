@@ -20,7 +20,7 @@ class PPOConfig:
     """Configuration for policy planner."""
 
     weights_path: str = ""
-    device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    device: str = "auto"
     # Network architecture (must match checkpoint)
     input_size: int = 64
     hidden_size: int = 256
@@ -130,7 +130,9 @@ class PPOPlanner(BasePlanner):
         self.env = env
         self.agent_idx = agent_idx
         self.config = config
-        self.device = torch.device(config.device)
+        from pufferlib.hardware import resolve_device
+
+        self.device = torch.device(resolve_device(config.device, workload="ppo_inference"))
 
         # Import and create policy with matching architecture
         from pufferlib.ocean import torch as pt
@@ -366,7 +368,7 @@ class WorldModelConfig:
     """Configuration for world model planner."""
 
     weights_path: str = ""
-    device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    device: str = "auto"
     input_size: int = 64
     hidden_size: int = 256
     transition_loss_coef: float = 1.0
@@ -410,7 +412,9 @@ class WorldModelPlanner(BasePlanner):
         self.env = env
         self.agent_idx = agent_idx
         self.config = config
-        self.device = torch.device(config.device)
+        from pufferlib.hardware import resolve_device
+
+        self.device = torch.device(resolve_device(config.device, workload="neural_inference"))
 
         from pufferlib.ocean.torch import DriveLatentWorldModel, LatentWorldModelWrapper
 

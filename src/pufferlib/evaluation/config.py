@@ -4,7 +4,7 @@
 """Configuration dataclasses for evaluation."""
 
 from dataclasses import dataclass, field
-from typing import Optional, List, Dict
+from typing import Dict, List, Optional, Union
 import numpy as np
 
 
@@ -88,6 +88,10 @@ class EvaluatorConfig:
     # Dataset split
     split: str = "testing"
 
+    # Parallel worker count: "auto" (conservative CPU ceiling for rule-based
+    # planners, 1 for GPU neural planners) or explicit positive int override.
+    num_workers: Union[int, str] = "auto"
+
     # Uncertainty estimation
     compute_uncertainty: bool = False
     ensemble_weight_paths: List[str] = field(default_factory=list)
@@ -122,3 +126,21 @@ class EvaluatorConfig:
             self.viz = True
         if self.save_iteration_gifs and not self.planner_viz:
             self.planner_viz = True
+        if isinstance(self.num_workers, str):
+            stripped = self.num_workers.strip()
+            if stripped.lower() == "auto":
+                self.num_workers = "auto"
+            else:
+                try:
+                    parsed = int(stripped)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"num_workers must be 'auto' or a positive integer, got {self.num_workers!r}"
+                    ) from exc
+                if parsed < 1:
+                    raise ValueError(f"num_workers must be >= 1, got {parsed}")
+                self.num_workers = parsed
+        elif isinstance(self.num_workers, bool) or not isinstance(self.num_workers, int) or self.num_workers < 1:
+            raise ValueError(
+                f"num_workers must be 'auto' or a positive integer, got {self.num_workers!r}"
+            )

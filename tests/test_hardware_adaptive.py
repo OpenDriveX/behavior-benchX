@@ -1,0 +1,1117 @@
+"""Comprehensive CPU-only unit and integration tests for hardware-adaptive ceilings.
+
+All tests run strictly without touching any GPU (CUDA_VISIBLE_DEVICES="").
+GPU tiers, cgroups v1/v2, taskset affinity, and HT topology are tested via
+deterministic mocks and temporary sysfs/cgroup/proc fixtures.
+"""
+
+from __future__ import annotations
+
+import functools
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from pufferlib.hardware import (
+    GpuInfo,
+    HardwareProfile,
+    _filter_visible_gpus,
+    _parse_cpu_list,
+    _parse_cuda_visible_devices,
+    conservative_cpu_workers,
+    is_auto,
+    is_neural_planner,
+    probe_hardware,
+    recommend_eval_config,
+    recommend_realism_config,
+    resolve_batch_size,
+    resolve_device,
+    resolve_num_workers,
+    resolve_vector_num_workers,
+)
+
+
+_GIB = 1024 * 1024 * 1024
+
+
+def _make_profile(
+    *,
+    logical_cpus: int,
+    physical_cores: int,
+    ram_total_gib: float,
+    ram_avail_gib: float,
+    cgroup_cpu_quota: float | None = None,
+    cgroup_ram_limit_gib: float | None = None,
+    cgroup_ram_current_gib: float | None = None,
+    gpu_vram_gibs: tuple[tuple[float, float], ...] = (),
+) -> HardwareProfile:
+    eff_cores = physical_cores
+    if cgroup_cpu_quota is not None:
+        eff_cores = max(1, min(eff_cores, int(cgroup_cpu_quota)))
+    host_total = int(ram_total_gib * _GIB)
+    host_avail = int(ram_avail_gib * _GIB)
+    cg_lim = int(cgroup_ram_limit_gib * _GIB) if cgroup_ram_limit_gib is not None else None
+    cg_cur = int(cgroup_ram_current_gib * _GIB) if cgroup_ram_current_gib is not None else None
+    eff_ram = host_avail
+    if cg_lim is not None:
+        eff_ram = min(eff_ram, max(0, cg_lim - (cg_cur or 0)))
+    gpus = tuple(
+        GpuInfo(
+            index=i,
+            physical_index=i,
+            name=f"MockGPU-{int(tot)}G",
+            total_vram_bytes=int(tot * _GIB),
+            free_vram_bytes=int(free * _GIB),
+            uuid=f"GPU-mock-{i:04d}",
+        )
+        for i, (tot, free) in enumerate(gpu_vram_gibs)
+    )
+    return HardwareProfile(
+        logical_cpus=logical_cpus,
+        physical_cores=physical_cores,
+        cgroup_cpu_quota=cgroup_cpu_quota,
+        effective_physical_cores=max(1, eff_cores),
+        host_ram_total_bytes=host_total,
+        host_ram_available_bytes=host_avail,
+        cgroup_ram_limit_bytes=cg_lim,
+        cgroup_ram_current_bytes=cg_cur,
+        effective_ram_available_bytes=max(0, eff_ram),
+        gpus=gpus,
+        gpu_probe_source="mock" if gpus else "none",
+    )
+
+
+def _write_synthetic_drive_map(bin_path: Path, unique_map_id: int, *, speed_offset: float = 0.0, t_len: int = 30) -> None:
+    """Write a deterministic self-contained binary map for Drive/Evaluator/WOSAC tests."""
+    from pufferlib.ocean.drive.drive import save_map_binary
+
+    dt = 0.1
+
+    def _veh(vid: int, x0: float, y0: float, vx: float, gx: float, gy: float) -> dict:
+        return {
+            "id": vid,
+            "type": "vehicle",
+            "position": [{"x": x0 + vx * dt * t, "y": y0, "z": 0.0} for t in range(t_len)],
+            "velocity": [{"x": vx, "y": 0.0, "z": 0.0} for _ in range(t_len)],
+            "heading": [0.0 for _ in range(t_len)],
+            "valid": [1 for _ in range(t_len)],
+            "width": 2.0,
+            "length": 4.6,
+            "height": 1.6,
+            "goalPosition": {"x": gx, "y": gy, "z": 0.0},
+            "mark_as_expert": False,
+        }
+
+    lane0 = [{"x": float(x), "y": 0.0, "z": 0.0} for x in range(0, 120, 5)]
+    lane1 = [{"x": float(x), "y": 3.5, "z": 0.0} for x in range(0, 120, 5)]
+    edge_r = [{"x": float(x), "y": -4.0, "z": 0.0} for x in range(0, 120, 10)]
+    edge_l = [{"x": float(x), "y": 7.5, "z": 0.0} for x in range(0, 120, 10)]
+
+    map_data = {
+        "metadata": {"sdc_track_index": 0, "tracks_to_predict": [{"track_index": 0}, {"track_index": 1}]},
+        "objects": [
+            _veh(1, 10.0, 0.0, 6.0 + speed_offset, 110.0, 0.0),
+            _veh(2, 32.0, 0.0, 4.0 + 0.5 * speed_offset, 110.0, 0.0),
+            _veh(3, 25.0, 3.5, 5.5 + speed_offset, 110.0, 3.5),
+        ],
+        "roads": [
+            {"id": 100, "type": "lane", "geometry": lane0, "exit_lanes": []},
+            {"id": 101, "type": "lane", "geometry": lane1, "exit_lanes": []},
+            {"id": 200, "type": "road_edge", "geometry": edge_r, "exit_lanes": []},
+            {"id": 201, "type": "road_edge", "geometry": edge_l, "exit_lanes": []},
+        ],
+    }
+    save_map_binary(map_data, str(bin_path), unique_map_id=unique_map_id, trajectory_length=t_len)
+
+
+# ---------------------------------------------------------------------------
+# 1. CPU topology, HT deduplication, cgroup v2/v1, and non-allocating GPU probe
+# ---------------------------------------------------------------------------
+
+
+def test_cpulist_parsing_and_ht_sibling_deduplication(tmp_path: Path):
+    """Verify sysfs HT sibling deduplication and /proc/cpuinfo fallback across taskset subsets."""
+    assert _parse_cpu_list("0,72") == frozenset({0, 72})
+    assert _parse_cpu_list("0-3,8-11:2") == frozenset({0, 1, 2, 3, 8, 10})
+
+    # Synthetic 8-logical / 4-physical CPU sysfs topology: siblings (0,4), (1,5), (2,6), (3,7)
+    sysfs = tmp_path / "sys_cpu"
+    for phys in range(4):
+        sib_str = f"{phys},{phys + 4}"
+        for cpu_id in (phys, phys + 4):
+            topo = sysfs / f"cpu{cpu_id}" / "topology"
+            topo.mkdir(parents=True)
+            (topo / "core_cpus_list").write_text(sib_str + "\n")
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       16777216 kB\nMemAvailable:   12582912 kB\n")
+    cg_proc = tmp_path / "proc_cgroup"
+    cg_proc.write_text("0::/\n")
+    cg_root = tmp_path / "cg_root"
+    cg_root.mkdir()
+
+    # Full machine: 8 logical -> 4 physical
+    p_all = probe_hardware(
+        env={"CUDA_VISIBLE_DEVICES": ""},
+        allowed_cpus=frozenset(range(8)),
+        sysfs_cpu_root=str(sysfs),
+        meminfo_path=str(meminfo),
+        proc_cgroup_path=str(cg_proc),
+        cgroup_root=str(cg_root),
+    )
+    assert p_all.logical_cpus == 8
+    assert p_all.physical_cores == 4
+    assert p_all.effective_physical_cores == 4
+
+    # taskset -c 0,4 (two HT siblings of ONE physical core) -> 1 physical core
+    p_ht_pair = probe_hardware(
+        env={"CUDA_VISIBLE_DEVICES": ""},
+        allowed_cpus=frozenset({0, 4}),
+        sysfs_cpu_root=str(sysfs),
+        meminfo_path=str(meminfo),
+        proc_cgroup_path=str(cg_proc),
+        cgroup_root=str(cg_root),
+    )
+    assert p_ht_pair.logical_cpus == 2
+    assert p_ht_pair.physical_cores == 1
+    assert p_ht_pair.effective_physical_cores == 1
+
+    # taskset -c 0,1,4,5 (2 physical cores with both HT siblings) -> 2 physical cores
+    p_two_cores = probe_hardware(
+        env={"CUDA_VISIBLE_DEVICES": ""},
+        allowed_cpus=frozenset({0, 1, 4, 5}),
+        sysfs_cpu_root=str(sysfs),
+        meminfo_path=str(meminfo),
+        proc_cgroup_path=str(cg_proc),
+        cgroup_root=str(cg_root),
+    )
+    assert p_two_cores.logical_cpus == 4
+    assert p_two_cores.physical_cores == 2
+
+    # taskset -c 0,1,2,3 (4 distinct physical cores, 1 thread each) -> 4 physical cores
+    p_four_distinct = probe_hardware(
+        env={"CUDA_VISIBLE_DEVICES": ""},
+        allowed_cpus=frozenset({0, 1, 2, 3}),
+        sysfs_cpu_root=str(sysfs),
+        meminfo_path=str(meminfo),
+        proc_cgroup_path=str(cg_proc),
+        cgroup_root=str(cg_root),
+    )
+    assert p_four_distinct.logical_cpus == 4
+    assert p_four_distinct.physical_cores == 4
+
+    # Fallback to /proc/cpuinfo when sysfs is missing
+    cpuinfo = tmp_path / "cpuinfo"
+    blocks = []
+    for phys in range(4):
+        for cpu_id in (phys, phys + 4):
+            blocks.append(f"processor\t: {cpu_id}\nphysical id\t: 0\ncore id\t\t: {phys}")
+    cpuinfo.write_text("\n\n".join(blocks) + "\n")
+    p_cpuinfo = probe_hardware(
+        env={"CUDA_VISIBLE_DEVICES": ""},
+        allowed_cpus=frozenset({0, 1, 4, 5}),
+        sysfs_cpu_root=str(tmp_path / "missing_sysfs"),
+        cpuinfo_path=str(cpuinfo),
+        meminfo_path=str(meminfo),
+        proc_cgroup_path=str(cg_proc),
+        cgroup_root=str(cg_root),
+    )
+    assert p_cpuinfo.physical_cores == 2
+
+
+def test_cgroup_v2_and_v1_cpu_and_memory_limits(tmp_path: Path):
+    """Verify hierarchical cgroup v2 and v1 CPU & memory quotas constrain effective resources."""
+    sysfs = tmp_path / "sys_cpu"
+    for c in range(16):
+        topo = sysfs / f"cpu{c}" / "topology"
+        topo.mkdir(parents=True)
+        (topo / "core_cpus_list").write_text(f"{c}\n")
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       67108864 kB\nMemAvailable:   60000000 kB\n")
+
+    # cgroup v2 nested hierarchy: parent caps CPU=8, leaf caps CPU=4 & mem=4GiB (cur=1GiB -> 3GiB avail)
+    cg2_root = tmp_path / "cg2"
+    parent_dir = cg2_root / "slice"
+    leaf_dir = parent_dir / "job"
+    leaf_dir.mkdir(parents=True)
+    (parent_dir / "cpu.max").write_text("800000 100000\n")
+    (leaf_dir / "cpu.max").write_text("400000 100000\n")
+    (parent_dir / "memory.max").write_text("max\n")
+    (leaf_dir / "memory.max").write_text(f"{4 * _GIB}\n")
+    (leaf_dir / "memory.current").write_text(f"{1 * _GIB}\n")
+    proc_cg2 = tmp_path / "proc_cg2"
+    proc_cg2.write_text("0::/slice/job\n")
+
+    p2 = probe_hardware(
+        env={"CUDA_VISIBLE_DEVICES": ""},
+        allowed_cpus=frozenset(range(16)),
+        sysfs_cpu_root=str(sysfs),
+        meminfo_path=str(meminfo),
+        proc_cgroup_path=str(proc_cg2),
+        cgroup_root=str(cg2_root),
+    )
+    assert p2.physical_cores == 16
+    assert p2.cgroup_cpu_quota == pytest.approx(4.0)
+    assert p2.effective_physical_cores == 4
+    assert p2.cgroup_ram_limit_bytes == 4 * _GIB
+    assert p2.cgroup_ram_current_bytes == 1 * _GIB
+    assert p2.effective_ram_available_bytes == 3 * _GIB
+    assert conservative_cpu_workers(p2) == 3  # floor(4 * 0.75) = 3
+
+    # Tight RAM cgroup (2 GiB limit, 1 GiB used -> 1 GiB avail -> usable 0.75 GiB -> 1 worker)
+    (leaf_dir / "memory.max").write_text(f"{2 * _GIB}\n")
+    p2_tight = probe_hardware(
+        env={"CUDA_VISIBLE_DEVICES": ""},
+        allowed_cpus=frozenset(range(16)),
+        sysfs_cpu_root=str(sysfs),
+        meminfo_path=str(meminfo),
+        proc_cgroup_path=str(proc_cg2),
+        cgroup_root=str(cg2_root),
+    )
+    assert p2_tight.effective_ram_available_bytes == 1 * _GIB
+    assert conservative_cpu_workers(p2_tight) == 1
+
+    # cgroup v1 hierarchy: cpu=6 cores, memory=6 GiB (usage=2 GiB -> 4 GiB avail)
+    cg1_root = tmp_path / "cg1"
+    cg1_cpu = cg1_root / "cpu,cpuacct" / "kubepods" / "pod1"
+    cg1_mem = cg1_root / "memory" / "kubepods" / "pod1"
+    cg1_cpu.mkdir(parents=True)
+    cg1_mem.mkdir(parents=True)
+    (cg1_cpu / "cpu.cfs_quota_us").write_text("600000\n")
+    (cg1_cpu / "cpu.cfs_period_us").write_text("100000\n")
+    (cg1_mem / "memory.limit_in_bytes").write_text(f"{6 * _GIB}\n")
+    (cg1_mem / "memory.usage_in_bytes").write_text(f"{2 * _GIB}\n")
+    proc_cg1 = tmp_path / "proc_cg1"
+    proc_cg1.write_text("4:cpu,cpuacct:/kubepods/pod1\n7:memory:/kubepods/pod1\n")
+
+    p1 = probe_hardware(
+        env={"CUDA_VISIBLE_DEVICES": ""},
+        allowed_cpus=frozenset(range(16)),
+        sysfs_cpu_root=str(sysfs),
+        meminfo_path=str(meminfo),
+        proc_cgroup_path=str(proc_cg1),
+        cgroup_root=str(cg1_root),
+    )
+    assert p1.cgroup_cpu_quota == pytest.approx(6.0)
+    assert p1.effective_physical_cores == 6
+    assert p1.cgroup_ram_limit_bytes == 6 * _GIB
+    assert p1.effective_ram_available_bytes == 4 * _GIB
+    assert conservative_cpu_workers(p1) == 4  # min(floor(6*0.75)=4, floor(4*0.75/0.75)=4)
+
+    # cgroup v1 sentinel unlimited value must be ignored
+    (cg1_mem / "memory.limit_in_bytes").write_text("9223372036854771712\n")
+    p1_unlim = probe_hardware(
+        env={"CUDA_VISIBLE_DEVICES": ""},
+        allowed_cpus=frozenset(range(16)),
+        sysfs_cpu_root=str(sysfs),
+        meminfo_path=str(meminfo),
+        proc_cgroup_path=str(proc_cg1),
+        cgroup_root=str(cg1_root),
+    )
+    assert p1_unlim.cgroup_ram_limit_bytes is None
+    assert p1_unlim.effective_ram_available_bytes == 60000000 * 1024
+
+
+def test_cuda_visible_devices_and_non_allocating_gpu_probe():
+    """Verify CUDA_VISIBLE_DEVICES filtering and zero-GPU-contact when masked off."""
+    for disabled in ("", "   ", "-1", "NoDevFiles", "none"):
+        en, toks = _parse_cuda_visible_devices(disabled)
+        assert not en and toks == ()
+
+    phys = [
+        GpuInfo(0, 0, "GPU0-8G", 8 * _GIB, 7 * _GIB, uuid="GPU-aaa-000"),
+        GpuInfo(1, 1, "GPU1-24G", 24 * _GIB, 22 * _GIB, uuid="GPU-bbb-111"),
+        GpuInfo(2, 2, "GPU2-80G", 80 * _GIB, 78 * _GIB, uuid="GPU-ccc-222"),
+    ]
+
+    called = {"nvml": 0, "smi": 0, "torch": 0}
+
+    def _boom_nvml():
+        called["nvml"] += 1
+        return phys
+
+    def _boom_smi():
+        called["smi"] += 1
+        return phys
+
+    def _boom_torch():
+        called["torch"] += 1
+        return phys
+
+    # When CUDA_VISIBLE_DEVICES="", NONE of the driver probes may be called
+    p_disabled = probe_hardware(
+        env={"CUDA_VISIBLE_DEVICES": ""},
+        nvml_probe=_boom_nvml,
+        nvidia_smi_probe=_boom_smi,
+        torch_probe=_boom_torch,
+    )
+    assert p_disabled.gpu_count == 0
+    assert p_disabled.gpu_probe_source == "cuda_visible_devices_disabled"
+    assert called == {"nvml": 0, "smi": 0, "torch": 0}
+
+    # Index reordering: CUDA_VISIBLE_DEVICES="2,0"
+    p_reordered = probe_hardware(
+        env={"CUDA_VISIBLE_DEVICES": "2,0"},
+        nvml_probe=lambda: phys,
+        nvidia_smi_probe=lambda: None,
+        torch_probe=lambda: None,
+    )
+    assert [g.physical_index for g in p_reordered.gpus] == [2, 0]
+    assert [g.index for g in p_reordered.gpus] == [0, 1]
+    assert p_reordered.primary_gpu is not None
+    assert p_reordered.primary_gpu.name == "GPU2-80G"
+
+    # UUID prefix match
+    vis_uuid = _filter_visible_gpus(phys, ("GPU-bbb",))
+    assert len(vis_uuid) == 1 and vis_uuid[0].physical_index == 1 and vis_uuid[0].index == 0
+
+    # Invalid token stops further enumeration (matching CUDA runtime semantics)
+    vis_stop = _filter_visible_gpus(phys, ("1", "99", "2"))
+    assert [g.physical_index for g in vis_stop] == [1]
+
+    # Fallback from NVML -> nvidia-smi -> initialized torch.cuda
+    p_smi = probe_hardware(
+        env={},
+        nvml_probe=lambda: None,
+        nvidia_smi_probe=lambda: [phys[1]],
+        torch_probe=lambda: None,
+    )
+    assert p_smi.gpu_probe_source == "nvidia-smi"
+    assert p_smi.gpu_count == 1 and p_smi.gpus[0].name == "GPU1-24G"
+
+
+def test_probe_never_imports_torch_or_initializes_cuda_in_subprocess():
+    """Verify probe_hardware() in a clean subprocess never imports torch or touches CUDA."""
+    code = (
+        "import sys, pufferlib.hardware as hw\n"
+        "p = hw.probe_hardware()\n"
+        "assert 'torch' not in sys.modules, 'probe_hardware eagerly imported torch'\n"
+        "assert p.gpu_count == 0\n"
+        "assert p.effective_physical_cores >= 1\n"
+        "import torch\n"
+        "assert not torch.cuda.is_initialized(), 'CUDA was initialized during CPU-only probe'\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"Subprocess failed:\n{res.stderr}"
+
+
+def test_live_taskset_affinity_probe_in_subprocess():
+    """Verify real OS sched_getaffinity subset is respected on this host."""
+    code = (
+        "import os, pufferlib.hardware as hw\n"
+        "aff = sorted(os.sched_getaffinity(0))\n"
+        "if len(aff) >= 2:\n"
+        "    os.sched_setaffinity(0, {aff[0], aff[1]})\n"
+        "    p = hw.probe_hardware()\n"
+        "    assert p.logical_cpus == 2\n"
+        "    assert 1 <= p.physical_cores <= 2\n"
+        "    assert p.effective_physical_cores <= 2\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"Live affinity probe failed:\n{res.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 2. Workload-aware CPU-vs-GPU policy, VRAM scaling tiers, & manual overrides
+# ---------------------------------------------------------------------------
+
+
+def test_gpu_vram_tier_batch_size_scaling_and_cpu_fallback():
+    """Verify conservative monotonic batch_size scaling across CPU-only and 8/16/24/80 GiB GPUs."""
+    cpu_laptop = _make_profile(logical_cpus=8, physical_cores=4, ram_total_gib=8, ram_avail_gib=4)
+    gpu_8g = _make_profile(
+        logical_cpus=16, physical_cores=8, ram_total_gib=32, ram_avail_gib=24, gpu_vram_gibs=((8, 8),)
+    )
+    gpu_16g = _make_profile(
+        logical_cpus=16, physical_cores=8, ram_total_gib=64, ram_avail_gib=48, gpu_vram_gibs=((16, 16),)
+    )
+    gpu_24g = _make_profile(
+        logical_cpus=32, physical_cores=16, ram_total_gib=128, ram_avail_gib=96, gpu_vram_gibs=((24, 24),)
+    )
+    gpu_80g = _make_profile(
+        logical_cpus=128, physical_cores=64, ram_total_gib=512, ram_avail_gib=400, gpu_vram_gibs=((80, 80),)
+    )
+
+    # Device selection: CPU-only falls back gracefully, GPU tiers pick cuda for neural workloads
+    assert resolve_device("auto", workload="smart_inference", hw=cpu_laptop) == "cpu"
+    assert resolve_device("auto", workload="ppo_inference", hw=cpu_laptop) == "cpu"
+    for prof in (gpu_8g, gpu_16g, gpu_24g, gpu_80g):
+        assert resolve_device("auto", workload="smart_inference", hw=prof) == "cuda"
+        assert resolve_device("auto", workload="ppo_inference", hw=prof) == "cuda"
+        assert resolve_device("auto", workload="drive_eval", hw=prof) == "cpu"
+        # WOSAC metrics prefer multi-core CPU when C++ kernels exist, GPU only when C++ ops absent
+        assert resolve_device("auto", workload="wosac_metrics", hw=prof, c_wosac_cpu_available=True) == "cpu"
+        assert resolve_device("auto", workload="wosac_metrics", hw=prof, c_wosac_cpu_available=False) == "cuda"
+    assert resolve_device("auto", workload="wosac_metrics", hw=cpu_laptop, c_wosac_cpu_available=False) == "cpu"
+
+    # SMART GPU batch sizes: strictly monotonic and conservatively capped
+    s_cpu = resolve_batch_size("auto", workload="smart_inference", hw=cpu_laptop)
+    s_8 = resolve_batch_size("auto", workload="smart_inference", hw=gpu_8g)
+    s_16 = resolve_batch_size("auto", workload="smart_inference", hw=gpu_16g)
+    s_24 = resolve_batch_size("auto", workload="smart_inference", hw=gpu_24g)
+    s_80 = resolve_batch_size("auto", workload="smart_inference", hw=gpu_80g)
+    assert 1 <= s_cpu <= 16
+    assert 1 <= s_8 < s_16 < s_24 < s_80 <= 128
+    assert s_24 == 50  # Matches RTX 4090 24 GiB tuned ceiling
+    assert s_80 == 128  # Conservative ceiling on 80 GiB GPU
+
+    # PPO GPU batch sizes: strictly monotonic and conservatively capped
+    p_cpu = resolve_batch_size("auto", workload="ppo_inference", hw=cpu_laptop)
+    p_8 = resolve_batch_size("auto", workload="ppo_inference", hw=gpu_8g)
+    p_16 = resolve_batch_size("auto", workload="ppo_inference", hw=gpu_16g)
+    p_24 = resolve_batch_size("auto", workload="ppo_inference", hw=gpu_24g)
+    p_80 = resolve_batch_size("auto", workload="ppo_inference", hw=gpu_80g)
+    assert 256 <= p_cpu <= 8192
+    assert 256 <= p_8 < p_16 < p_24 < p_80 <= 131072
+
+
+def test_workload_policies_small_laptop_vs_64core_server_and_manual_overrides():
+    """Verify CPU-vs-GPU routing across laptop/server profiles and 100% manual override precedence."""
+    laptop = _make_profile(logical_cpus=8, physical_cores=4, ram_total_gib=8, ram_avail_gib=4)
+    server64_gpu = _make_profile(
+        logical_cpus=128, physical_cores=64, ram_total_gib=512, ram_avail_gib=256, gpu_vram_gibs=((80, 76),)
+    )
+
+    # Rule-based Drive Evaluator: CPU multi-core at ~75% physical cores, capped by num_maps
+    ev_laptop = recommend_eval_config(planner_type="pdm", traffic_type="idm", num_maps=100, hw=laptop)
+    assert ev_laptop.device == "cpu" and ev_laptop.num_workers == 3 and ev_laptop.omp_num_threads == 1
+
+    ev_srv = recommend_eval_config(planner_type="idm", traffic_type="idm", num_maps=1000, hw=server64_gpu)
+    assert ev_srv.device == "cpu" and ev_srv.num_workers == 48 and ev_srv.omp_num_threads == 1
+
+    ev_srv_few = recommend_eval_config(planner_type="pdm", traffic_type="constant_velocity", num_maps=6, hw=server64_gpu)
+    assert ev_srv_few.num_workers == 6
+
+    # Neural Evaluator on GPU server: uses cuda and keeps num_workers=1 (no multi-process CUDA OOM)
+    ev_neural = recommend_eval_config(planner_type="ppo", traffic_type="idm", num_maps=100, hw=server64_gpu)
+    assert ev_neural.device == "cuda" and ev_neural.num_workers == 1
+
+    # WOSAC realism hybrid split: SMART on GPU + WOSAC metrics on multi-core CPU
+    wosac_smart = recommend_realism_config(
+        planner_type="smart",
+        num_maps=2000,
+        hw=server64_gpu,
+        c_wosac_cpu_available=True,
+    )
+    assert wosac_smart.planner_device == "cuda"
+    assert wosac_smart.metrics_device == "cpu"
+    assert wosac_smart.num_workers == 48
+    assert wosac_smart.batch_size == 128
+
+    # Manual overrides ALWAYS win
+    assert resolve_device("cpu", workload="smart_inference", hw=server64_gpu) == "cpu"
+    assert resolve_device("cuda", workload="wosac_metrics", hw=server64_gpu, c_wosac_cpu_available=True) == "cuda"
+    assert resolve_device("cuda:1", workload="ppo_inference", hw=server64_gpu) == "cuda:1"
+    assert resolve_num_workers(1, workload="drive_eval", hw=server64_gpu) == 1
+    assert resolve_num_workers(8, workload="drive_eval", hw=laptop) == 8
+    assert resolve_batch_size(50, workload="smart_inference", hw=laptop) == 50
+    assert resolve_batch_size(4, workload="smart_inference", hw=server64_gpu) == 4
+    assert resolve_vector_num_workers(4, num_envs=8, hw=laptop) == 4
+
+    wosac_manual = recommend_realism_config(
+        planner_type="smart",
+        metrics_device="cuda",
+        planner_device="cpu",
+        num_workers=4,
+        batch_size=7,
+        num_maps=2000,
+        hw=server64_gpu,
+        c_wosac_cpu_available=True,
+    )
+    assert wosac_manual.metrics_device == "cuda"
+    assert wosac_manual.planner_device == "cpu"
+    assert wosac_manual.num_workers == 4
+    assert wosac_manual.batch_size == 7
+
+    ev_manual = recommend_eval_config(
+        planner_type="ppo",
+        traffic_type="idm",
+        planner_device="cpu",
+        num_workers=2,
+        num_maps=50,
+        hw=server64_gpu,
+    )
+    assert ev_manual.device == "cpu" and ev_manual.num_workers == 2
+
+    # Vector divisibility under auto
+    assert resolve_vector_num_workers("auto", num_envs=64, hw=laptop) == 2  # largest divisor of 64 <= 3
+    assert resolve_vector_num_workers("auto", num_envs=12, hw=laptop) == 3  # largest divisor of 12 <= 3
+    assert resolve_vector_num_workers("auto", num_envs=64, hw=server64_gpu) == 32  # largest divisor of 64 <= 48
+
+    # Helpers & validation
+    assert is_auto("auto") and is_auto(" AUTO ") and is_auto(None) and not is_auto(4) and not is_auto("cpu")
+    assert is_neural_planner("smart") and is_neural_planner("ppo") and not is_neural_planner("pdm")
+    with pytest.raises(ValueError):
+        resolve_num_workers(0)
+    with pytest.raises(ValueError):
+        resolve_num_workers(True)
+    with pytest.raises(ValueError):
+        resolve_batch_size(-5)
+
+
+def test_ini_and_cli_config_auto_defaults_and_manual_overrides():
+    """Verify evaluation.ini, realism.ini, EvaluatorConfig, and BatchSMARTController respect auto + overrides."""
+    from pufferlib.evaluation.config import EvaluatorConfig
+    from pufferlib.ocean.benchmark.eval_realism import load_realism_config
+    from pufferlib.planning.registry import load_eval_config
+
+    eval_default = load_eval_config(argv=[])
+    assert eval_default["eval"]["num_workers"] == "auto"
+    assert eval_default["planner"]["ppo"]["device"] == "auto"
+    assert eval_default["planner"]["smart"]["device"] == "auto"
+    assert eval_default["planner"]["smart"]["batch_size"] == "auto"
+
+    eval_override = load_eval_config(
+        argv=[
+            "--eval.num-workers",
+            "3",
+            "--planner.type",
+            "ppo",
+            "--planner.ppo.device",
+            "cpu",
+            "--planner.smart.batch-size",
+            "12",
+        ]
+    )
+    assert eval_override["eval"]["num_workers"] == 3
+    assert eval_override["planner"]["ppo"]["device"] == "cpu"
+    assert eval_override["planner"]["smart"]["batch_size"] == 12
+
+    realism_default = load_realism_config(argv=[])
+    assert realism_default["realism"]["device"] == "auto"
+    assert realism_default["realism"]["num_workers"] == "auto"
+    assert realism_default["planner"]["smart"]["device"] == "auto"
+    assert realism_default["planner"]["smart"]["batch_size"] == "auto"
+    assert realism_default["planner"]["ppo"]["device"] == "auto"
+    assert realism_default["planner"]["ppo"]["batch_size"] == "auto"
+
+    realism_override = load_realism_config(
+        argv=[
+            "--realism.device",
+            "cuda",
+            "--realism.num-workers",
+            "4",
+            "--planner.smart.device",
+            "cpu",
+            "--planner.smart.batch-size",
+            "9",
+            "--planner.ppo.batch-size",
+            "2048",
+        ]
+    )
+    assert realism_override["realism"]["device"] == "cuda"
+    assert realism_override["realism"]["num_workers"] == 4
+    assert realism_override["planner"]["smart"]["device"] == "cpu"
+    assert realism_override["planner"]["smart"]["batch_size"] == 9
+    assert realism_override["planner"]["ppo"]["batch_size"] == 2048
+
+    assert EvaluatorConfig().num_workers == "auto"
+    assert EvaluatorConfig(num_workers=4).num_workers == 4
+    assert EvaluatorConfig(num_workers="2").num_workers == 2
+    with pytest.raises(ValueError):
+        EvaluatorConfig(num_workers=0)
+    with pytest.raises(ValueError):
+        EvaluatorConfig(num_workers=True)
+
+
+# ---------------------------------------------------------------------------
+# 3. End-to-end multi-worker Evaluator 0.0 invariance & zero semaphore leaks
+# ---------------------------------------------------------------------------
+
+
+def test_evaluator_multiworker_deterministic_zero_diff_and_zero_sem_leaks(tmp_path: Path, monkeypatch):
+    """Verify Evaluator num_workers=1 vs num_workers=3 vs auto produces 0.0 diff in exact map_ids order."""
+    from pufferlib.evaluation import Evaluator, EvaluatorConfig
+    from pufferlib.planning.registry import create_ego_planner, create_traffic_controller
+
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    for mid in range(6):
+        _write_synthetic_drive_map(split_dir / f"map_{mid:06d}.bin", unique_map_id=mid, speed_offset=0.4 * mid)
+
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(tmp_path))
+    permuted_ids = [5, 2, 0, 4, 1, 3]
+
+    def _run_eval(nw, tag, ego_type_name, ego_fac, traffic_fac):
+        ecfg = EvaluatorConfig(
+            split="testing",
+            episode_length=20,
+            action_type="continuous",
+            goal_behavior=3,
+            termination_mode=1,
+            collision_behavior=2,
+            offroad_behavior=2,
+            output_dir=str(tmp_path / f"out_{ego_type_name}_{tag}"),
+            viz=False,
+            planner_viz=False,
+            num_workers=nw,
+            env_reward_overrides={"num_maps": 1},
+        )
+        ev = Evaluator(ecfg, ego_fac, traffic_fac)
+        summary = ev.run(permuted_ids)
+        return ev, summary
+
+    for ego_type, ego_extra in (
+        ("idm", {}),
+        ("constant_velocity", {}),
+        ("pdm", {"horizon": 8, "velocity_fractions": (0.5, 1.0), "lateral_offsets": (-0.5, 0.0, 0.5)}),
+    ):
+        cfg_dict = {
+            "eval": {"episode_length": 20},
+            "planner": {"type": ego_type, ego_type: ego_extra},
+            "traffic": {"type": "idm", "idm": {"target_velocity": 12.0}},
+        }
+        ego_factory = functools.partial(create_ego_planner, cfg_dict)
+        traffic_factory = functools.partial(create_traffic_controller, cfg_dict)
+
+        ev1, sum1 = _run_eval(1, "w1", ego_type, ego_factory, traffic_factory)
+        ev3, sum3 = _run_eval(3, "w3", ego_type, ego_factory, traffic_factory)
+        ev_auto, sum_auto = _run_eval("auto", "wauto", ego_type, ego_factory, traffic_factory)
+        assert ev1.resolved_num_workers == 1
+        assert ev3.resolved_num_workers == 3
+        assert 1 <= ev_auto.resolved_num_workers <= len(permuted_ids)
+        for ev_cmp, sum_cmp in ((ev3, sum3), (ev_auto, sum_auto)):
+            assert len(ev1.all_metrics) == len(ev_cmp.all_metrics) == len(permuted_ids)
+            assert [m.map_id for m in ev1.all_metrics] == [m.map_id for m in ev_cmp.all_metrics] == permuted_ids
+
+            for m1, m2 in zip(ev1.all_metrics, ev_cmp.all_metrics):
+                assert m1.total_reward == m2.total_reward
+                assert m1.num_steps == m2.num_steps
+                assert m1.goal_reached == m2.goal_reached
+                assert m1.collision_rate == m2.collision_rate
+                assert m1.at_fault_collision_rate == m2.at_fault_collision_rate
+                assert m1.offroad_rate == m2.offroad_rate
+                assert m1.final_goal_distance == m2.final_goal_distance
+                assert m1.mean_speed_mps == m2.mean_speed_mps
+                assert m1.score_comfort == m2.score_comfort
+                assert m1.score_l_align == m2.score_l_align
+                assert m1.score_l_center == m2.score_l_center
+                assert m1.reward_components == m2.reward_components
+                assert m1.reward_components_raw == m2.reward_components_raw
+
+            assert sum1["reward"] == sum_cmp["reward"]
+            assert sum1["goal_distance"] == sum_cmp["goal_distance"]
+            assert sum1["goal_reached_count"] == sum_cmp["goal_reached_count"]
+            assert sum1["collision_rate"] == sum_cmp["collision_rate"]
+            assert sum1["offroad_rate"] == sum_cmp["offroad_rate"]
+
+    # Subprocess check: multi-worker Evaluator leaks 0 /dev/shm/sem.mp-* semaphores & 0 warnings
+    probe = tmp_path / "eval_mp_probe.py"
+    probe.write_text(
+        "import functools, os\n"
+        "from pufferlib.evaluation import Evaluator, EvaluatorConfig\n"
+        "from pufferlib.planning.registry import create_ego_planner, create_traffic_controller\n"
+        "if __name__ == '__main__':\n"
+        "    cfg = {'eval': {'episode_length': 12}, 'planner': {'type': 'idm', 'idm': {}}, 'traffic': {'type': 'idm', 'idm': {}}}\n"
+        f"    ecfg = EvaluatorConfig(split='testing', episode_length=12, output_dir={str(tmp_path / 'sub_out')!r}, num_workers=3, env_reward_overrides={{'num_maps': 1}})\n"
+        "    ev = Evaluator(ecfg, functools.partial(create_ego_planner, cfg), functools.partial(create_traffic_controller, cfg))\n"
+        "    ev.run([0, 1, 2, 3])\n"
+        "    assert ev.resolved_num_workers == 3\n"
+        "    assert len(ev.all_metrics) == 4\n"
+    )
+    shm_dir = Path("/dev/shm")
+    before_sems = {p.name for p in shm_dir.glob("sem.mp-*")} if shm_dir.is_dir() else set()
+    res = subprocess.run(
+        [sys.executable, str(probe)],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "DRIVE_BINARIES_DATA_ROOT": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    after_sems = {p.name for p in shm_dir.glob("sem.mp-*")} if shm_dir.is_dir() else set()
+    assert res.returncode == 0, f"Evaluator MP probe failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "leaked semaphore" not in res.stderr
+    assert "resource_tracker" not in res.stderr
+    assert after_sems - before_sems == set(), f"Leaked semaphores: {after_sems - before_sems}"
+
+
+# ---------------------------------------------------------------------------
+# 4. WOSAC unique_map_id-grouped sharding 0.0 invariance & zero semaphore leaks
+# ---------------------------------------------------------------------------
+
+
+def _build_synthetic_wosac_dataset(num_scenarios: int = 8, num_rollouts: int = 32, num_steps: int = 25):
+    """Create multi-scenario WOSAC arrays with varying agent counts, obstacles (id=-1), and road edges."""
+    rng = np.random.default_rng(2026)
+    xs, ys, zs, hs, valids, ids, sids, is_vehs = [], [], [], [], [], [], [], []
+    lengths, widths = [], []
+    re_x_list, re_y_list, re_len_list, re_sid_list = [], [], [], []
+
+    for s_idx in range(num_scenarios):
+        sid = 100 + s_idx * 7  # non-contiguous unique_map_id values
+        n_eval = 2 + (s_idx % 3)
+        n_bg = 1 + (s_idx % 2)  # non-evaluated obstacle agents (id = -1)
+        n_ag = n_eval + n_bg
+        t_ax = np.arange(num_steps, dtype=np.float32) * 0.5
+        base_x = np.arange(n_ag, dtype=np.float32)[:, None, None] * 8.0 + t_ax[None, None, :]
+        base_y = (np.arange(n_ag, dtype=np.float32) * 2.8)[:, None, None] + np.zeros((1, 1, num_steps), dtype=np.float32)
+        xs.append(base_x)
+        ys.append(base_y)
+        zs.append(np.zeros_like(base_x))
+        hs.append(np.full_like(base_x, 0.05 * s_idx))
+        v = np.ones((n_ag, 1, num_steps), dtype=bool)
+        v[0, 0, -2:] = False
+        valids.append(v)
+        ag_ids = np.array([sid * 10 + i for i in range(n_eval)] + [-1] * n_bg, dtype=np.int32)[:, None]
+        ids.append(ag_ids)
+        sids.append(np.full((n_ag, 1), sid, dtype=np.int32))
+        is_vehs.append(np.array([1 if i != 1 else 0 for i in range(n_ag)], dtype=np.int32))
+        lengths.append(np.full(n_ag, 4.5, dtype=np.float32))
+        widths.append(np.full(n_ag, 2.0, dtype=np.float32))
+
+        # Two road-edge polylines per scenario
+        p1_x = np.linspace(-5.0, 50.0, 12, dtype=np.float32)
+        p1_y = np.full(12, -3.5, dtype=np.float32)
+        p2_x = np.linspace(-5.0, 50.0, 10, dtype=np.float32)
+        p2_y = np.full(10, 12.0, dtype=np.float32)
+        re_x_list.extend([p1_x, p2_x])
+        re_y_list.extend([p1_y, p2_y])
+        re_len_list.extend([12, 10])
+        re_sid_list.extend([sid, sid])
+
+    gt = {
+        "x": np.concatenate(xs, axis=0),
+        "y": np.concatenate(ys, axis=0),
+        "z": np.concatenate(zs, axis=0),
+        "heading": np.concatenate(hs, axis=0),
+        "valid": np.concatenate(valids, axis=0),
+        "id": np.concatenate(ids, axis=0),
+        "scenario_id": np.concatenate(sids, axis=0),
+        "is_vehicle": np.concatenate(is_vehs, axis=0),
+    }
+    n_total = gt["x"].shape[0]
+    noise_x = rng.normal(0.0, 0.25, size=(n_total, num_rollouts, num_steps)).astype(np.float32)
+    noise_y = rng.normal(0.0, 0.20, size=(n_total, num_rollouts, num_steps)).astype(np.float32)
+    noise_h = rng.normal(0.0, 0.03, size=(n_total, num_rollouts, num_steps)).astype(np.float32)
+    sim = {
+        "x": np.repeat(gt["x"], num_rollouts, axis=1) + noise_x,
+        "y": np.repeat(gt["y"], num_rollouts, axis=1) + noise_y,
+        "z": np.zeros((n_total, num_rollouts, num_steps), dtype=np.float32),
+        "heading": np.repeat(gt["heading"], num_rollouts, axis=1) + noise_h,
+        "id": np.broadcast_to(gt["id"][:, :, None], (n_total, num_rollouts, num_steps)).copy(),
+    }
+    agent_state = {"length": np.concatenate(lengths), "width": np.concatenate(widths)}
+    road_edges = {
+        "x": np.concatenate(re_x_list),
+        "y": np.concatenate(re_y_list),
+        "lengths": np.array(re_len_list, dtype=np.int64),
+        "scenario_id": np.array(re_sid_list, dtype=np.int32),
+    }
+    return gt, sim, agent_state, road_edges
+
+
+def test_wosac_unique_map_id_sharding_zero_diff_and_zero_sem_leaks(tmp_path: Path):
+    """Verify WOSAC unique_map_id-grouped sharding has 0.0 diff vs num_workers=1 and 0 semaphore leaks."""
+    from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator, shard_wosac_inputs_by_scenario
+
+    gt, sim, agent_state, road_edges = _build_synthetic_wosac_dataset(num_scenarios=8, num_rollouts=32, num_steps=25)
+
+    # 1. Verify shard grouping invariant: no scenario_id ever split across shards, obstacles preserved
+    shards = shard_wosac_inputs_by_scenario(gt, sim, agent_state, road_edges, num_shards=4)
+    assert len(shards) == 4
+    seen_sids: set[int] = set()
+    total_agents_sharded = 0
+    total_bg_sharded = 0
+    for s_gt, _s_sim, _s_st, s_re in shards:
+        shard_sids = set(int(x) for x in np.unique(s_gt["scenario_id"]))
+        assert shard_sids.isdisjoint(seen_sids), "A unique_map_id/scenario_id was split across shards!"
+        seen_sids.update(shard_sids)
+        assert set(int(x) for x in np.unique(s_re["scenario_id"])).issubset(shard_sids)
+        total_agents_sharded += s_gt["x"].shape[0]
+        total_bg_sharded += int(np.sum(s_gt["id"][:, 0] < 0))
+    assert seen_sids == set(int(x) for x in np.unique(gt["scenario_id"]))
+    assert total_agents_sharded == gt["x"].shape[0]
+    assert total_bg_sharded == int(np.sum(gt["id"][:, 0] < 0))
+
+    # 2. Duplicate scenario_id=0 across all maps must stay together in 1 shard
+    gt_dup = dict(gt, scenario_id=np.zeros_like(gt["scenario_id"]))
+    re_dup = dict(road_edges, scenario_id=np.zeros_like(road_edges["scenario_id"]))
+    shards_dup = shard_wosac_inputs_by_scenario(gt_dup, sim, agent_state, re_dup, num_shards=4)
+    assert len(shards_dup) == 1
+
+    # 3. Auto device selection resolves to CPU for WOSAC metrics; manual override wins
+    ev_auto = WOSACEvaluator({"eval": {"wosac_init_steps": 0, "wosac_num_rollouts": 32, "num_workers": "auto"}, "train": {"device": "auto"}})
+    assert ev_auto.device == "cpu"
+    ev_manual_cuda = WOSACEvaluator({"eval": {"wosac_init_steps": 0}, "train": {"device": "cuda"}})
+    assert ev_manual_cuda.device == "cuda"
+
+    # 4. Exact 0.0 diff: num_workers=1 vs num_workers=2 vs num_workers=4 (both DataFrame and aggregate dict)
+    ev1 = WOSACEvaluator({"eval": {"wosac_init_steps": 0, "wosac_num_rollouts": 32, "num_workers": 1}, "train": {"device": "cpu"}})
+    df1 = ev1.compute_metrics(gt, sim, agent_state, road_edges, aggregate_results=False)
+    agg1 = ev1.compute_metrics(gt, sim, agent_state, road_edges, aggregate_results=True)
+    assert ev1.resolved_num_workers == 1
+
+    for nw in (2, 4, "auto"):
+        ev_n = WOSACEvaluator({"eval": {"wosac_init_steps": 0, "wosac_num_rollouts": 32, "num_workers": nw}, "train": {"device": "cpu"}})
+        df_n = ev_n.compute_metrics(gt, sim, agent_state, road_edges, aggregate_results=False)
+        agg_n = ev_n.compute_metrics(gt, sim, agent_state, road_edges, aggregate_results=True)
+        if nw == "auto":
+            assert 1 <= ev_n.resolved_num_workers <= 8
+        else:
+            assert ev_n.resolved_num_workers == nw
+        assert list(df_n.index) == list(df1.index)
+        assert list(df_n.columns) == list(df1.columns)
+        pd.testing.assert_frame_equal(df_n, df1, check_exact=True)
+        assert agg_n.keys() == agg1.keys()
+        for k in agg1:
+            assert agg_n[k] == agg1[k], f"Metric {k} differed for num_workers={nw}: {agg_n[k]} != {agg1[k]}"
+
+    # 5. Subprocess check: WOSAC sharded pool leaks 0 /dev/shm/sem.mp-* semaphores & 0 warnings
+    probe = tmp_path / "wosac_mp_probe.py"
+    probe.write_text(
+        "import numpy as np\n"
+        "from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator\n"
+        "from tests.test_hardware_adaptive import _build_synthetic_wosac_dataset\n"
+        "if __name__ == '__main__':\n"
+        "    gt, sim, st, re = _build_synthetic_wosac_dataset(num_scenarios=6, num_rollouts=8, num_steps=16)\n"
+        "    ev = WOSACEvaluator({'eval': {'wosac_init_steps': 0, 'wosac_num_rollouts': 8, 'num_workers': 3}, 'train': {'device': 'auto'}})\n"
+        "    agg = ev.compute_metrics(gt, sim, st, re, aggregate_results=True)\n"
+        "    assert ev.device == 'cpu'\n"
+        "    assert ev.resolved_num_workers == 3\n"
+        "    assert np.isfinite(agg['realism_meta_score'])\n"
+    )
+    shm_dir = Path("/dev/shm")
+    before_sems = {p.name for p in shm_dir.glob("sem.mp-*")} if shm_dir.is_dir() else set()
+    repo_root = Path(__file__).resolve().parents[1]
+    res = subprocess.run(
+        [sys.executable, str(probe)],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": str(repo_root)},
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    after_sems = {p.name for p in shm_dir.glob("sem.mp-*")} if shm_dir.is_dir() else set()
+    assert res.returncode == 0, f"WOSAC MP probe failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "leaked semaphore" not in res.stderr
+    assert "resource_tracker" not in res.stderr
+    assert after_sems - before_sems == set(), f"Leaked semaphores: {after_sems - before_sems}"
+
+
+# ---------------------------------------------------------------------------
+# 5. PPO chunked batch_size invariance & vector.make auto resolution
+# ---------------------------------------------------------------------------
+
+
+def test_ppo_chunked_batch_size_bit_exact_and_batch_smart_override(tmp_path: Path):
+    """Verify PPO rollout chunking (batch_size=1 vs 2 vs 64) is bit-exact and BatchSMARTController honors overrides."""
+    import torch
+
+    from pufferlib.evaluation.config import ActionConfig
+    from pufferlib.models import LSTMWrapper
+    from pufferlib.ocean.benchmark.eval_realism import _evaluate_batch
+    from pufferlib.ocean.drive.drive import Drive
+    from pufferlib.ocean.torch import Drive as DrivePolicy
+    from pufferlib.planning.policy import _make_drive_space_proxy
+    from pufferlib.planning.smart import BatchSMARTController
+
+    split_dir = tmp_path / "validation"
+    split_dir.mkdir(parents=True)
+    for mid in range(2):
+        _write_synthetic_drive_map(split_dir / f"map_{mid:06d}.bin", unique_map_id=mid, t_len=30)
+
+    env = Drive(
+        num_agents=10,
+        num_maps=2,
+        use_all_maps=True,
+        data_root=str(tmp_path),
+        split="validation",
+        action_type="continuous",
+        dynamics_model="classic",
+        control_mode="control_wosac",
+        goal_behavior=2,
+        episode_length=30,
+        init_steps=5,
+    )
+    try:
+        assert env.num_agents >= 4
+        torch.manual_seed(99)
+        proxy = _make_drive_space_proxy(env, action_type="discrete")
+        policy = LSTMWrapper(proxy, DrivePolicy(proxy, input_size=64, hidden_size=256), 256, 256).eval()
+        ckpt = tmp_path / "ppo_chunk_test.pt"
+        torch.save({"model_state_dict": policy.state_dict()}, ckpt)
+
+        ac = ActionConfig()
+        results = {}
+        for bs in (1, 2, 64, "auto"):
+            torch.manual_seed(1234)
+            _, sim, valid, _, _ = _evaluate_batch(
+                env,
+                "ppo",
+                {"weights_path": str(ckpt), "device": "auto", "batch_size": bs, "temperature": 0.9},
+                ac,
+                num_rollouts=2,
+                sim_steps=6,
+                episode_length=30,
+            )
+            results[bs] = (sim, valid)
+
+        ref_sim, ref_valid = results[64]
+        for bs in (1, 2, "auto"):
+            sim_b, valid_b = results[bs]
+            assert np.array_equal(sim_b["x"], ref_sim["x"]), f"batch_size={bs} x mismatch"
+            assert np.array_equal(sim_b["y"], ref_sim["y"]), f"batch_size={bs} y mismatch"
+            assert np.array_equal(sim_b["heading"], ref_sim["heading"]), f"batch_size={bs} heading mismatch"
+            assert np.array_equal(valid_b, ref_valid), f"batch_size={bs} valid mismatch"
+
+        # BatchSMARTController manual override vs auto on CPU
+        ctrl_manual = BatchSMARTController([], None, torch.device("cpu"), inference_chunk_size=17)
+        assert ctrl_manual.inference_chunk_size == 17
+        ctrl_auto = BatchSMARTController([], None, torch.device("cpu"), inference_chunk_size="auto")
+        assert 1 <= ctrl_auto.inference_chunk_size <= 16
+    finally:
+        env.close()
+
+
+def _assert_omp_one_ego_factory(env, action_config, other_planner, ego_idx):
+    """Picklable ego planner factory verifying OMP_NUM_THREADS=1 inside spawned workers."""
+    from pufferlib.planning.idm import IDMPlanner
+
+    assert os.environ.get("OMP_NUM_THREADS") == "1", f"Expected OMP_NUM_THREADS=1, got {os.environ.get('OMP_NUM_THREADS')!r}"
+    ac_lb, ac_ub = action_config.bounds
+    return IDMPlanner(env=env, agent_indices=[ego_idx], horizon=1, action_lb=ac_lb, action_ub=ac_ub)
+
+
+def _assert_omp_one_other_factory(env, action_config, ego_idx):
+    """Picklable traffic planner factory verifying OMP_NUM_THREADS=1 inside spawned workers."""
+    from pufferlib.planning.idm import IDMPlanner
+
+    assert os.environ.get("OMP_NUM_THREADS") == "1"
+    ac_lb, ac_ub = action_config.bounds
+    return IDMPlanner(
+        env=env,
+        agent_indices=[i for i in range(env.num_agents) if i != ego_idx],
+        horizon=1,
+        action_lb=ac_lb,
+        action_ub=ac_ub,
+    )
+
+
+def test_evaluator_workers_pin_omp_one_and_restore_parent_env(tmp_path: Path, monkeypatch):
+    """Verify spawned Evaluator workers run with OMP_NUM_THREADS=1 while parent env is preserved."""
+    from pufferlib.evaluation import Evaluator, EvaluatorConfig
+
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    for mid in range(4):
+        _write_synthetic_drive_map(split_dir / f"map_{mid:06d}.bin", unique_map_id=mid, t_len=15)
+
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("OMP_NUM_THREADS", "7")
+
+    ecfg = EvaluatorConfig(
+        split="testing",
+        episode_length=12,
+        output_dir=str(tmp_path / "omp_check"),
+        num_workers=2,
+        env_reward_overrides={"num_maps": 1},
+    )
+    ev = Evaluator(ecfg, _assert_omp_one_ego_factory, _assert_omp_one_other_factory)
+    ev.run([0, 1, 2, 3])
+    assert ev.resolved_num_workers == 2
+    assert len(ev.all_metrics) == 4
+    assert os.environ.get("OMP_NUM_THREADS") == "7"
+
+
+def test_evaluator_unpicklable_factory_falls_back_to_serial(tmp_path: Path, monkeypatch):
+    """Verify Evaluator gracefully falls back to num_workers=1 when given unpicklable lambda factories."""
+    from pufferlib.evaluation import Evaluator, EvaluatorConfig
+    from pufferlib.planning.idm import IDMPlanner
+
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    for mid in range(2):
+        _write_synthetic_drive_map(split_dir / f"map_{mid:06d}.bin", unique_map_id=mid, t_len=15)
+
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(tmp_path))
+    lb = np.array([-1.0, -1.0], dtype=np.float32)
+    ub = np.array([1.0, 1.0], dtype=np.float32)
+    ecfg = EvaluatorConfig(
+        split="testing",
+        episode_length=12,
+        output_dir=str(tmp_path / "lambda_fallback"),
+        num_workers="auto",
+        env_reward_overrides={"num_maps": 1},
+    )
+    ev = Evaluator(
+        ecfg,
+        ego_planner_factory=lambda env, _ac, _other, ego_i: IDMPlanner(
+            env=env, agent_indices=[ego_i], horizon=1, action_lb=lb, action_ub=ub
+        ),
+        other_planner_factory=lambda env, _ac, ego_i: IDMPlanner(
+            env=env,
+            agent_indices=[i for i in range(env.num_agents) if i != ego_i],
+            horizon=1,
+            action_lb=lb,
+            action_ub=ub,
+        ),
+    )
+    ev.run([0, 1])
+    assert ev.resolved_num_workers == 1
+    assert len(ev.all_metrics) == 2
+
+
+def test_vector_make_auto_workers_and_batch_size_divisible(tmp_path: Path):
+    """Verify pufferlib.vector.make handles num_envs/num_workers/batch_size='auto' with 0 leaked semaphores."""
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    _write_synthetic_drive_map(split_dir / "map_000000.bin", unique_map_id=0, t_len=20)
+
+    probe = tmp_path / "vec_auto_probe.py"
+    probe.write_text(
+        "import numpy as np\n"
+        "import pufferlib.vector\n"
+        "from pufferlib.ocean.drive.drive import Drive\n"
+        "\n"
+        "def _make_env(**kw):\n"
+        f"    return Drive(data_root={str(tmp_path)!r}, split='testing', num_maps=1, num_agents=1, "
+        "use_all_maps=True, action_type='continuous', episode_length=20, **kw)\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        "    for n_envs in (4, 6):\n"
+        "        with pufferlib.vector.make(\n"
+        "            _make_env,\n"
+        "            backend=pufferlib.vector.Multiprocessing,\n"
+        "            num_envs=n_envs,\n"
+        "            num_workers='auto',\n"
+        "            batch_size='auto',\n"
+        "        ) as vec:\n"
+        "            assert vec.num_workers >= 1\n"
+        "            assert n_envs % vec.num_workers == 0\n"
+        "            vec.reset(seed=0)\n"
+        "            vec.step(np.zeros((vec.agents_per_batch, 2), dtype=np.float32))\n"
+    )
+    shm_dir = Path("/dev/shm")
+    before_sems = {p.name for p in shm_dir.glob("sem.mp-*")} if shm_dir.is_dir() else set()
+    res = subprocess.run(
+        [sys.executable, str(probe)],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    after_sems = {p.name for p in shm_dir.glob("sem.mp-*")} if shm_dir.is_dir() else set()
+    assert res.returncode == 0, f"vec_auto_probe failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "leaked semaphore" not in res.stderr
+    assert "resource_tracker" not in res.stderr
+    assert after_sems - before_sems == set(), f"Leaked semaphores: {after_sems - before_sems}"
