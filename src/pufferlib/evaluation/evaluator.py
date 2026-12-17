@@ -338,13 +338,21 @@ class Evaluator:
             log.info("Loaded manifest with %d entries from %s", len(mapping), manifest_path)
         return mapping
 
+    def _effective_resample_frequency(self) -> int:
+        overrides = self.config.env_reward_overrides or {}
+        return int(overrides.get("resample_frequency", 910))
+
+    def _c_fast_path_safe_for_resample(self) -> bool:
+        resample_freq = self._effective_resample_frequency()
+        return resample_freq <= 0 or self.config.episode_length < resample_freq
+
     def _extract_pure_c_config(self) -> Optional[Dict[str, Any]]:
         """Detect known pure-C registry configs (IDM/CV/PDM vs IDM/CV) eligible for zero-Python-loop C eval."""
         if (
             self.config.viz
             or self.config.planner_viz
             or self.config.compute_uncertainty
-            or self.config.episode_length >= 910
+            or not self._c_fast_path_safe_for_resample()
             or not hasattr(binding, "vec_eval_episode_c_native")
             or not hasattr(binding, "vec_eval_episode_pdm")
         ):
@@ -389,6 +397,7 @@ class Evaluator:
             "planner_cfg": p_sub,
             "traffic_type": traffic_type,
             "traffic_cfg": t_sub,
+            "pdm_episode_length": int((ego_cfg.get("eval") or {}).get("episode_length", 91)),
         }
 
     def _can_use_c_thread_pool(self) -> bool:
@@ -769,7 +778,8 @@ class Evaluator:
                 if planner_type == "pdm":
                     from pufferlib.planning.registry import _build_pdm_config
 
-                    pdm_cfg = _build_pdm_config(p_sub, self.config.episode_length)
+                    pdm_ep_len = int(pure_c_cfg.get("pdm_episode_length", 91))
+                    pdm_cfg = _build_pdm_config(p_sub, pdm_ep_len)
                     max_vel_ms = pdm_cfg.max_velocity if pdm_cfg.max_velocity > 0 else pdm_cfg.max_velocity_kmh / 3.6
                     vels = np.array(
                         [frac * max_vel_ms for frac in pdm_cfg.velocity_fractions for _ in pdm_cfg.lateral_offsets],
@@ -803,6 +813,7 @@ class Evaluator:
                         component_totals if len(component_names) > 0 else None,
                         component_totals_raw if len(component_names) > 0 else None,
                         0,
+                        int(pdm_cfg.episode_length),
                     )
                 else:
                     if planner_type == "idm":
@@ -939,7 +950,7 @@ class Evaluator:
             if (
                 not need_full_state
                 and not self.config.compute_uncertainty
-                and self.config.episode_length < 910
+                and self._c_fast_path_safe_for_resample()
                 and hasattr(env, "c_envs")
                 and not hasattr(planners[0], "last_counterfactual_action")
                 and not hasattr(planners[0], "_step_planners")
@@ -978,6 +989,7 @@ class Evaluator:
                         component_totals if len(component_names) > 0 else None,
                         component_totals_raw if len(component_names) > 0 else None,
                         0,
+                        int(pdm_p.config.episode_length),
                     )
                 if ep_res is not None:
                     collision_snapshots = self._finalize_c_episode_result(

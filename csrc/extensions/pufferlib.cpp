@@ -573,7 +573,7 @@ struct MapKdTree {
     std::vector<double> pts;    // [K * 6] ordered by leaf
     std::vector<double> sq;     // [K + 8] padded for 8-wide AVX-512 loads
     std::vector<double> px0, py0, px1, py1, px2, py2; // [K + 8] leaf-ordered SoA
-    std::vector<double> orig_px1, orig_py1, orig_px2, orig_py2, orig_sq; // [K] original-order for O(1) seeding
+    std::vector<double> orig_px0, orig_py0, orig_px1, orig_py1, orig_px2, orig_py2, orig_sq; // [K] original-order for O(1) seeding & non-finite fallback
     std::vector<int64_t> orig;  // [K] original codebook index
 };
 
@@ -626,6 +626,8 @@ static std::shared_ptr<const MapKdTree> get_or_build_map_kd(
     tree->px0.assign(K_pad, 0.0); tree->py0.assign(K_pad, 0.0);
     tree->px1.assign(K_pad, 0.0); tree->py1.assign(K_pad, 0.0);
     tree->px2.assign(K_pad, 0.0); tree->py2.assign(K_pad, 0.0);
+    tree->orig_px0.resize(static_cast<size_t>(K));
+    tree->orig_py0.resize(static_cast<size_t>(K));
     tree->orig_px1.resize(static_cast<size_t>(K));
     tree->orig_py1.resize(static_cast<size_t>(K));
     tree->orig_px2.resize(static_cast<size_t>(K));
@@ -633,6 +635,8 @@ static std::shared_ptr<const MapKdTree> get_or_build_map_kd(
     tree->orig_sq.resize(static_cast<size_t>(K));
     tree->orig.resize(static_cast<size_t>(K));
     for (int64_t k = 0; k < K; ++k) {
+        tree->orig_px0[k] = s_ptr[k * 6 + 0];
+        tree->orig_py0[k] = s_ptr[k * 6 + 1];
         tree->orig_px1[k] = s_ptr[k * 6 + 2];
         tree->orig_py1[k] = s_ptr[k * 6 + 3];
         tree->orig_px2[k] = s_ptr[k * 6 + 4];
@@ -748,6 +752,29 @@ static inline double map_box_dist_sq_4d(double t2, double t3, double t4, double 
     return v2 * v2 + v3 * v3 + v4 * v4 + v5 * v5;
 }
 
+BBX_NO_FMA static int64_t match_map_query_nonfinite_exact(
+        double t0, double t1, double t2, double t3, double t4, double t5,
+        const MapKdTree& tree) {
+    if (std::isnan(t0) || std::isnan(t1) || std::isnan(t2) ||
+        std::isnan(t3) || std::isnan(t4) || std::isnan(t5)) {
+        return 0;
+    }
+    double best_score = std::numeric_limits<double>::infinity();
+    int64_t best_k = 0;
+    for (int64_t k = 0; k < tree.K; ++k) {
+        const double dot = (((t0 * tree.orig_px0[k] + t1 * tree.orig_py0[k])
+                           + t2 * tree.orig_px1[k]) + t3 * tree.orig_py1[k])
+                         + (t4 * tree.orig_px2[k] + t5 * tree.orig_py2[k]);
+        const double sc = tree.orig_sq[k] - 2.0 * dot;
+        if (std::isnan(sc)) return k;
+        if (sc < best_score) {
+            best_score = sc;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
 #if BBX_HAVE_X86_SIMD
 BBX_TARGET_AVX2 static inline double map_box_dist_sq_4d_avx2(
         __m256d vt, __m256d vzero, const MapKdNode& nd) {
@@ -771,6 +798,9 @@ BBX_TARGET_AVX512_AVX2 static inline int64_t match_map_query_4d_avx512(
     const int64_t* orig = tree.orig.data();
 
     const double t_norm_sq = ((t2 * t2 + t3 * t3) + t4 * t4) + t5 * t5;
+    if (__builtin_expect(!std::isfinite(t_norm_sq), 0)) {
+        return match_map_query_nonfinite_exact(0.0, 0.0, t2, t3, t4, t5, tree);
+    }
     const double margin = 1e-10 * (1.0 + t_norm_sq);
 
     const __m256d vt4d = _mm256_setr_pd(t2, t3, t4, t5);
@@ -785,9 +815,13 @@ BBX_TARGET_AVX512_AVX2 static inline int64_t match_map_query_4d_avx512(
     if (seed_k >= 0 && seed_k < tree.K) {
         const double sdot = ((t2 * tree.orig_px1[seed_k] + t3 * tree.orig_py1[seed_k])
                            + t4 * tree.orig_px2[seed_k]) + t5 * tree.orig_py2[seed_k];
-        best_score = tree.orig_sq[seed_k] - 2.0 * sdot;
-        best_d2 = t_norm_sq + best_score;
-        best_k = seed_k;
+        const double s_score = tree.orig_sq[seed_k] - 2.0 * sdot;
+        const double s_d2 = t_norm_sq + s_score;
+        if (std::isfinite(s_score) && std::isfinite(s_d2)) {
+            best_score = s_score;
+            best_d2 = s_d2;
+            best_k = seed_k;
+        }
     }
     __m512d vbest = _mm512_set1_pd(best_score);
 
@@ -881,6 +915,9 @@ BBX_TARGET_AVX2 static inline int64_t match_map_query_4d_avx2(
     const int64_t* orig = tree.orig.data();
 
     const double t_norm_sq = ((t2 * t2 + t3 * t3) + t4 * t4) + t5 * t5;
+    if (__builtin_expect(!std::isfinite(t_norm_sq), 0)) {
+        return match_map_query_nonfinite_exact(0.0, 0.0, t2, t3, t4, t5, tree);
+    }
     const double margin = 1e-10 * (1.0 + t_norm_sq);
 
     const __m256d vt4d = _mm256_setr_pd(t2, t3, t4, t5);
@@ -895,9 +932,13 @@ BBX_TARGET_AVX2 static inline int64_t match_map_query_4d_avx2(
     if (seed_k >= 0 && seed_k < tree.K) {
         const double sdot = ((t2 * tree.orig_px1[seed_k] + t3 * tree.orig_py1[seed_k])
                            + t4 * tree.orig_px2[seed_k]) + t5 * tree.orig_py2[seed_k];
-        best_score = tree.orig_sq[seed_k] - 2.0 * sdot;
-        best_d2 = t_norm_sq + best_score;
-        best_k = seed_k;
+        const double s_score = tree.orig_sq[seed_k] - 2.0 * sdot;
+        const double s_d2 = t_norm_sq + s_score;
+        if (std::isfinite(s_score) && std::isfinite(s_d2)) {
+            best_score = s_score;
+            best_d2 = s_d2;
+            best_k = seed_k;
+        }
     }
     __m256d vbest = _mm256_set1_pd(best_score);
 
@@ -991,6 +1032,9 @@ BBX_NO_FMA static inline int64_t match_map_query_6d_scalar(const double tr[6], c
 
     const double t0 = tr[0], t1 = tr[1], t2 = tr[2], t3 = tr[3], t4 = tr[4], t5 = tr[5];
     const double t_norm_sq = t0 * t0 + t1 * t1 + t2 * t2 + t3 * t3 + t4 * t4 + t5 * t5;
+    if (__builtin_expect(!std::isfinite(t_norm_sq), 0)) {
+        return match_map_query_nonfinite_exact(t0, t1, t2, t3, t4, t5, tree);
+    }
     const double margin = 1e-10 * (1.0 + t_norm_sq);
 
     double best_score = std::numeric_limits<double>::infinity();
@@ -1076,16 +1120,33 @@ BBX_NO_FMA torch::Tensor match_map_tokens_local_cpu(
     TORCH_CHECK(chunks_f32.device().is_cpu() && cos_f32.device().is_cpu() && sin_f32.device().is_cpu() &&
                 sample_flat_f64.device().is_cpu() && sample_sq_f64.device().is_cpu(),
                 "match_map_tokens_local_cpu expects CPU tensors");
+    TORCH_CHECK(chunks_f32.scalar_type() == torch::kFloat32 &&
+                cos_f32.scalar_type() == torch::kFloat32 &&
+                sin_f32.scalar_type() == torch::kFloat32,
+                "match_map_tokens_local_cpu expects float32 chunks/cos/sin");
+    TORCH_CHECK(sample_flat_f64.scalar_type() == torch::kFloat64 &&
+                sample_sq_f64.scalar_type() == torch::kFloat64,
+                "match_map_tokens_local_cpu expects float64 sample_flat/sample_sq");
+    TORCH_CHECK(chunks_f32.dim() == 3 && chunks_f32.size(1) == 3 && chunks_f32.size(2) >= 2,
+                "chunks_f32 must have shape (M, 3, >=2), got ", chunks_f32.sizes());
+    const int64_t M = chunks_f32.size(0);
+    TORCH_CHECK(cos_f32.dim() == 1 && cos_f32.size(0) == M,
+                "cos_f32 must have shape (M,) with M=", M, ", got ", cos_f32.sizes());
+    TORCH_CHECK(sin_f32.dim() == 1 && sin_f32.size(0) == M,
+                "sin_f32 must have shape (M,) with M=", M, ", got ", sin_f32.sizes());
+    TORCH_CHECK(sample_flat_f64.dim() == 2 && sample_flat_f64.size(1) == 6,
+                "sample_flat_f64 must have shape (K, 6), got ", sample_flat_f64.sizes());
+    const int64_t K = sample_flat_f64.size(0);
+    TORCH_CHECK(K > 0, "sample_flat_f64 must be non-empty (K > 0)");
+    TORCH_CHECK(sample_sq_f64.dim() == 1 && sample_sq_f64.size(0) == K,
+                "sample_sq_f64 must have shape (K,) with K=", K, ", got ", sample_sq_f64.sizes());
+
     auto ch = chunks_f32.contiguous();
     auto cc = cos_f32.contiguous();
     auto sc = sin_f32.contiguous();
     auto sf = sample_flat_f64.contiguous();
     auto ssq = sample_sq_f64.contiguous();
-    TORCH_CHECK(ch.dim() == 3 && ch.size(1) == 3 && ch.size(2) >= 2 && ch.scalar_type() == torch::kFloat32,
-                "chunks_f32 must have shape (M, 3, >=2) float32");
-    const int64_t M = ch.size(0);
     const int64_t stride_c = ch.size(2);
-    const int64_t K = sf.size(0);
     auto out = torch::empty({M}, torch::TensorOptions().dtype(torch::kInt64));
     if (M == 0) return out;
 
@@ -1176,6 +1237,10 @@ torch::Tensor match_map_tokens_cpu(
                 const double* sr = s_ptr + k * 6;
                 const double dot = t0 * sr[0] + t1 * sr[1] + t2 * sr[2] + t3 * sr[3] + t4 * sr[4] + t5 * sr[5];
                 const double score = sq_ptr[k] - 2.0 * dot;
+                if (std::isnan(score)) {
+                    best_k = k;
+                    break;
+                }
                 if (score < best_score) {
                     best_score = score;
                     best_k = k;
@@ -1830,10 +1895,13 @@ BBX_NO_FMA static inline int64_t match_single_motion_query(
     double thresh_sq = std::numeric_limits<double>::infinity();
     int64_t best_k = 0;
     if (seed_k >= 0 && seed_k < tree.K) {
-        best_d = motion_exact_dist_k(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree, seed_k);
-        best_k = seed_k;
-        const double t = best_d + 1e-6;
-        thresh_sq = t * t;
+        const double sd = motion_exact_dist_k(qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3, tree, seed_k);
+        if (std::isfinite(sd)) {
+            best_d = sd;
+            best_k = seed_k;
+            const double t = best_d + 1e-6;
+            thresh_sq = t * t;
+        }
     }
 
     struct StackItem { int32_t nid; double dist_sq; };
@@ -2100,11 +2168,51 @@ BBX_NO_FMA void match_tokens_multi_type_step_update_cpu(
         torch::Tensor token_pos,
         torch::Tensor token_heading,
         int64_t step_idx) {
-    TORCH_CHECK(cur_x.device().is_cpu() && agent_types.device().is_cpu(),
+    TORCH_CHECK(cur_x.device().is_cpu() && cur_y.device().is_cpu() &&
+                cos_cur.device().is_cpu() && sin_cur.device().is_cpu() &&
+                prev_pos.device().is_cpu() && prev_heading.device().is_cpu() &&
+                cos_f32.device().is_cpu() && sin_f32.device().is_cpu() &&
+                valid_prev.device().is_cpu() && agent_types.device().is_cpu() &&
+                token_indices.device().is_cpu() && token_pos.device().is_cpu() &&
+                token_heading.device().is_cpu(),
                 "match_tokens_multi_type_step_update_cpu expects CPU tensors");
+    TORCH_CHECK(prev_pos.is_contiguous() && prev_heading.is_contiguous() &&
+                token_indices.is_contiguous() && token_pos.is_contiguous() &&
+                token_heading.is_contiguous(),
+                "match_tokens_multi_type_step_update_cpu expects contiguous in-place output tensors");
+    TORCH_CHECK(cur_x.scalar_type() == torch::kFloat32 && cur_y.scalar_type() == torch::kFloat32 &&
+                cos_cur.scalar_type() == torch::kFloat32 && sin_cur.scalar_type() == torch::kFloat32 &&
+                prev_pos.scalar_type() == torch::kFloat32 && prev_heading.scalar_type() == torch::kFloat32 &&
+                cos_f32.scalar_type() == torch::kFloat32 && sin_f32.scalar_type() == torch::kFloat32 &&
+                token_pos.scalar_type() == torch::kFloat32 && token_heading.scalar_type() == torch::kFloat32,
+                "match_tokens_multi_type_step_update_cpu expects float32 position/trig/output tensors");
+    TORCH_CHECK(valid_prev.scalar_type() == torch::kBool,
+                "valid_prev must be bool");
+    TORCH_CHECK(agent_types.scalar_type() == torch::kInt64 && token_indices.scalar_type() == torch::kInt64,
+                "agent_types and token_indices must be int64");
+
+    TORCH_CHECK(cur_x.dim() == 1, "cur_x must be 1D (N,), got ", cur_x.sizes());
     const int64_t N = cur_x.size(0);
-    if (N == 0) return;
+    TORCH_CHECK(cur_y.dim() == 1 && cur_y.size(0) == N, "cur_y shape mismatch");
+    TORCH_CHECK(cos_cur.dim() == 1 && cos_cur.size(0) == N, "cos_cur shape mismatch");
+    TORCH_CHECK(sin_cur.dim() == 1 && sin_cur.size(0) == N, "sin_cur shape mismatch");
+    TORCH_CHECK(prev_pos.dim() == 2 && prev_pos.size(0) == N && prev_pos.size(1) == 2,
+                "prev_pos must have shape (N, 2)");
+    TORCH_CHECK(prev_heading.dim() == 1 && prev_heading.size(0) == N,
+                "prev_heading must have shape (N,)");
+    TORCH_CHECK(cos_f32.dim() == 1 && cos_f32.size(0) == N, "cos_f32 shape mismatch");
+    TORCH_CHECK(sin_f32.dim() == 1 && sin_f32.size(0) == N, "sin_f32 shape mismatch");
+    TORCH_CHECK(valid_prev.dim() == 1 && valid_prev.size(0) == N, "valid_prev shape mismatch");
+    TORCH_CHECK(agent_types.dim() == 1 && agent_types.size(0) == N, "agent_types shape mismatch");
+    TORCH_CHECK(token_indices.dim() == 2 && token_indices.size(0) == N && token_indices.size(1) > 0,
+                "token_indices must have shape (N, num_tokens) with num_tokens > 0");
     const int64_t num_tokens = token_indices.size(1);
+    TORCH_CHECK(token_pos.dim() == 3 && token_pos.size(0) == N &&
+                token_pos.size(1) == num_tokens && token_pos.size(2) == 2,
+                "token_pos must have shape (N, num_tokens, 2)");
+    TORCH_CHECK(token_heading.dim() == 2 && token_heading.size(0) == N &&
+                token_heading.size(1) == num_tokens,
+                "token_heading must have shape (N, num_tokens)");
     TORCH_CHECK(step_idx >= 0 && step_idx < num_tokens, "step_idx out of range");
 
     std::shared_ptr<const MotionKdTree> trees[3] = {
@@ -2112,19 +2220,30 @@ BBX_NO_FMA void match_tokens_multi_type_step_update_cpu(
         get_motion_kd_by_handle(handle_ped, -1),
         get_motion_kd_by_handle(handle_cyc, -1),
     };
-    TORCH_CHECK(trees[0] && trees[1] && trees[2],
-                "match_tokens_multi_type_step_update_cpu requires prepared handles for veh/ped/cyc");
+    TORCH_CHECK(trees[0] && trees[1] && trees[2] &&
+                trees[0]->K > 0 && trees[1]->K > 0 && trees[2]->K > 0,
+                "match_tokens_multi_type_step_update_cpu requires non-empty prepared handles for veh/ped/cyc");
+    if (N == 0) return;
 
-    const float* curx_ptr = cur_x.data_ptr<float>();
-    const float* cury_ptr = cur_y.data_ptr<float>();
-    const float* cosc_ptr = cos_cur.data_ptr<float>();
-    const float* sinc_ptr = sin_cur.data_ptr<float>();
+    auto cur_x_c = cur_x.contiguous();
+    auto cur_y_c = cur_y.contiguous();
+    auto cos_cur_c = cos_cur.contiguous();
+    auto sin_cur_c = sin_cur.contiguous();
+    auto cos_c = cos_f32.contiguous();
+    auto sin_c = sin_f32.contiguous();
+    auto vp_c = valid_prev.contiguous();
+    auto at_c = agent_types.contiguous();
+
+    const float* curx_ptr = cur_x_c.data_ptr<float>();
+    const float* cury_ptr = cur_y_c.data_ptr<float>();
+    const float* cosc_ptr = cos_cur_c.data_ptr<float>();
+    const float* sinc_ptr = sin_cur_c.data_ptr<float>();
     float* ppos_ptr = prev_pos.data_ptr<float>();
     float* phead_ptr = prev_heading.data_ptr<float>();
-    const float* cos_ptr = cos_f32.data_ptr<float>();
-    const float* sin_ptr = sin_f32.data_ptr<float>();
-    const bool* vp_ptr = valid_prev.data_ptr<bool>();
-    const int64_t* at_ptr = agent_types.data_ptr<int64_t>();
+    const float* cos_ptr = cos_c.data_ptr<float>();
+    const float* sin_ptr = sin_c.data_ptr<float>();
+    const bool* vp_ptr = vp_c.data_ptr<bool>();
+    const int64_t* at_ptr = at_c.data_ptr<int64_t>();
     int64_t* tidx_ptr = token_indices.data_ptr<int64_t>();
     float* tpos_ptr = token_pos.data_ptr<float>();
     float* thead_ptr = token_heading.data_ptr<float>();
@@ -2539,13 +2658,30 @@ static void bbx_parallel_for_workers(int64_t n, int64_t num_workers, Fn&& fn) {
             if (!first_exc) first_exc = std::current_exception();
         }
     };
+    struct ThreadJoinGuard {
+        std::vector<std::thread>& threads;
+        std::atomic<int64_t>& next_idx;
+        int64_t n;
+        bool committed = false;
+        ~ThreadJoinGuard() {
+            if (!committed) {
+                next_idx.store(n, std::memory_order_relaxed);
+            }
+            for (auto& th : threads) {
+                if (th.joinable()) th.join();
+            }
+        }
+    };
     std::vector<std::thread> threads;
     threads.reserve(static_cast<size_t>(n_threads - 1));
-    for (int64_t t = 1; t < n_threads; ++t) {
-        threads.emplace_back(worker, t);
+    {
+        ThreadJoinGuard guard{threads, next_idx, n, false};
+        for (int64_t t = 1; t < n_threads; ++t) {
+            threads.emplace_back(worker, t);
+        }
+        guard.committed = true;
+        worker(0);
     }
-    worker(0);
-    for (auto& th : threads) th.join();
     if (first_exc) std::rethrow_exception(first_exc);
 }
 
@@ -3998,12 +4134,14 @@ BBX_NO_FMA static bool build_seg_bvh_from_polylines_indexed(
     for (int64_t pi = pl0; pi < pl1; ++pi) {
         const int64_t p = poly_order_p[pi];
         const int64_t L = len_p[p];
+        if (L < 2) continue;
+        const int64_t pt_off = pt_off_p[p];
+        if (pt_off < 0 || pt_off + L > num_pts) continue;
         if (L > max_len) max_len = L;
-        if (L >= 2) total_segs += (L - 1);
+        total_segs += (L - 1);
     }
     if (total_segs == 0) return false;
 
-    bvh.S = total_segs;
     bvh.nodes.clear();
     const size_t Su = static_cast<size_t>(total_segs);
     bvh.st_x.resize(Su); bvh.st_y.resize(Su);
@@ -4049,7 +4187,22 @@ BBX_NO_FMA static bool build_seg_bvh_from_polylines_indexed(
         seg_off += n_seg;
     }
 
-    for (int64_t s = 0; s < total_segs; ++s) {
+    if (seg_off == 0) {
+        bvh.S = 0;
+        return false;
+    }
+    bvh.S = seg_off;
+    if (seg_off < total_segs) {
+        const size_t actual_su = static_cast<size_t>(seg_off);
+        bvh.st_x.resize(actual_su); bvh.st_y.resize(actual_su);
+        bvh.ste_x.resize(actual_su); bvh.ste_y.resize(actual_su);
+        bvh.invd.resize(actual_su);
+        bvh.pidx.resize(actual_su); bvh.nidx.resize(actual_su);
+        bvh.pv.resize(actual_su); bvh.nv.resize(actual_su);
+        bvh.cb.resize(actual_su); bvh.ca.resize(actual_su);
+    }
+
+    for (int64_t s = 0; s < seg_off; ++s) {
         const int32_t pi = bvh.pidx[s];
         const int32_t ni = bvh.nidx[s];
         const float ex = bvh.ste_x[s];
@@ -4382,7 +4535,16 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor
         double cycle_tolerance,
         double offroad_threshold,
         int64_t num_workers) {
-    TORCH_CHECK(sim_x.device().is_cpu() && ref_x.device().is_cpu(), "wosac_map_batch_cpu expects CPU tensors");
+    TORCH_CHECK(sim_x.device().is_cpu() && sim_y.device().is_cpu() && sim_heading.device().is_cpu() &&
+                ref_x.device().is_cpu() && ref_y.device().is_cpu() && ref_heading.device().is_cpu() &&
+                ref_valid.device().is_cpu() && length.device().is_cpu() && width.device().is_cpu() &&
+                eval_indices.device().is_cpu() && eval_scen_order.device().is_cpu() &&
+                scen_ev_starts.device().is_cpu() && scen_ev_ends.device().is_cpu() &&
+                poly_x.device().is_cpu() && poly_y.device().is_cpu() &&
+                poly_lengths.device().is_cpu() && poly_pt_offsets.device().is_cpu() &&
+                poly_order.device().is_cpu() && scen_pl_starts.device().is_cpu() &&
+                scen_pl_ends.device().is_cpu(),
+                "wosac_map_batch_cpu expects CPU tensors");
     auto sx_c = sim_x.to(torch::kFloat32).contiguous();
     auto sy_c = sim_y.to(torch::kFloat32).contiguous();
     auto sh_c = sim_heading.to(torch::kFloat32).contiguous();
@@ -4404,19 +4566,68 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor
     auto spl_s_c = scen_pl_starts.to(torch::kInt64).contiguous();
     auto spl_e_c = scen_pl_ends.to(torch::kInt64).contiguous();
 
+    TORCH_CHECK(sx_c.dim() == 3 && sy_c.sizes() == sx_c.sizes() && sh_c.sizes() == sx_c.sizes(),
+                "sim_x, sim_y, sim_heading must be 3D tensors with identical shape (N, R, T)");
+    const int64_t N = sx_c.size(0);
     const int64_t R_sim_full = sx_c.size(1);
     const int64_t T = sx_c.size(2);
+    auto check_ref_shape = [&](const torch::Tensor& t, const char* name) {
+        const bool ok = (t.dim() == 3 && t.size(0) == N && t.size(1) == 1 && t.size(2) == T) ||
+                        (t.dim() == 2 && t.size(0) == N && t.size(1) == T);
+        TORCH_CHECK(ok, name, " must have shape (N, 1, T) or (N, T)");
+    };
+    check_ref_shape(rx_c, "ref_x");
+    check_ref_shape(ry_c, "ref_y");
+    check_ref_shape(rh_c, "ref_heading");
+    check_ref_shape(rv_c, "ref_valid");
+    TORCH_CHECK((len_c.dim() == 1 && len_c.size(0) == N) || (len_c.dim() == 2 && len_c.size(0) == N && len_c.size(1) == 1),
+                "length must have shape (N,) or (N, 1)");
+    TORCH_CHECK((wid_c.dim() == 1 && wid_c.size(0) == N) || (wid_c.dim() == 2 && wid_c.size(0) == N && wid_c.size(1) == 1),
+                "width must have shape (N,) or (N, 1)");
+    TORCH_CHECK(ev_idx_c.dim() == 1, "eval_indices must be 1D");
     const int64_t E = ev_idx_c.size(0);
+    TORCH_CHECK(ev_ord_c.dim() == 1 && ev_ord_c.size(0) == E, "eval_scen_order must have shape (E,)");
+    TORCH_CHECK(sev_s_c.dim() == 1 && sev_e_c.dim() == 1 && sev_s_c.size(0) == sev_e_c.size(0),
+                "scen_ev_starts and scen_ev_ends must be 1D with equal length");
     const int64_t S = sev_s_c.size(0);
+    TORCH_CHECK(spl_s_c.dim() == 1 && spl_e_c.dim() == 1 && spl_s_c.size(0) == S && spl_e_c.size(0) == S,
+                "scen_pl_starts and scen_pl_ends must have shape (S,)");
+    TORCH_CHECK(px_c.dim() == 1 && py_c.dim() == 1 && px_c.size(0) == py_c.size(0),
+                "poly_x and poly_y must be 1D with equal length");
+    TORCH_CHECK(pl_len_c.dim() == 1 && pl_off_c.dim() == 1 && pl_ord_c.dim() == 1 &&
+                pl_len_c.size(0) == pl_off_c.size(0) && pl_len_c.size(0) == pl_ord_c.size(0),
+                "poly_lengths, poly_pt_offsets, poly_order must be 1D with equal length");
+    const int64_t num_polys = pl_len_c.size(0);
     TORCH_CHECK(R_sim_use >= 1 && R_sim_use <= R_sim_full, "Invalid R_sim_use");
+
+    const int64_t* ev_idx_p = ev_idx_c.data_ptr<int64_t>();
+    const int64_t* ev_ord_p = ev_ord_c.data_ptr<int64_t>();
+    const int64_t* sev_s_p = sev_s_c.data_ptr<int64_t>();
+    const int64_t* sev_e_p = sev_e_c.data_ptr<int64_t>();
+    const int64_t* pl_ord_p = pl_ord_c.data_ptr<int64_t>();
+    const int64_t* spl_s_p = spl_s_c.data_ptr<int64_t>();
+    const int64_t* spl_e_p = spl_e_c.data_ptr<int64_t>();
+    for (int64_t e = 0; e < E; ++e) {
+        TORCH_CHECK(ev_idx_p[e] >= 0 && ev_idx_p[e] < N, "eval_indices out of bounds");
+        TORCH_CHECK(ev_ord_p[e] >= 0 && ev_ord_p[e] < E, "eval_scen_order out of bounds");
+    }
+    for (int64_t s = 0; s < S; ++s) {
+        TORCH_CHECK(sev_s_p[s] >= 0 && sev_s_p[s] <= sev_e_p[s] && sev_e_p[s] <= E,
+                    "scen_ev_starts/ends out of bounds");
+        TORCH_CHECK(spl_s_p[s] >= 0 && spl_s_p[s] <= spl_e_p[s] && spl_e_p[s] <= num_polys,
+                    "scen_pl_starts/ends out of bounds");
+    }
+    for (int64_t pi = 0; pi < num_polys; ++pi) {
+        TORCH_CHECK(pl_ord_p[pi] >= 0 && pl_ord_p[pi] < num_polys, "poly_order out of bounds");
+    }
 
     auto fopts = torch::TensorOptions().dtype(torch::kFloat32);
     auto bopts = torch::TensorOptions().dtype(torch::kBool);
-    auto sim_dist = torch::empty({E, R_sim_use, T}, fopts);
+    auto sim_dist = torch::full({E, R_sim_use, T}, 1e10f, fopts);
     auto sim_off = torch::zeros({E, R_sim_use}, bopts);
-    auto ref_dist = torch::empty({E, 1, T}, fopts);
+    auto ref_dist = torch::full({E, 1, T}, -1e10f, fopts);
     auto ref_off = torch::zeros({E, 1}, bopts);
-    if (E == 0 || S == 0 || T == 0) {
+    if (E == 0 || T == 0) {
         return {sim_dist, sim_off, ref_dist, ref_off};
     }
 
@@ -4429,18 +4640,11 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor
     const bool* rv_p = rv_c.data_ptr<bool>();
     const float* len_p = len_c.data_ptr<float>();
     const float* wid_p = wid_c.data_ptr<float>();
-    const int64_t* ev_idx_p = ev_idx_c.data_ptr<int64_t>();
-    const int64_t* ev_ord_p = ev_ord_c.data_ptr<int64_t>();
-    const int64_t* sev_s_p = sev_s_c.data_ptr<int64_t>();
-    const int64_t* sev_e_p = sev_e_c.data_ptr<int64_t>();
     const float* px_p = px_c.data_ptr<float>();
     const float* py_p = py_c.data_ptr<float>();
     const int64_t num_pts = px_c.size(0);
     const int64_t* pl_len_p = pl_len_c.data_ptr<int64_t>();
     const int64_t* pl_off_p = pl_off_c.data_ptr<int64_t>();
-    const int64_t* pl_ord_p = pl_ord_c.data_ptr<int64_t>();
-    const int64_t* spl_s_p = spl_s_c.data_ptr<int64_t>();
-    const int64_t* spl_e_p = spl_e_c.data_ptr<int64_t>();
 
     float* sd_p = sim_dist.data_ptr<float>();
     bool* so_p = sim_off.data_ptr<bool>();
@@ -4448,6 +4652,29 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor
     bool* ro_p = ref_off.data_ptr<bool>();
 
     const float off_thr = static_cast<float>(offroad_threshold);
+    if (S == 0) {
+        for (int64_t e = 0; e < E; ++e) {
+            const int64_t orig_n = ev_idx_p[e];
+            const bool* rv_row = rv_p + orig_n * T;
+            bool any_valid = false;
+            for (int64_t t = 0; t < T; ++t) {
+                if (rv_row[t]) { any_valid = true; break; }
+            }
+            const bool off_sim = any_valid && (1e10f > off_thr);
+            for (int64_t r = 0; r < R_sim_use; ++r) {
+                so_p[e * R_sim_use + r] = off_sim;
+            }
+            float* rdst = rd_p + e * T;
+            bool off_ref = false;
+            for (int64_t t = 0; t < T; ++t) {
+                const float v = rv_row[t] ? 1e10f : -1e10f;
+                rdst[t] = v;
+                if (rv_row[t] && v > off_thr) off_ref = true;
+            }
+            ro_p[e] = off_ref;
+        }
+        return {sim_dist, sim_off, ref_dist, ref_off};
+    }
     const bool use_avx2 = bbx_cpu_has_avx2();
 
     // LPT order: heaviest scenarios (eval_agents * poly_count) first to minimize tail latency
@@ -5781,7 +6008,11 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
         double corner_rounding_factor,
         double seconds_per_step,
         int64_t num_workers) {
-    TORCH_CHECK(center_x.device().is_cpu() && center_y.device().is_cpu() && heading.device().is_cpu(),
+    TORCH_CHECK(center_x.device().is_cpu() && center_y.device().is_cpu() && heading.device().is_cpu() &&
+                valid.device().is_cpu() && length.device().is_cpu() && width.device().is_cpu() &&
+                agent_order.device().is_cpu() && scen_ag_starts.device().is_cpu() &&
+                scen_ag_ends.device().is_cpu() && eval_to_result.device().is_cpu() &&
+                ref_valid.device().is_cpu(),
                 "wosac_interaction_batch_cpu expects CPU tensors");
     auto cx_c = center_x.to(torch::kFloat32).contiguous();
     auto cy_c = center_y.to(torch::kFloat32).contiguous();
@@ -5796,10 +6027,46 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
     auto ev2res_c = eval_to_result.to(torch::kInt64).contiguous();
     auto rv_c = ref_valid.to(torch::kBool).contiguous();
 
+    TORCH_CHECK(cx_c.dim() == 3 && cy_c.sizes() == cx_c.sizes() && h_c.sizes() == cx_c.sizes(),
+                "center_x, center_y, heading must be 3D tensors with identical shape (N, R, T)");
+    const int64_t N = cx_c.size(0);
     const int64_t R_full = cx_c.size(1);
     const int64_t T = cx_c.size(2);
+    if (has_valid) {
+        TORCH_CHECK(v_c.sizes() == cx_c.sizes(), "valid must have shape (N, R, T) when non-empty");
+    }
+    TORCH_CHECK((len_c.dim() == 1 && len_c.size(0) == N) || (len_c.dim() == 2 && len_c.size(0) == N && len_c.size(1) == 1),
+                "length must have shape (N,) or (N, 1)");
+    TORCH_CHECK((wid_c.dim() == 1 && wid_c.size(0) == N) || (wid_c.dim() == 2 && wid_c.size(0) == N && wid_c.size(1) == 1),
+                "width must have shape (N,) or (N, 1)");
+    TORCH_CHECK(ag_ord_c.dim() == 1, "agent_order must be 1D");
+    const int64_t M_ag = ag_ord_c.size(0);
+    TORCH_CHECK(sag_s_c.dim() == 1 && sag_e_c.dim() == 1 && sag_s_c.size(0) == sag_e_c.size(0),
+                "scen_ag_starts and scen_ag_ends must be 1D with equal length");
     const int64_t S = sag_s_c.size(0);
+    TORCH_CHECK(ev2res_c.dim() == 1 && ev2res_c.size(0) == N, "eval_to_result must have shape (N,)");
+    const bool rv_ok = (rv_c.dim() == 3 && rv_c.size(0) == N && rv_c.size(1) == 1 && rv_c.size(2) == T) ||
+                       (rv_c.dim() == 2 && rv_c.size(0) == N && rv_c.size(1) == T);
+    TORCH_CHECK(rv_ok, "ref_valid must have shape (N, 1, T) or (N, T)");
+    TORCH_CHECK(E >= 0, "E must be non-negative");
     TORCH_CHECK(R_use >= 1 && R_use <= R_full, "Invalid R_use");
+    TORCH_CHECK(seconds_per_step > 0.0, "seconds_per_step must be positive");
+
+    const int64_t* ag_ord_p = ag_ord_c.data_ptr<int64_t>();
+    const int64_t* sag_s_p = sag_s_c.data_ptr<int64_t>();
+    const int64_t* sag_e_p = sag_e_c.data_ptr<int64_t>();
+    const int64_t* ev2res_p = ev2res_c.data_ptr<int64_t>();
+    for (int64_t i = 0; i < M_ag; ++i) {
+        TORCH_CHECK(ag_ord_p[i] >= 0 && ag_ord_p[i] < N, "agent_order out of bounds");
+    }
+    for (int64_t s = 0; s < S; ++s) {
+        TORCH_CHECK(sag_s_p[s] >= 0 && sag_s_p[s] <= sag_e_p[s] && sag_e_p[s] <= M_ag,
+                    "scen_ag_starts/ends out of bounds");
+    }
+    for (int64_t n = 0; n < N; ++n) {
+        TORCH_CHECK(ev2res_p[n] == -1 || (ev2res_p[n] >= 0 && ev2res_p[n] < E),
+                    "eval_to_result entry out of bounds");
+    }
 
     constexpr float kLargeDist = 1e10f;
     constexpr float kMaxTTC = 5.0f;
@@ -5819,10 +6086,6 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
     const bool* v_p = has_valid ? v_c.data_ptr<bool>() : nullptr;
     const float* len_p = len_c.data_ptr<float>();
     const float* wid_p = wid_c.data_ptr<float>();
-    const int64_t* ag_ord_p = ag_ord_c.data_ptr<int64_t>();
-    const int64_t* sag_s_p = sag_s_c.data_ptr<int64_t>();
-    const int64_t* sag_e_p = sag_e_c.data_ptr<int64_t>();
-    const int64_t* ev2res_p = ev2res_c.data_ptr<int64_t>();
     const bool* rv_p = rv_c.data_ptr<bool>();
 
     float* dist_p = dist_out.data_ptr<float>();
@@ -6476,7 +6739,9 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor> wosac_displacement_error_mt_
         torch::Tensor eval_indices,
         int64_t R_use,
         int64_t num_workers) {
-    TORCH_CHECK(sim_x.device().is_cpu() && ref_x.device().is_cpu(),
+    TORCH_CHECK(sim_x.device().is_cpu() && sim_y.device().is_cpu() &&
+                ref_x.device().is_cpu() && ref_y.device().is_cpu() &&
+                ref_valid.device().is_cpu() && eval_indices.device().is_cpu(),
                 "wosac_displacement_error_mt_cpu expects CPU tensors");
     auto sx_c = sim_x.to(torch::kFloat32).contiguous();
     auto sy_c = sim_y.to(torch::kFloat32).contiguous();
@@ -6485,10 +6750,26 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor> wosac_displacement_error_mt_
     auto rv_c = ref_valid.to(torch::kBool).contiguous();
     auto ev_c = eval_indices.to(torch::kInt64).contiguous();
 
+    TORCH_CHECK(sx_c.dim() == 3 && sy_c.sizes() == sx_c.sizes(),
+                "sim_x and sim_y must be 3D tensors with identical shape (N, R, T)");
+    const int64_t N = sx_c.size(0);
     const int64_t R_full = sx_c.size(1);
     const int64_t T = sx_c.size(2);
+    auto check_ref_shape = [&](const torch::Tensor& t, const char* name) {
+        const bool ok = (t.dim() == 3 && t.size(0) == N && t.size(1) == 1 && t.size(2) == T) ||
+                        (t.dim() == 2 && t.size(0) == N && t.size(1) == T);
+        TORCH_CHECK(ok, name, " must have shape (N, 1, T) or (N, T)");
+    };
+    check_ref_shape(rx_c, "ref_x");
+    check_ref_shape(ry_c, "ref_y");
+    check_ref_shape(rv_c, "ref_valid");
+    TORCH_CHECK(ev_c.dim() == 1, "eval_indices must be 1D");
     const int64_t E = ev_c.size(0);
     TORCH_CHECK(R_use >= 1 && R_use <= R_full, "Invalid R_use");
+    const int64_t* ev_p = ev_c.data_ptr<int64_t>();
+    for (int64_t e = 0; e < E; ++e) {
+        TORCH_CHECK(ev_p[e] >= 0 && ev_p[e] < N, "eval_indices out of bounds");
+    }
 
     auto opts = torch::TensorOptions().dtype(torch::kFloat64);
     auto ade_out = torch::empty({E}, opts);
@@ -6500,7 +6781,6 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor> wosac_displacement_error_mt_
     const float* rx_p = rx_c.data_ptr<float>();
     const float* ry_p = ry_c.data_ptr<float>();
     const bool* rv_p = rv_c.data_ptr<bool>();
-    const int64_t* ev_p = ev_c.data_ptr<int64_t>();
     double* ade_p = ade_out.data_ptr<double>();
     double* min_p = min_ade_out.data_ptr<double>();
 

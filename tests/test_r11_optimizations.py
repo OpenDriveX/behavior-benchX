@@ -9,6 +9,7 @@ import functools
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 import pufferlib._C  # noqa: F401
@@ -139,13 +140,13 @@ def test_r11_wosac_batch_cpu_ops_bit_exact_and_edge_cases():
 
     is_veh_1d = np.array([(i % 4) != 3 for i in range(N)], dtype=bool)
     is_veh_2d = is_veh_1d[:, None]
-    agent_state_1d = {
+    gt_1d = {**gt, "is_vehicle": is_veh_1d}
+    gt_2d = {**gt, "is_vehicle": is_veh_2d}
+    agent_state = {
         "scenario_id": scen_ids,
         "length": np.full(N, 4.6, dtype=np.float32),
         "width": np.full(N, 1.9, dtype=np.float32),
-        "is_vehicle": is_veh_1d,
     }
-    agent_state_2d = {**agent_state_1d, "is_vehicle": is_veh_2d}
 
     # Road edge polylines for scenarios 0, 1, 3 (scenario 2 intentionally empty!)
     re_x, re_y, re_len, re_sid = [], [], [], []
@@ -169,8 +170,8 @@ def test_r11_wosac_batch_cpu_ops_bit_exact_and_edge_cases():
     ttc_single = torch.ops.pufferlib.wosac_time_to_collision_cpu(
         torch.from_numpy(sim_stoch["x"][m0]),
         torch.from_numpy(sim_stoch["y"][m0]),
-        torch.from_numpy(np.broadcast_to(agent_state_1d["length"][m0][:, None, None], (n0, R, 1)).copy()),
-        torch.from_numpy(np.broadcast_to(agent_state_1d["width"][m0][:, None, None], (n0, R, 1)).copy()),
+        torch.from_numpy(np.broadcast_to(agent_state["length"][m0][:, None, None], (n0, R, 1)).copy()),
+        torch.from_numpy(np.broadcast_to(agent_state["width"][m0][:, None, None], (n0, R, 1)).copy()),
         torch.from_numpy(sim_stoch["heading"][m0]),
         torch.from_numpy(np.broadcast_to(valid[m0], (n0, R, T)).copy()),
         torch.arange(n0, dtype=torch.int64),
@@ -185,22 +186,30 @@ def test_r11_wosac_batch_cpu_ops_bit_exact_and_edge_cases():
     ev4 = WOSACEvaluator({"eval": {"wosac_init_steps": 5, "wosac_num_rollouts": R, "num_workers": 4}, "train": {"device": "cpu"}})
 
     for mode_name, sim_in in (("det", sim_det), ("stoch", sim_stoch)):
-        df1_1d = ev1.compute_metrics(gt, sim_in, agent_state_1d, road_edges, aggregate_results=False)
-        df4_1d = ev4.compute_metrics(gt, sim_in, agent_state_1d, road_edges, aggregate_results=False)
-        df4_2d = ev4.compute_metrics(gt, sim_in, agent_state_2d, road_edges, aggregate_results=False)
+        df1_1d = ev1.compute_metrics(gt_1d, sim_in, agent_state, road_edges, aggregate_results=False)
+        df4_1d = ev4.compute_metrics(gt_1d, sim_in, agent_state, road_edges, aggregate_results=False)
+        df4_2d = ev4.compute_metrics(gt_2d, sim_in, agent_state, road_edges, aggregate_results=False)
+        df_ref = ev1._compute_metrics_scene_df(gt_1d, sim_in, agent_state, road_edges)
         assert ev1.resolved_num_workers == 1
         assert ev4.resolved_num_workers == 4
-        assert list(df1_1d.columns) == list(df4_1d.columns) == list(df4_2d.columns)
-        assert list(df1_1d.index) == list(df4_1d.index) == list(df4_2d.index)
+        # M2: scenario 3 has all is_vehicle=False while scenario 0 has vehicles, proving is_vehicle was genuinely read
+        assert np.isnan(df1_1d.loc[3, "likelihood_time_to_collision"])
+        assert not np.isnan(df1_1d.loc[0, "likelihood_time_to_collision"])
+        assert list(df1_1d.columns) == list(df4_1d.columns) == list(df4_2d.columns) == list(df_ref.columns)
+        assert list(df1_1d.index) == list(df4_1d.index) == list(df4_2d.index) == list(df_ref.index)
         for col in df1_1d.columns:
             a = df1_1d[col].to_numpy(dtype=np.float64)
             b = df4_1d[col].to_numpy(dtype=np.float64)
             c = df4_2d[col].to_numpy(dtype=np.float64)
+            d = df_ref[col].to_numpy(dtype=np.float64)
             assert np.array_equal(np.isnan(a), np.isnan(b)), f"{mode_name} NaN mismatch 1w vs 4w in {col}"
             assert np.array_equal(np.isnan(a), np.isnan(c)), f"{mode_name} NaN mismatch 1D vs 2D in {col}"
+            assert np.array_equal(np.isnan(a), np.isnan(d)), f"{mode_name} NaN mismatch fast vs baseline in {col}"
             fin = ~np.isnan(a)
             assert np.array_equal(a[fin], b[fin]), f"{mode_name} 1w vs 4w diff in {col}"
             assert np.array_equal(a[fin], c[fin]), f"{mode_name} 1D vs 2D diff in {col}"
+            tol = 1e-6 if col in ("ade", "min_ade") else 1e-12
+            assert np.allclose(a[fin], d[fin], atol=tol, rtol=tol), f"{mode_name} fast vs baseline diff in {col}"
 
     after_sems = {p.name for p in shm_dir.glob("sem.mp-*")} if shm_dir.is_dir() else set()
     assert after_sems - before_sems == set(), f"Leaked semaphores: {after_sems - before_sems}"
@@ -439,3 +448,485 @@ def test_r11_evaluator_threadpool_idm_pdm_exact_parity(tmp_path: Path, monkeypat
 
     after_sems = {p.name for p in shm_dir.glob("sem.mp-*")} if shm_dir.is_dir() else set()
     assert after_sems - before_sems == set(), f"Leaked semaphores: {after_sems - before_sems}"
+
+
+def test_r11_b1_wosac_cycle_tolerance_open_polyline_parity():
+    """B1: Open 5-point road-edge polyline with 0.8m gap (in [1e-3, 1.0)) must stay non-cyclic (num_offroad == 0.0)."""
+    from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator
+    from pufferlib.ocean.benchmark.map_metric_features import (
+        compute_distance_to_road_edge_precomputed,
+        prepare_road_edge_segments,
+    )
+
+    T, R = 12, 2
+    # Open 5-point CCW polyline with start-to-end gap = 0.8m (in [1e-3, 1.0))
+    px = np.array([0.0, 10.0, 10.0, 0.0, 0.0], dtype=np.float32)
+    py = np.array([0.0, 0.0, 10.0, 10.0, 0.8], dtype=np.float32)
+    plen = np.array([5], dtype=np.int32)
+
+    # Small box near P0=(0,0) with rel_t < 0 and y > 0:
+    # non-cyclic (tol=1e-3) -> signed distance < 0 (on-road); cyclic (tol=1.0) -> signed distance > 0 (off-road)!
+    cx = np.full((1, 1, T), -0.5, dtype=np.float32)
+    cy = np.full((1, 1, T), 0.3, dtype=np.float32)
+    ch = np.zeros((1, 1, T), dtype=np.float32)
+    val = np.ones((1, 1, T), dtype=bool)
+    length = np.array([0.2], dtype=np.float32)
+    width = np.array([0.2], dtype=np.float32)
+
+    segs_ref = prepare_road_edge_segments(
+        torch.from_numpy(px), torch.from_numpy(py), torch.from_numpy(plen), cycle_tolerance=1e-3
+    )
+    d_ref = compute_distance_to_road_edge_precomputed(
+        torch.from_numpy(cx),
+        torch.from_numpy(cy),
+        torch.from_numpy(length),
+        torch.from_numpy(width),
+        torch.from_numpy(ch),
+        torch.from_numpy(val),
+        segs_ref,
+    )
+    assert float(d_ref.max().item()) < 0.0
+
+    # Confirm the bug case (tol=1.0) flips offroad to True, proving this geometry strictly distinguishes 1e-3 vs 1.0
+    _, sim_off_bad, _, _ = torch.ops.pufferlib.wosac_map_batch_cpu(
+        torch.from_numpy(np.broadcast_to(cx, (1, R, T)).copy()),
+        torch.from_numpy(np.broadcast_to(cy, (1, R, T)).copy()),
+        torch.from_numpy(np.broadcast_to(ch, (1, R, T)).copy()),
+        torch.from_numpy(cx),
+        torch.from_numpy(cy),
+        torch.from_numpy(ch),
+        torch.from_numpy(val),
+        torch.from_numpy(length),
+        torch.from_numpy(width),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int64),
+        torch.from_numpy(px),
+        torch.from_numpy(py),
+        torch.from_numpy(plen.astype(np.int64)),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int64),
+        1,
+        1.0,
+        0.0,
+        1,
+    )
+    assert bool(sim_off_bad.any().item()) is True
+
+    gt = {
+        "x": cx,
+        "y": cy,
+        "z": np.zeros((1, 1, T), dtype=np.float32),
+        "heading": ch,
+        "id": np.array([[1]], dtype=np.int32),
+        "scenario_id": np.array([[0]], dtype=np.int64),
+        "valid": val,
+    }
+    sim = {
+        "x": np.broadcast_to(cx, (1, R, T)).copy(),
+        "y": np.broadcast_to(cy, (1, R, T)).copy(),
+        "z": np.zeros((1, R, T), dtype=np.float32),
+        "heading": np.broadcast_to(ch, (1, R, T)).copy(),
+        "id": np.ones((1, R, T), dtype=np.int32),
+    }
+    agent_state = {"scenario_id": np.array([0], dtype=np.int64), "length": length, "width": width}
+    road_edges = {"x": px, "y": py, "lengths": plen, "scenario_id": np.array([0], dtype=np.int64)}
+
+    ev = WOSACEvaluator({"eval": {"wosac_init_steps": 2, "wosac_num_rollouts": R, "num_workers": 2}, "train": {"device": "cpu"}})
+    df_fast = ev.compute_metrics(gt, sim, agent_state, road_edges, aggregate_results=False)
+    df_base = ev._compute_metrics_scene_df(gt, sim, agent_state, road_edges)
+    assert float(df_fast["num_offroad_sim"].iloc[0]) == 0.0
+    assert float(df_fast["num_offroad_ref"].iloc[0]) == 0.0
+    assert np.isclose(
+        float(df_fast["likelihood_offroad_indication"].iloc[0]),
+        float(df_base["likelihood_offroad_indication"].iloc[0]),
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    assert np.isclose(
+        float(df_fast["likelihood_distance_to_road_edge"].iloc[0]),
+        float(df_base["likelihood_distance_to_road_edge"].iloc[0]),
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    # Direct batch call with 1e-3 gives 0 offroad matching map_metric_features
+    sim_d, sim_off, ref_d, ref_off = torch.ops.pufferlib.wosac_map_batch_cpu(
+        torch.from_numpy(sim["x"]),
+        torch.from_numpy(sim["y"]),
+        torch.from_numpy(sim["heading"]),
+        torch.from_numpy(cx),
+        torch.from_numpy(cy),
+        torch.from_numpy(ch),
+        torch.from_numpy(val),
+        torch.from_numpy(length),
+        torch.from_numpy(width),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int64),
+        torch.from_numpy(px),
+        torch.from_numpy(py),
+        torch.from_numpy(plen.astype(np.int64)),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int64),
+        1,
+        1e-3,
+        0.0,
+        1,
+    )
+    assert bool(sim_off.any().item()) is False
+    assert bool(ref_off.any().item()) is False
+    assert torch.allclose(sim_d, d_ref, atol=1e-6)
+    assert torch.allclose(ref_d, d_ref, atol=1e-6)
+
+
+def test_r11_b2_map_kd_nan_inf_no_cross_chunk_leakage():
+    """B2: NaN/Inf queries after non-zero prev_k must match NumPy np.argmin with zero cross-chunk leakage."""
+    import pufferlib.prediction.map_tokenizer as mp_mod
+
+    mcb = mp_mod.load_map_codebook()
+    sf = mcb["_sample_flat_f64_t"]
+    ssq = mcb["_sample_sq_f64_t"]
+    handle = int(mcb["_map_cb_handle"])
+    sf_np = sf.numpy()
+    ssq_np = ssq.numpy()
+
+    # Construct chunks where finite chunks resolve to a non-zero token index, followed by NaN / +Inf / -Inf
+    finite_chunk = np.array([[0.0, 0.0, 0.0], [2.5, 0.6, 0.2], [5.0, 1.5, 0.3]], dtype=np.float32)
+    chunks = np.stack([
+        finite_chunk,
+        np.array([[0.0, 0.0, 0.0], [np.nan, 1.0, 0.0], [2.0, 1.0, 0.0]], dtype=np.float32),
+        finite_chunk,
+        np.array([[0.0, 0.0, 0.0], [np.inf, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=np.float32),
+        finite_chunk,
+        np.array([[0.0, 0.0, 0.0], [-np.inf, 1.0, 0.0], [2.0, 1.0, 0.0]], dtype=np.float32),
+    ], axis=0)
+    cos = np.array([1.0, 1.0, 0.8, 0.6, 0.8, 0.6], dtype=np.float32)
+    sin = np.array([0.0, 0.0, 0.6, 0.8, 0.6, 0.8], dtype=np.float32)
+
+    dx = chunks[:, :, 0] - chunks[:, 0:1, 0]
+    dy = chunks[:, :, 1] - chunks[:, 0:1, 1]
+    traj_f64 = np.empty((chunks.shape[0], 6), dtype=np.float64)
+    traj_f64[:, 0::2] = (dx * cos[:, None] + dy * sin[:, None]).astype(np.float64)
+    traj_f64[:, 1::2] = (-dx * sin[:, None] + dy * cos[:, None]).astype(np.float64)
+
+    with np.errstate(invalid="ignore", over="ignore"):
+        scores = ssq_np[None, :] - 2.0 * (traj_f64 @ sf_np.T)
+    expected = np.argmin(scores, axis=1).astype(np.int64)
+    assert expected[0] > 0 and expected[2] > 0 and expected[4] > 0
+    assert expected[1] == 0  # NaN chunk must return 0, not prev_k!
+
+    out_local = torch.ops.pufferlib.match_map_tokens_local_cpu(
+        torch.from_numpy(chunks), torch.from_numpy(cos), torch.from_numpy(sin), sf, ssq, handle
+    ).numpy()
+    out_4d = torch.ops.pufferlib.match_map_tokens_cpu(torch.from_numpy(traj_f64), sf, ssq).numpy()
+
+    # Also force 6D scalar path (t0 != 0 on finite rows, and non-zero t0 on NaN/Inf rows)
+    traj_6d = traj_f64.copy()
+    traj_6d[:, 0] = 1e-12
+    with np.errstate(invalid="ignore", over="ignore"):
+        scores_6d = ssq_np[None, :] - 2.0 * (traj_6d @ sf_np.T)
+    expected_6d = np.argmin(scores_6d, axis=1).astype(np.int64)
+    out_scalar = torch.ops.pufferlib.match_map_tokens_cpu(torch.from_numpy(traj_6d), sf, ssq).numpy()
+
+    assert np.array_equal(out_local, expected)
+    assert np.array_equal(out_4d, expected)
+    assert np.array_equal(out_scalar, expected_6d)
+
+
+def test_r11_b3_cpp_op_input_validation():
+    """B3: Invalid shapes, dtypes, empty codebooks, non-contiguous/expanded outputs raise clean RuntimeError."""
+    import pufferlib.prediction.map_tokenizer as mp_mod
+    import pufferlib.prediction.trajectory_tokenizer as mt_mod
+
+    mcb = mp_mod.load_map_codebook()
+    sf = mcb["_sample_flat_f64_t"]
+    ssq = mcb["_sample_sq_f64_t"]
+    handle = int(mcb["_map_cb_handle"])
+    chunks = torch.zeros((4, 3, 2), dtype=torch.float32)
+    cos = torch.ones((4,), dtype=torch.float32)
+    sin = torch.zeros((4,), dtype=torch.float32)
+
+    # Empty codebook K == 0
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.match_map_tokens_local_cpu(
+            chunks, cos, sin, torch.empty((0, 6), dtype=torch.float64), torch.empty((0,), dtype=torch.float64), -1
+        )
+    # Short cos / sin
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.match_map_tokens_local_cpu(chunks, cos[:2], sin, sf, ssq, handle)
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.match_map_tokens_local_cpu(chunks, cos, sin[:3], sf, ssq, handle)
+    # Wrong dtype / wrong sf shape
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.match_map_tokens_local_cpu(chunks.double(), cos, sin, sf, ssq, handle)
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.match_map_tokens_local_cpu(chunks, cos, sin, sf[:, :5].contiguous(), ssq, handle)
+
+    # match_tokens_multi_type_step_update_cpu validation
+    cb_data = mt_mod.load_motion_codebook()
+    cb_map = cb_data.get("_ro_token", cb_data["token"])
+    h_veh = mt_mod._get_codebook_blas_views(cb_map["veh"])[5]
+    h_ped = mt_mod._get_codebook_blas_views(cb_map["ped"])[5]
+    h_cyc = mt_mod._get_codebook_blas_views(cb_map["cyc"])[5]
+
+    N, T_tok = 6, 4
+    pos_buf = torch.randn((N, 2), dtype=torch.float32)
+    ang = torch.randn((N,), dtype=torch.float32)
+    cos_cur = torch.cos(ang)
+    sin_cur = torch.sin(ang)
+    cos_f32 = torch.ones((N,), dtype=torch.float32)
+    sin_f32 = torch.zeros((N,), dtype=torch.float32)
+    vp = torch.ones((N,), dtype=torch.bool)
+    at = torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.int64)
+
+    # Non-contiguous read-only slices (pos_buf[:, 0], pos_buf[:, 1]) must work cleanly and match contiguous call
+    pp1, ph1 = torch.zeros((N, 2), dtype=torch.float32), torch.zeros((N,), dtype=torch.float32)
+    ti1, tp1, th1 = (
+        torch.zeros((N, T_tok), dtype=torch.int64),
+        torch.zeros((N, T_tok, 2), dtype=torch.float32),
+        torch.zeros((N, T_tok), dtype=torch.float32),
+    )
+    torch.ops.pufferlib.match_tokens_multi_type_step_update_cpu(
+        pos_buf[:, 0].contiguous(), pos_buf[:, 1].contiguous(),
+        cos_cur, sin_cur, pp1, ph1, cos_f32, sin_f32, vp, at, h_veh, h_ped, h_cyc, ti1, tp1, th1, 0
+    )
+    pp2, ph2 = torch.zeros((N, 2), dtype=torch.float32), torch.zeros((N,), dtype=torch.float32)
+    ti2, tp2, th2 = (
+        torch.zeros((N, T_tok), dtype=torch.int64),
+        torch.zeros((N, T_tok, 2), dtype=torch.float32),
+        torch.zeros((N, T_tok), dtype=torch.float32),
+    )
+    assert not pos_buf[:, 0].is_contiguous()
+    torch.ops.pufferlib.match_tokens_multi_type_step_update_cpu(
+        pos_buf[:, 0], pos_buf[:, 1],
+        cos_cur, sin_cur, pp2, ph2, cos_f32, sin_f32, vp, at, h_veh, h_ped, h_cyc, ti2, tp2, th2, 0
+    )
+    assert torch.equal(ti1, ti2)
+    assert torch.equal(tp1, tp2)
+    assert torch.equal(th1, th2)
+    assert torch.equal(pp1, pp2)
+    assert torch.equal(ph1, ph2)
+
+    # Non-contiguous in-place output slice -> RuntimeError
+    non_contig_ph = torch.zeros((N, 2), dtype=torch.float32)[:, 0]
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.match_tokens_multi_type_step_update_cpu(
+            pos_buf[:, 0], pos_buf[:, 1],
+            cos_cur, sin_cur, pp2, non_contig_ph, cos_f32, sin_f32, vp, at, h_veh, h_ped, h_cyc, ti2, tp2, th2, 0
+        )
+    # .expand(...) broadcasted in-place output -> RuntimeError
+    expanded_pp = torch.zeros((1, 2), dtype=torch.float32).expand(N, 2)
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.match_tokens_multi_type_step_update_cpu(
+            pos_buf[:, 0], pos_buf[:, 1],
+            cos_cur, sin_cur, expanded_pp, ph2, cos_f32, sin_f32, vp, at, h_veh, h_ped, h_cyc, ti2, tp2, th2, 0
+        )
+    expanded_ti = torch.zeros((1, T_tok), dtype=torch.int64).expand(N, T_tok)
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.match_tokens_multi_type_step_update_cpu(
+            pos_buf[:, 0], pos_buf[:, 1],
+            cos_cur, sin_cur, pp2, ph2, cos_f32, sin_f32, vp, at, h_veh, h_ped, h_cyc, expanded_ti, tp2, th2, 0
+        )
+    # Wrong dtype / invalid handle -> RuntimeError
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.match_tokens_multi_type_step_update_cpu(
+            pos_buf[:, 0].double(), pos_buf[:, 1],
+            cos_cur, sin_cur, pp2, ph2, cos_f32, sin_f32, vp, at, h_veh, h_ped, h_cyc, ti2, tp2, th2, 0
+        )
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.match_tokens_multi_type_step_update_cpu(
+            pos_buf[:, 0], pos_buf[:, 1],
+            cos_cur, sin_cur, pp2, ph2, cos_f32, sin_f32, vp, at, -1, h_ped, h_cyc, ti2, tp2, th2, 0
+        )
+
+
+def test_r11_m1_eval_realism_goal_behavior_determinism():
+    """M1: goal_behavior=1 (GOAL_GENERATE_NEW) is deterministic, goal_behavior=5 (GOAL_SAMPLE_LANE_AHEAD) is stochastic."""
+    import inspect
+    from pufferlib.ocean.benchmark import eval_realism
+
+    src = inspect.getsource(eval_realism)
+    assert 'getattr(env, "goal_behavior", 0) != 5' in src
+    assert 'getattr(env, "goal_behavior", 0) != 1' not in src
+
+
+def test_r11_m4_wosac_batch_validation_and_edge_cases():
+    """M4: OOB polyline skipping keeps bvh.S exact; S==0&&E>0 initializes cleanly; invalid args raise RuntimeError."""
+    N, R, T, E = 2, 2, 4, 2
+    sx = torch.zeros((N, R, T), dtype=torch.float32)
+    sy = torch.ones((N, R, T), dtype=torch.float32)
+    sh = torch.zeros((N, R, T), dtype=torch.float32)
+    rx = torch.zeros((N, 1, T), dtype=torch.float32)
+    ry = torch.ones((N, 1, T), dtype=torch.float32)
+    rh = torch.zeros((N, 1, T), dtype=torch.float32)
+    rv = torch.ones((N, 1, T), dtype=torch.bool)
+    rv[1, 0, :] = False
+    length = torch.full((N,), 4.0, dtype=torch.float32)
+    width = torch.full((N,), 2.0, dtype=torch.float32)
+    ev_idx = torch.tensor([0, 1], dtype=torch.int64)
+    ev_ord = torch.tensor([0, 1], dtype=torch.int64)
+
+    # 1) OOB polyline skipped cleanly without reading stale tail segments
+    px = torch.tensor([-10.0, 0.0, 10.0], dtype=torch.float32)
+    py = torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32)
+    sd_clean, so_clean, rd_clean, ro_clean = torch.ops.pufferlib.wosac_map_batch_cpu(
+        sx, sy, sh, rx, ry, rh, rv, length, width,
+        ev_idx, ev_ord, torch.tensor([0], dtype=torch.int64), torch.tensor([2], dtype=torch.int64),
+        px, py, torch.tensor([3], dtype=torch.int64), torch.tensor([0], dtype=torch.int64),
+        torch.tensor([0], dtype=torch.int64), torch.tensor([0], dtype=torch.int64), torch.tensor([1], dtype=torch.int64),
+        R, 1e-3, 0.0, 1,
+    )
+    sd_oob, so_oob, rd_oob, ro_oob = torch.ops.pufferlib.wosac_map_batch_cpu(
+        sx, sy, sh, rx, ry, rh, rv, length, width,
+        ev_idx, ev_ord, torch.tensor([0], dtype=torch.int64), torch.tensor([2], dtype=torch.int64),
+        px, py, torch.tensor([3, 5], dtype=torch.int64), torch.tensor([0, 99999], dtype=torch.int64),
+        torch.tensor([0, 1], dtype=torch.int64), torch.tensor([0], dtype=torch.int64), torch.tensor([2], dtype=torch.int64),
+        R, 1e-3, 0.0, 1,
+    )
+    assert torch.equal(sd_clean, sd_oob)
+    assert torch.equal(so_clean, so_oob)
+    assert torch.equal(rd_clean, rd_oob)
+    assert torch.equal(ro_clean, ro_oob)
+
+    # 2) S == 0 && E > 0: deterministically initialized (no uninitialized torch::empty garbage)
+    empty_i64 = torch.empty((0,), dtype=torch.int64)
+    sd0, so0, rd0, ro0 = torch.ops.pufferlib.wosac_map_batch_cpu(
+        sx, sy, sh, rx, ry, rh, rv, length, width,
+        ev_idx, ev_ord, empty_i64, empty_i64,
+        torch.empty((0,), dtype=torch.float32), torch.empty((0,), dtype=torch.float32),
+        empty_i64, empty_i64, empty_i64, empty_i64, empty_i64,
+        R, 1e-3, 0.0, 1,
+    )
+    assert torch.all(sd0 == 1e10)
+    assert torch.equal(so0, torch.tensor([[True, True], [False, False]], dtype=torch.bool))
+    assert torch.all(rd0[0] == 1e10) and torch.all(rd0[1] == -1e10)
+    assert torch.equal(ro0, torch.tensor([[True], [False]], dtype=torch.bool))
+
+    # 3) OOB indices / bad dims raise RuntimeError across all 3 batch ops
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.wosac_map_batch_cpu(
+            sx, sy, sh, rx, ry, rh, rv, length, width,
+            torch.tensor([0, 99], dtype=torch.int64), ev_ord,
+            torch.tensor([0], dtype=torch.int64), torch.tensor([2], dtype=torch.int64),
+            px, py, torch.tensor([3], dtype=torch.int64), torch.tensor([0], dtype=torch.int64),
+            torch.tensor([0], dtype=torch.int64), torch.tensor([0], dtype=torch.int64), torch.tensor([1], dtype=torch.int64),
+            R, 1e-3, 0.0, 1,
+        )
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.wosac_interaction_batch_cpu(
+            sx, sy, sh, torch.empty((0,), dtype=torch.bool), length, width,
+            torch.tensor([0, 99], dtype=torch.int64),
+            torch.tensor([0], dtype=torch.int64), torch.tensor([2], dtype=torch.int64),
+            torch.tensor([0, 1], dtype=torch.int64), rv,
+            E, R, 0.7, 0.1, 1,
+        )
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.wosac_displacement_error_mt_cpu(
+            sx, sy, rx, ry, rv, torch.tensor([0, 99], dtype=torch.int64), R, 1
+        )
+
+
+def test_r11_m5_evaluator_resample_guard_and_pdm_episode_length(tmp_path: Path, monkeypatch):
+    """M5: resample_frequency override disables C fast path; mismatched PDM episode_length matches serial Python."""
+    from pufferlib.evaluation import Evaluator, EvaluatorConfig
+    from pufferlib.ocean.drive import binding
+    from pufferlib.planning.pdm import PDMConfig, PDMPlanner
+    from pufferlib.planning.registry import create_ego_planner, create_traffic_controller
+
+    split_dir = tmp_path / "testing"
+    split_dir.mkdir(parents=True)
+    _write_synthetic_map(split_dir / "map_000000.bin", unique_map_id=0, t_len=30, speed_offset=0.0)
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(tmp_path))
+
+    # 1) Custom resample_frequency <= episode_length must disable C fast path
+    idm_cfg = {
+        "eval": {"episode_length": 15},
+        "planner": {"type": "idm", "idm": {}},
+        "traffic": {"type": "idm", "idm": {"target_velocity": 15.0}},
+    }
+    ev_resamp = Evaluator(
+        EvaluatorConfig(
+            split="testing",
+            episode_length=15,
+            action_type="continuous",
+            goal_behavior=3,
+            output_dir=str(tmp_path / "out_resamp"),
+            num_workers=1,
+            env_reward_overrides={"num_maps": 1, "resample_frequency": 10},
+        ),
+        functools.partial(create_ego_planner, idm_cfg),
+        functools.partial(create_traffic_controller, idm_cfg),
+    )
+    assert ev_resamp._c_fast_path_safe_for_resample() is False
+    assert ev_resamp._extract_pure_c_config() is None
+
+    # 2) Mismatched PDM episode_length (pdm=10, eval=18) matches pure-Python PDMPlanner on BOTH registry & custom paths
+    pdm_extra = {"horizon": 8, "velocity_fractions": (0.5, 1.0), "lateral_offsets": (-0.5, 0.0, 0.5)}
+    reg_cfg = {
+        "eval": {"episode_length": 10},
+        "planner": {"type": "pdm", "pdm": pdm_extra},
+        "traffic": {"type": "idm", "idm": {"target_velocity": 15.0}},
+    }
+    ev_reg_fast = Evaluator(
+        EvaluatorConfig(
+            split="testing", episode_length=18, action_type="continuous", goal_behavior=3,
+            output_dir=str(tmp_path / "out_reg_fast"), num_workers=1, env_reward_overrides={"num_maps": 1},
+        ),
+        functools.partial(create_ego_planner, reg_cfg),
+        functools.partial(create_traffic_controller, reg_cfg),
+    )
+    ev_reg_fast.run([0])
+
+    def _custom_pdm(env, ac, other_planner=None, ego_agent_idx=0):
+        lb, ub = ac.bounds
+        return PDMPlanner(
+            env=env,
+            agent_idx=ego_agent_idx,
+            action_lb=lb,
+            action_ub=ub,
+            config=PDMConfig(
+                horizon=8,
+                velocity_fractions=(0.5, 1.0),
+                lateral_offsets=(-0.5, 0.0, 0.5),
+                episode_length=10,
+            ),
+            other_planner=other_planner,
+        )
+
+    ev_custom_fast = Evaluator(
+        EvaluatorConfig(
+            split="testing", episode_length=18, action_type="continuous", goal_behavior=3,
+            output_dir=str(tmp_path / "out_custom_fast"), num_workers=1, env_reward_overrides={"num_maps": 1},
+        ),
+        _custom_pdm,
+        functools.partial(create_traffic_controller, reg_cfg),
+    )
+    ev_custom_fast.run([0])
+
+    # Disable vec_eval_episode_pdm to obtain ground-truth Python loop baseline
+    monkeypatch.delattr(binding, "vec_eval_episode_pdm")
+    ev_py_ref = Evaluator(
+        EvaluatorConfig(
+            split="testing", episode_length=18, action_type="continuous", goal_behavior=3,
+            output_dir=str(tmp_path / "out_py_ref"), num_workers=1, env_reward_overrides={"num_maps": 1},
+        ),
+        functools.partial(create_ego_planner, reg_cfg),
+        functools.partial(create_traffic_controller, reg_cfg),
+    )
+    ev_py_ref.run([0])
+
+    m_ref = ev_py_ref.all_metrics[0]
+    for m_fast in (ev_reg_fast.all_metrics[0], ev_custom_fast.all_metrics[0]):
+        assert m_fast.num_steps == m_ref.num_steps > 10
+        assert m_fast.total_reward == m_ref.total_reward
+        assert m_fast.final_goal_distance == m_ref.final_goal_distance
+        assert m_fast.mean_speed_mps == m_ref.mean_speed_mps
+        assert m_fast.goal_reached == m_ref.goal_reached
+        assert m_fast.collision_rate == m_ref.collision_rate
+        assert m_fast.offroad_rate == m_ref.offroad_rate

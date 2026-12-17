@@ -3841,13 +3841,14 @@ static PyObject* vec_eval_episode_c_native(PyObject* self, PyObject* args) {
 // Run a complete pure-C PDM evaluation episode in one GIL-free C call using a
 // single reusable scratch Drive clone, a single reusable DriveSnapshot, and
 // exact float32 proposal scoring matching PDMPlanner._evaluate_proposals().
-// Args (13):
+// Args (13 or 14):
 //   (vec_handle, ego_action_idx, episode_length, should_end_on_done, report_interval,
 //    velocities_f32, offsets_f32, other_mode, horizon, target_speed_norm,
-//    comp_totals_f64, comp_totals_raw_f64, allow_omp)
+//    comp_totals_f64, comp_totals_raw_f64, allow_omp[, pdm_episode_length])
 static PyObject* vec_eval_episode_pdm(PyObject* self, PyObject* args) {
-    if (PyTuple_Size(args) != 13) {
-        PyErr_SetString(PyExc_TypeError, "vec_eval_episode_pdm requires 13 arguments");
+    Py_ssize_t nargs = PyTuple_Size(args);
+    if (nargs != 13 && nargs != 14) {
+        PyErr_SetString(PyExc_TypeError, "vec_eval_episode_pdm requires 13 or 14 arguments");
         return NULL;
     }
     VecEnv* vec = unpack_vecenv(args);
@@ -3865,6 +3866,7 @@ static PyObject* vec_eval_episode_pdm(PyObject* self, PyObject* args) {
     PyObject* ct_obj = PyTuple_GetItem(args, 10);
     PyObject* ctr_obj = PyTuple_GetItem(args, 11);
     int allow_omp = (int)PyLong_AsLong(PyTuple_GetItem(args, 12));
+    int pdm_episode_length = (nargs == 14) ? (int)PyLong_AsLong(PyTuple_GetItem(args, 13)) : episode_length;
     (void)allow_omp;
     if (PyErr_Occurred()) return NULL;
 
@@ -3975,7 +3977,7 @@ static PyObject* vec_eval_episode_pdm(PyObject* self, PyObject* args) {
             if (step_idx > 0) {
                 snapshot_refresh_no_obs(snap, env);
             }
-            int effective_H = episode_length - step_idx;
+            int effective_H = pdm_episode_length - step_idx;
             if (effective_H > horizon) effective_H = horizon;
             if (effective_H < 0) effective_H = 0;
 

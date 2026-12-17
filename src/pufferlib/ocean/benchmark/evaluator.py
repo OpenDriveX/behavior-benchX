@@ -995,7 +995,7 @@ class WOSACEvaluator:
             torch.from_numpy(re_lengths), torch.from_numpy(poly_pt_offsets),
             torch.from_numpy(pl_order),
             torch.from_numpy(scen_pl_starts), torch.from_numpy(scen_pl_ends),
-            r_sim_use, 1.0, 0.0, nw,
+            r_sim_use, 1e-3, 0.0, nw,
         )
 
         # 5. Displacement Error (ADE & minADE)

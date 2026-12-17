@@ -757,7 +757,7 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
         )
         env.tick = sim_steps
         is_det = (
-            getattr(env, "goal_behavior", 0) != 1
+            getattr(env, "goal_behavior", 0) != 5
             and not (getattr(env, "reward_conditioning", 0) and not getattr(env, "creward_deterministic", False))
         )
         if is_det and num_rollouts > 1:
