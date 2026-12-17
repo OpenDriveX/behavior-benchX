@@ -19,7 +19,7 @@ import pandas as pd
 import torch
 
 import pufferlib
-from pufferlib.hardware import is_auto, resolve_device, resolve_num_workers
+from pufferlib.hardware import resolve_device, resolve_wosac_metric_workers
 from pufferlib.ocean.benchmark import estimators, metrics
 
 
@@ -285,22 +285,12 @@ class WOSACEvaluator:
 
     def _resolve_metric_workers(self, num_unique_scenarios: int, num_rollouts: int, num_workers=None) -> int:
         req = self._raw_num_workers if num_workers is None else num_workers
-        if num_unique_scenarios <= 1:
-            return 1
-        if str(self.device).strip().lower().startswith("cuda"):
-            return 1
-        if not is_auto(req):
-            return max(1, min(resolve_num_workers(req, workload="wosac_metrics"), num_unique_scenarios))
-        # Under "auto", amortize spawn startup only when scenario * rollout work warrants multiprocessing
-        if num_unique_scenarios < 4 or (num_unique_scenarios * max(1, num_rollouts)) < 32:
-            return 1
-        target = resolve_num_workers(
-            "auto",
-            workload="wosac_metrics",
-            device="cpu",
-            num_items=num_unique_scenarios,
+        return resolve_wosac_metric_workers(
+            req,
+            metrics_device=self.device,
+            num_maps=num_unique_scenarios,
+            num_rollouts=num_rollouts,
         )
-        return max(1, min(target, num_unique_scenarios))
 
     def compute_metrics(
         self,
@@ -392,6 +382,13 @@ class WOSACEvaluator:
 
                 non_empty = [df for df in shard_dfs if df is not None and len(df) > 0]
                 scene_level_results = pd.concat(non_empty, axis=0).sort_index() if non_empty else pd.DataFrame()
+
+        # Canonicalize column memory layout so DataFrame.mean() is bit-exact across worker counts
+        if len(scene_level_results) > 0:
+            scene_level_results = pd.DataFrame(
+                {col: np.ascontiguousarray(scene_level_results[col].to_numpy()) for col in scene_level_results.columns},
+                index=scene_level_results.index,
+            )
 
         if aggregate_results:
             aggregate_metrics = scene_level_results.mean().to_dict()
@@ -708,7 +705,7 @@ class WOSACEvaluator:
 
         # TTC is computed only for vehicles (not pedestrians/cyclists)
         if eval_is_vehicle is not None:
-            ttc_valid = eval_ref_valid & eval_is_vehicle[..., None].astype(bool)
+            ttc_valid = eval_ref_valid & np.asarray(eval_is_vehicle).reshape(-1, 1, 1).astype(bool)
         else:
             ttc_valid = eval_ref_valid
         time_to_collision_log_ll = metrics._reduce_average_with_validity(

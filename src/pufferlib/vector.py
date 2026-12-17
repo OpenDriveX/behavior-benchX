@@ -804,12 +804,10 @@ def make(env_creator_or_creators, env_args=None, env_kwargs=None, backend=Puffer
         return vecenv
 
     if "num_workers" in kwargs:
-        if kwargs["num_workers"] == "auto":
-            from pufferlib.hardware import resolve_vector_num_workers
+        from pufferlib.hardware import resolve_vector_num_workers
 
-            kwargs["num_workers"] = resolve_vector_num_workers("auto", num_envs=num_envs)
+        kwargs["num_workers"] = resolve_vector_num_workers(kwargs["num_workers"], num_envs=num_envs)
 
-        # TODO: None?
         envs_per_worker = num_envs / kwargs["num_workers"]
         if envs_per_worker != int(envs_per_worker):
             raise pufferlib.APIUsageError("num_envs must be divisible by num_workers")

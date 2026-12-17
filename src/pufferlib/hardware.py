@@ -974,13 +974,19 @@ def resolve_vector_num_workers(
 ) -> int:
     """Resolve ``num_workers`` for ``pufferlib.vector.make`` (must divide ``num_envs``).
 
-    Explicit integers ALWAYS win. Under ``"auto"``, selects the largest divisor
-    of ``num_envs`` within the conservative CPU physical-core and RAM ceiling.
+    Explicit positive integers ALWAYS win. Under ``"auto"``, selects the largest
+    divisor of ``num_envs`` within the conservative CPU physical-core and RAM ceiling.
     """
     if not is_auto(num_workers):
         if isinstance(num_workers, bool):
             raise ValueError(f"num_workers must be 'auto' or a positive integer, got {num_workers!r}")
-        return int(num_workers)  # type: ignore[arg-type]
+        try:
+            n = int(num_workers)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"num_workers must be 'auto' or a positive integer, got {num_workers!r}") from exc
+        if n < 1:
+            raise ValueError(f"num_workers must be >= 1, got {n}")
+        return n
     n_envs = max(1, int(num_envs))
     cap = conservative_cpu_workers(
         hw,
@@ -1122,6 +1128,59 @@ def recommend_eval_config(
     )
 
 
+def resolve_wosac_metric_workers(
+    num_workers: int | str | None = "auto",
+    *,
+    metrics_device: Any = "cpu",
+    num_maps: int | None = None,
+    num_rollouts: int | None = None,
+    hw: HardwareProfile | None = None,
+) -> int:
+    """Resolve effective WOSAC metric worker count shared by planning and ``WOSACEvaluator``.
+
+    Validates explicit overrides first, forces 1 worker on CUDA devices,
+    respects explicit positive overrides on CPU (clamped to ``num_maps`` when known),
+    and under ``"auto"`` amortizes process-pool startup by keeping 1 worker when
+    ``num_maps < 4`` or ``num_maps * num_rollouts < 32``.
+    """
+    explicit_n: int | None = None
+    if not is_auto(num_workers):
+        explicit_n = resolve_num_workers(num_workers, workload="wosac_metrics", device="cpu", hw=hw)
+
+    if str(metrics_device).strip().lower().startswith("cuda"):
+        return 1
+
+    if num_maps is not None:
+        n_maps = int(num_maps)
+        if n_maps <= 1:
+            return 1
+        if explicit_n is not None:
+            return max(1, min(explicit_n, n_maps))
+        if n_maps < 4:
+            return 1
+        if num_rollouts is not None and (n_maps * max(1, int(num_rollouts))) < 32:
+            return 1
+        target = resolve_num_workers(
+            "auto",
+            workload="wosac_metrics",
+            device="cpu",
+            num_items=n_maps,
+            hw=hw,
+        )
+        return max(1, min(target, n_maps))
+
+    if explicit_n is not None:
+        return explicit_n
+
+    return resolve_num_workers(
+        "auto",
+        workload="wosac_metrics",
+        device="cpu",
+        num_items=None,
+        hw=hw,
+    )
+
+
 def recommend_realism_config(
     *,
     planner_type: str = "idm",
@@ -1130,6 +1189,7 @@ def recommend_realism_config(
     num_workers: int | str | None = "auto",
     batch_size: int | str | None = "auto",
     num_maps: int | None = None,
+    num_rollouts: int | None = None,
     hw: HardwareProfile | None = None,
     c_wosac_cpu_available: bool | None = None,
 ) -> RealismHardwarePlan:
@@ -1155,13 +1215,17 @@ def recommend_realism_config(
         )
     else:
         resolved_planner_dev = "cpu"
-        resolved_batch_size = None if is_auto(batch_size) else int(batch_size)  # type: ignore[arg-type]
+        resolved_batch_size = (
+            None
+            if is_auto(batch_size)
+            else resolve_batch_size(batch_size, workload="cpu", device="cpu", hw=profile)
+        )
 
-    resolved_workers = resolve_num_workers(
+    resolved_workers = resolve_wosac_metric_workers(
         num_workers,
-        workload="wosac_metrics",
-        device=resolved_metrics_dev,
-        num_items=num_maps,
+        metrics_device=resolved_metrics_dev,
+        num_maps=num_maps,
+        num_rollouts=num_rollouts,
         hw=profile,
     )
     omp_threads = 1 if resolved_workers > 1 else conservative_cpu_workers(profile)
@@ -1188,6 +1252,7 @@ __all__ = [
     "resolve_device",
     "resolve_num_workers",
     "resolve_vector_num_workers",
+    "resolve_wosac_metric_workers",
     "resolve_batch_size",
     "recommend_eval_config",
     "recommend_realism_config",

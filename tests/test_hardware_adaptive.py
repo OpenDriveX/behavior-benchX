@@ -33,6 +33,7 @@ from pufferlib.hardware import (
     resolve_device,
     resolve_num_workers,
     resolve_vector_num_workers,
+    resolve_wosac_metric_workers,
 )
 
 
@@ -526,7 +527,8 @@ def test_workload_policies_small_laptop_vs_64core_server_and_manual_overrides():
     assert resolve_batch_size(4, workload="smart_inference", hw=server64_gpu) == 4
     assert resolve_vector_num_workers(4, num_envs=8, hw=laptop) == 4
 
-    wosac_manual = recommend_realism_config(
+    # CUDA metrics always resolve to 1 worker (matching WOSACEvaluator._resolve_metric_workers)
+    wosac_manual_cuda = recommend_realism_config(
         planner_type="smart",
         metrics_device="cuda",
         planner_device="cpu",
@@ -536,10 +538,26 @@ def test_workload_policies_small_laptop_vs_64core_server_and_manual_overrides():
         hw=server64_gpu,
         c_wosac_cpu_available=True,
     )
-    assert wosac_manual.metrics_device == "cuda"
-    assert wosac_manual.planner_device == "cpu"
-    assert wosac_manual.num_workers == 4
-    assert wosac_manual.batch_size == 7
+    assert wosac_manual_cuda.metrics_device == "cuda"
+    assert wosac_manual_cuda.planner_device == "cpu"
+    assert wosac_manual_cuda.num_workers == 1
+    assert wosac_manual_cuda.batch_size == 7
+
+    # Explicit positive CPU worker override is respected
+    wosac_manual_cpu = recommend_realism_config(
+        planner_type="smart",
+        metrics_device="cpu",
+        planner_device="cpu",
+        num_workers=4,
+        batch_size=7,
+        num_maps=2000,
+        hw=server64_gpu,
+        c_wosac_cpu_available=True,
+    )
+    assert wosac_manual_cpu.metrics_device == "cpu"
+    assert wosac_manual_cpu.planner_device == "cpu"
+    assert wosac_manual_cpu.num_workers == 4
+    assert wosac_manual_cpu.batch_size == 7
 
     ev_manual = recommend_eval_config(
         planner_type="ppo",
@@ -556,15 +574,91 @@ def test_workload_policies_small_laptop_vs_64core_server_and_manual_overrides():
     assert resolve_vector_num_workers("auto", num_envs=12, hw=laptop) == 3  # largest divisor of 12 <= 3
     assert resolve_vector_num_workers("auto", num_envs=64, hw=server64_gpu) == 32  # largest divisor of 64 <= 48
 
-    # Helpers & validation
+    # Helpers & validation (M1, M2, M3)
     assert is_auto("auto") and is_auto(" AUTO ") and is_auto(None) and not is_auto(4) and not is_auto("cpu")
     assert is_neural_planner("smart") and is_neural_planner("ppo") and not is_neural_planner("pdm")
-    with pytest.raises(ValueError):
-        resolve_num_workers(0)
-    with pytest.raises(ValueError):
-        resolve_num_workers(True)
-    with pytest.raises(ValueError):
-        resolve_batch_size(-5)
+    for bad_workers in (0, -1, True, False, "invalid"):
+        with pytest.raises(ValueError):
+            resolve_num_workers(bad_workers)
+        with pytest.raises(ValueError):
+            resolve_vector_num_workers(bad_workers, num_envs=8)
+        with pytest.raises(ValueError):
+            recommend_realism_config(
+                planner_type="idm",
+                metrics_device="cuda",
+                num_workers=bad_workers,
+                num_maps=10,
+                hw=server64_gpu,
+            )
+    assert resolve_vector_num_workers("4", num_envs=8, hw=laptop) == 4
+
+    for bad_bs in (0, -5, True, False, "invalid"):
+        with pytest.raises(ValueError):
+            resolve_batch_size(bad_bs)
+        with pytest.raises(ValueError):
+            recommend_realism_config(planner_type="idm", batch_size=bad_bs, num_maps=10, hw=laptop)
+    assert recommend_realism_config(planner_type="idm", batch_size="auto", num_maps=10, hw=laptop).batch_size is None
+    assert recommend_realism_config(planner_type="idm", batch_size=16, num_maps=10, hw=laptop).batch_size == 16
+
+
+def test_recommend_realism_config_aligns_with_wosac_evaluator_workers():
+    """Verify M3: hw_plan.num_workers matches WOSACEvaluator._resolve_metric_workers across all regimes."""
+    from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator
+
+    host_hw = probe_hardware()
+    cases = [
+        # (metrics_device, num_workers, num_maps, num_rollouts, expected_exact_or_none)
+        ("cuda", "auto", 2000, 32, 1),
+        ("cuda", 4, 2000, 32, 1),
+        ("cuda:0", 6, 100, 32, 1),
+        ("cpu", "auto", 1, 32, 1),
+        ("cpu", "auto", 2, 32, 1),
+        ("cpu", "auto", 3, 32, 1),
+        ("cpu", "auto", 4, 1, 1),
+        ("cpu", "auto", 8, 32, None),
+        ("cpu", 2, 2, 1, 2),
+        ("cpu", 8, 3, 32, 3),
+        ("cpu", 4, 2000, 32, 4),
+    ]
+    for m_dev, nw, n_maps, n_rollouts, expected in cases:
+        plan = recommend_realism_config(
+            planner_type="idm",
+            metrics_device=m_dev,
+            num_workers=nw,
+            num_maps=n_maps,
+            num_rollouts=n_rollouts,
+            hw=host_hw,
+            c_wosac_cpu_available=True,
+        )
+        ev = WOSACEvaluator(
+            {
+                "eval": {"wosac_init_steps": 0, "wosac_num_rollouts": n_rollouts, "num_workers": nw},
+                "train": {"device": m_dev},
+            }
+        )
+        ev_workers = ev._resolve_metric_workers(n_maps, n_rollouts)
+        assert plan.num_workers == ev_workers, (
+            f"Mismatch for device={m_dev}, nw={nw}, maps={n_maps}, rollouts={n_rollouts}: "
+            f"plan={plan.num_workers} vs evaluator={ev_workers}"
+        )
+        if expected is not None:
+            assert plan.num_workers == expected
+        direct = resolve_wosac_metric_workers(
+            nw, metrics_device=m_dev, num_maps=n_maps, num_rollouts=n_rollouts, hw=host_hw
+        )
+        assert direct == ev_workers
+
+    # Explicit validation on vector.make prevents ZeroDivisionError on num_workers=0/-1/bool
+    import pufferlib.vector
+
+    for bad_nw in (0, -1, True):
+        with pytest.raises(ValueError):
+            pufferlib.vector.make(
+                lambda: None,
+                backend=pufferlib.vector.Multiprocessing,
+                num_envs=4,
+                num_workers=bad_nw,
+            )
 
 
 def test_ini_and_cli_config_auto_defaults_and_manual_overrides():
@@ -774,7 +868,7 @@ def _build_synthetic_wosac_dataset(num_scenarios: int = 8, num_rollouts: int = 3
         ag_ids = np.array([sid * 10 + i for i in range(n_eval)] + [-1] * n_bg, dtype=np.int32)[:, None]
         ids.append(ag_ids)
         sids.append(np.full((n_ag, 1), sid, dtype=np.int32))
-        is_vehs.append(np.array([1 if i != 1 else 0 for i in range(n_ag)], dtype=np.int32))
+        is_vehs.append(np.array([1 if i != 1 else 0 for i in range(n_ag)], dtype=np.int32)[:, None])
         lengths.append(np.full(n_ag, 4.5, dtype=np.float32))
         widths.append(np.full(n_ag, 2.0, dtype=np.float32))
 
@@ -905,6 +999,186 @@ def test_wosac_unique_map_id_sharding_zero_diff_and_zero_sem_leaks(tmp_path: Pat
     assert "leaked semaphore" not in res.stderr
     assert "resource_tracker" not in res.stderr
     assert after_sems - before_sems == set(), f"Leaked semaphores: {after_sems - before_sems}"
+
+
+def test_wosac_is_vehicle_1d_and_2d_interleaved_sharding_invariance():
+    """Verify B1: both 1D (N,) and 2D (N, 1) is_vehicle preserve 0.0 shard invariance with finite TTC."""
+    from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator, shard_wosac_inputs_by_scenario
+
+    gt, sim, agent_state, road_edges = _build_synthetic_wosac_dataset(num_scenarios=6, num_rollouts=16, num_steps=20)
+    assert gt["is_vehicle"].ndim == 2 and gt["is_vehicle"].shape == (gt["x"].shape[0], 1)
+
+    # Set odd scenarios' first evaluated agent to non-vehicle (is_vehicle=0) while keeping later agents as vehicles
+    sids_flat = gt["scenario_id"].reshape(-1)
+    eval_mask = gt["id"][:, 0] >= 0
+    unique_sids = list(np.unique(sids_flat[eval_mask]))
+    for idx, sid in enumerate(unique_sids):
+        ag_rows = np.flatnonzero((sids_flat == sid) & eval_mask)
+        assert ag_rows.size >= 2
+        if idx % 2 == 1:
+            gt["is_vehicle"][ag_rows[0], 0] = 0
+            gt["is_vehicle"][ag_rows[1:], 0] = 1
+        else:
+            gt["is_vehicle"][ag_rows[0], 0] = 1
+            gt["is_vehicle"][ag_rows[1], 0] = 0
+
+    # Deterministically interleave agents across scenarios so rows are non-contiguous
+    rng = np.random.default_rng(777)
+    perm = rng.permutation(gt["x"].shape[0])
+    gt_2d = {k: np.ascontiguousarray(v[perm]) for k, v in gt.items()}
+    sim_p = {k: np.ascontiguousarray(v[perm]) for k, v in sim.items()}
+    st_p = {k: np.ascontiguousarray(v[perm]) for k, v in agent_state.items()}
+    gt_1d = dict(gt_2d, is_vehicle=gt_2d["is_vehicle"].reshape(-1).copy())
+
+    # Confirm the adversarial condition: at least one shard starts with an evaluated agent whose is_vehicle == 0
+    shards = shard_wosac_inputs_by_scenario(gt_1d, sim_p, st_p, road_edges, num_shards=2)
+    assert len(shards) == 2
+    first_eval_is_veh = [
+        int(s_gt["is_vehicle"][s_gt["id"][:, 0] >= 0].reshape(-1)[0]) for s_gt, *_ in shards
+    ]
+    assert 0 in first_eval_is_veh, f"Expected a shard starting with is_vehicle=0, got {first_eval_is_veh}"
+
+    ev1 = WOSACEvaluator({"eval": {"wosac_init_steps": 0, "wosac_num_rollouts": 16, "num_workers": 1}, "train": {"device": "cpu"}})
+    ev2 = WOSACEvaluator({"eval": {"wosac_init_steps": 0, "wosac_num_rollouts": 16, "num_workers": 2}, "train": {"device": "cpu"}})
+
+    df1_2d = ev1.compute_metrics(gt_2d, sim_p, st_p, road_edges, aggregate_results=False)
+    df2_2d = ev2.compute_metrics(gt_2d, sim_p, st_p, road_edges, aggregate_results=False)
+    df1_1d = ev1.compute_metrics(gt_1d, sim_p, st_p, road_edges, aggregate_results=False)
+    df2_1d = ev2.compute_metrics(gt_1d, sim_p, st_p, road_edges, aggregate_results=False)
+
+    assert ev2.resolved_num_workers == 2
+    for label, df in (("2d_w1", df1_2d), ("2d_w2", df2_2d), ("1d_w1", df1_1d), ("1d_w2", df2_1d)):
+        assert np.all(np.isfinite(df["likelihood_time_to_collision"].to_numpy())), f"Non-finite TTC in {label}"
+        assert np.all(np.isfinite(df["realism_meta_score"].to_numpy())), f"Non-finite realism_meta_score in {label}"
+
+    pd.testing.assert_frame_equal(df2_2d, df1_2d, check_exact=True)
+    pd.testing.assert_frame_equal(df2_1d, df1_1d, check_exact=True)
+    pd.testing.assert_frame_equal(df1_1d, df1_2d, check_exact=True)
+
+    agg1_2d = ev1.compute_metrics(gt_2d, sim_p, st_p, road_edges, aggregate_results=True)
+    agg2_2d = ev2.compute_metrics(gt_2d, sim_p, st_p, road_edges, aggregate_results=True)
+    agg1_1d = ev1.compute_metrics(gt_1d, sim_p, st_p, road_edges, aggregate_results=True)
+    agg2_1d = ev2.compute_metrics(gt_1d, sim_p, st_p, road_edges, aggregate_results=True)
+    assert agg2_2d == agg1_2d
+    assert agg2_1d == agg1_1d
+    assert agg1_1d == agg1_2d
+
+
+def test_evaluate_open_loop_resolves_batch_size_once(monkeypatch, tmp_path: Path):
+    """Verify M4: _evaluate_open_loop resolves batch_size once before the rollout loop."""
+    import torch
+
+    import pufferlib.hardware as hw_mod
+    import pufferlib.prediction.dataset as ds_mod
+    from pufferlib.ocean.benchmark.eval_realism import _evaluate_open_loop
+
+    num_maps = 2
+    agents_per_map = 2
+    total_agents = num_maps * agents_per_map
+    sim_steps = 20
+
+    class _DummyEnv:
+        num_envs = num_maps
+        num_agents = total_agents
+        agent_offsets = [0, 2, 4]
+        data_root = str(tmp_path)
+        split = "validation"
+        map_ids = [0, 1]
+
+        def reset(self):
+            return np.zeros((total_agents, 1), dtype=np.float32), {}
+
+        def get_ground_truth_trajectories(self):
+            t_ax = np.arange(sim_steps, dtype=np.float32)
+            x = np.broadcast_to(t_ax[None, None, :], (total_agents, 1, sim_steps)).copy()
+            y = np.arange(total_agents, dtype=np.float32)[:, None, None] * np.ones((1, 1, sim_steps), dtype=np.float32)
+            return {
+                "x": x,
+                "y": y,
+                "z": np.zeros_like(x),
+                "heading": np.zeros_like(x),
+                "valid": np.ones((total_agents, 1, sim_steps), dtype=np.int32),
+                "id": np.arange(total_agents, dtype=np.int32)[:, None],
+                "scenario_id": np.array([[0], [0], [1], [1]], dtype=np.int32),
+                "is_vehicle": np.ones((total_agents, 1), dtype=np.int32),
+            }
+
+        def get_global_agent_state(self):
+            return {"length": np.full(total_agents, 4.5, dtype=np.float32), "width": np.full(total_agents, 2.0, dtype=np.float32)}
+
+        def get_road_edge_polylines(self):
+            return {
+                "x": np.zeros(0, dtype=np.float32),
+                "y": np.zeros(0, dtype=np.float32),
+                "lengths": np.zeros(0, dtype=np.int64),
+                "scenario_id": np.zeros(0, dtype=np.int32),
+            }
+
+    class _DummyGraph(dict):
+        def to(self, _dev):
+            return self
+
+    class _DummyDataset:
+        def __init__(self, **_kw):
+            self._items = [
+                _DummyGraph(
+                    agent={
+                        "num_nodes": agents_per_map,
+                        "position": torch.zeros((agents_per_map, sim_steps, 2), dtype=torch.float32),
+                    }
+                )
+                for _ in range(num_maps)
+            ]
+
+        def __len__(self):
+            return len(self._items)
+
+        def __getitem__(self, idx):
+            return self._items[idx]
+
+    class _DummySmartModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.zeros(1))
+
+        def inference(self, batch_data, greedy=False, temperature=1.0):
+            n = int(batch_data["agent"]["num_nodes"])
+            return {
+                "pred_traj": torch.zeros((n, 80, 2), dtype=torch.float32),
+                "pred_head": torch.zeros((n, 80), dtype=torch.float32),
+            }
+
+    def _fake_read_binary_scenario(_path):
+        return {
+            "sdc_track_index": 0,
+            "objects": [{"type": 1, "traj_x": np.zeros(sim_steps, dtype=np.float32), "traj_y": np.zeros(sim_steps, dtype=np.float32)}],
+        }
+
+    calls: list[tuple] = []
+    real_resolve_batch_size = hw_mod.resolve_batch_size
+
+    def _spy_resolve_batch_size(*args, **kwargs):
+        calls.append((args, kwargs))
+        assert real_resolve_batch_size(*args, **kwargs) >= 1
+        return 1
+
+    monkeypatch.setattr(ds_mod, "WaymoBinaryDataset", _DummyDataset)
+    monkeypatch.setattr(ds_mod, "read_binary_scenario", _fake_read_binary_scenario)
+    monkeypatch.setattr(hw_mod, "resolve_batch_size", _spy_resolve_batch_size)
+
+    _gt, sim, _valid, _st, _re = _evaluate_open_loop(
+        _DummyEnv(),
+        "smart",
+        {"batch_size": "auto", "greedy": False, "temperature": 1.0},
+        None,
+        num_rollouts=4,
+        sim_steps=sim_steps,
+        episode_length=sim_steps,
+        smart_model=_DummySmartModel(),
+        smart_codebooks=None,
+    )
+    assert sim["x"].shape == (total_agents, 4, sim_steps)
+    assert len(calls) == 1, f"Expected resolve_batch_size once before rollout loop, got {len(calls)} calls"
 
 
 # ---------------------------------------------------------------------------

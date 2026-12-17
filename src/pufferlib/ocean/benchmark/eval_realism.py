@@ -1016,7 +1016,15 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
 
     import time as _time
 
+    from pufferlib.hardware import resolve_batch_size
     from pufferlib.prediction.smart.graph_data import Batch
+
+    # Chunked batch inference using dataset.py data (VRAM-scaled under "auto", manual wins)
+    CHUNK_SIZE = resolve_batch_size(
+        type_cfg.get("batch_size", "auto"),
+        workload="smart_inference",
+        device=str(model_device),
+    )
 
     for rollout_idx in range(num_rollouts):
         _t_rollout = _time.perf_counter()
@@ -1026,14 +1034,6 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
             sim[key][:, rollout_idx, :num_hist] = gt[key][:, 0, :num_hist]
         sim["id"][:, rollout_idx, :] = gt["id"][:, 0, np.newaxis]
 
-        # Chunked batch inference using dataset.py data (VRAM-scaled under "auto", manual wins)
-        from pufferlib.hardware import resolve_batch_size
-
-        CHUNK_SIZE = resolve_batch_size(
-            type_cfg.get("batch_size", "auto"),
-            workload="smart_inference",
-            device=str(model_device),
-        )
         all_pred_traj = [None] * len(data_list)
         all_pred_head = [None] * len(data_list)
 
@@ -1503,6 +1503,7 @@ def main():
         num_workers=raw_num_workers,
         batch_size=type_cfg.get("batch_size", "auto") if isinstance(type_cfg, dict) else "auto",
         num_maps=num_target_maps,
+        num_rollouts=num_rollouts,
     )
     device = hw_plan.metrics_device
     resolved_type_cfg = dict(type_cfg) if isinstance(type_cfg, dict) else {}
