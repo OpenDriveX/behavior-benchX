@@ -360,22 +360,23 @@ class DriveTransformer(nn.Module):
         partner_emb = self.partner_encoder(partner_objects)        # (B, P, D)
         road_emb = _encode_road_objects(self.road_encoder, road_objects, self.road_features)  # (B, R, D)
 
-        # 6. Add type embeddings
-        ego_emb = ego_emb + self.type_embed(torch.zeros(1, 1, dtype=torch.long, device=device))
-        partner_emb = partner_emb + self.type_embed(torch.ones(1, 1, dtype=torch.long, device=device))
-        road_emb = road_emb + self.type_embed(torch.full((1, 1), 2, dtype=torch.long, device=device))
+        # 6. Add type embeddings (direct weight indexing avoids per-forward index allocations)
+        ego_emb = ego_emb + self.type_embed.weight[0].view(1, 1, -1)
+        partner_emb = partner_emb + self.type_embed.weight[1].view(1, 1, -1)
+        road_emb = road_emb + self.type_embed.weight[2].view(1, 1, -1)
 
         # 7. Build K/V sequence (include ego so attention never has all-masked keys)
         ego_mask = torch.zeros(B, 1, dtype=torch.bool, device=device)  # ego is never masked
         kv = torch.cat([ego_emb, partner_emb, road_emb], dim=1)   # (B, 1+P+R, D)
         kv_mask = torch.cat([ego_mask, kv_mask], dim=1)            # (B, 1+P+R)
 
-        # 8. Cross-attention layers
+        # 8. Cross-attention layers (need_weights=False enables PyTorch SDPA fast path)
         q = ego_emb
         for i in range(self.num_layers):
             attn_out, _ = self.cross_attns[i](
                 query=q, key=kv, value=kv,
                 key_padding_mask=kv_mask,
+                need_weights=False,
             )
             q = self.attn_norms[i](q + attn_out)
             q = self.ffn_norms[i](q + self.ffns[i](q))
@@ -572,10 +573,10 @@ class DriveGameFormer(nn.Module):
         partner_emb = self.partner_encoder(partner_objects)       # (B, 31, D)
         road_emb = _encode_road_objects(self.road_encoder, road_objects, self.road_features)  # (B, 128, D)
 
-        # 6. Type embeddings
-        ego_emb = ego_emb + self.type_embed(torch.zeros(1, 1, dtype=torch.long, device=device))
-        partner_emb = partner_emb + self.type_embed(torch.ones(1, 1, dtype=torch.long, device=device))
-        road_emb = road_emb + self.type_embed(torch.full((1, 1), 2, dtype=torch.long, device=device))
+        # 6. Type embeddings (direct weight indexing avoids per-forward index allocations)
+        ego_emb = ego_emb + self.type_embed.weight[0].view(1, 1, -1)
+        partner_emb = partner_emb + self.type_embed.weight[1].view(1, 1, -1)
+        road_emb = road_emb + self.type_embed.weight[2].view(1, 1, -1)
 
         # 7. Concatenate all tokens: 1 ego + 31 partners + 128 roads = 160
         tokens = torch.cat([ego_emb, partner_emb, road_emb], dim=1)         # (B, 160, D)
@@ -588,11 +589,12 @@ class DriveGameFormer(nn.Module):
         # Extract agent tokens from encoder output
         agents = enc_out[:, :self.num_agents]  # (B, 32, D)
 
-        # Self-attention among agents (Pre-LN)
+        # Self-attention among agents (Pre-LN; need_weights=False enables SDPA fast path)
         agents_normed = self.dec_self_norm(agents)
         self_attn_out, _ = self.dec_self_attn(
             agents_normed, agents_normed, agents_normed,
             key_padding_mask=agent_mask,
+            need_weights=False,
         )
         agents = agents + self_attn_out
         agents = agents + self.dec_self_ffn(self.dec_self_ffn_norm(agents))
@@ -602,6 +604,7 @@ class DriveGameFormer(nn.Module):
         cross_attn_out, _ = self.dec_cross_attn(
             agents_normed, enc_out, enc_out,
             key_padding_mask=scene_mask,
+            need_weights=False,
         )
         agents = agents + cross_attn_out
         agents = agents + self.dec_cross_ffn(self.dec_cross_ffn_norm(agents))
@@ -709,16 +712,12 @@ class DriveConditionedPaper(nn.Module):
 
         partner_objects = partner_obs.view(-1, self.max_partner_objects, self.partner_features)
         road_objects = road_obs.view(-1, self.max_road_objects, self.road_features)
-        road_continuous = road_objects[:, :, : self.road_features - 1]
-        road_categorical = road_objects[:, :, self.road_features - 1]
-        road_onehot = F.one_hot(road_categorical.long(), num_classes=7)
-        road_objects_oh = torch.cat([road_continuous, road_onehot], dim=2)
-        return ego_obs, partner_objects, road_objects_oh, creward_obs
+        return ego_obs, partner_objects, road_objects, creward_obs
 
-    def _tower_forward(self, tower, ego_obs, partner_objects, road_objects_oh, creward_obs):
+    def _tower_forward(self, tower, ego_obs, partner_objects, road_objects, creward_obs):
         ego_feat = tower["ego"](ego_obs)
         partner_feat, _ = tower["partner"](partner_objects).max(dim=1)
-        road_feat, _ = tower["road"](road_objects_oh).max(dim=1)
+        road_feat, _ = _encode_road_objects(tower["road"], road_objects, self.road_features).max(dim=1)
         creward_feat = tower["creward"](creward_obs)
         concat = torch.cat([ego_feat, partner_feat, road_feat, creward_feat], dim=1)
         return tower["backbone"](concat)
@@ -741,9 +740,9 @@ class DriveConditionedPaper(nn.Module):
         # Run both towers independently. Pack outputs into a single tensor of
         # shape (B, 2*hidden_size) so that downstream code (RNN wrapper, decode)
         # can operate on a single "hidden" tensor; decode_actions splits it back.
-        ego_obs, partner_objects, road_objects_oh, creward_obs = self._parse_obs(observations)
-        actor_h = self._tower_forward(self.actor_tower, ego_obs, partner_objects, road_objects_oh, creward_obs)
-        critic_h = self._tower_forward(self.critic_tower, ego_obs, partner_objects, road_objects_oh, creward_obs)
+        ego_obs, partner_objects, road_objects, creward_obs = self._parse_obs(observations)
+        actor_h = self._tower_forward(self.actor_tower, ego_obs, partner_objects, road_objects, creward_obs)
+        critic_h = self._tower_forward(self.critic_tower, ego_obs, partner_objects, road_objects, creward_obs)
         return torch.cat([actor_h, critic_h], dim=1)
 
     def decode_actions(self, flat_hidden):
@@ -829,16 +828,12 @@ class DrivePaper(nn.Module):
 
         partner_objects = partner_obs.view(-1, self.max_partner_objects, self.partner_features)
         road_objects = road_obs.view(-1, self.max_road_objects, self.road_features)
-        road_continuous = road_objects[:, :, : self.road_features - 1]
-        road_categorical = road_objects[:, :, self.road_features - 1]
-        road_onehot = F.one_hot(road_categorical.long(), num_classes=7)
-        road_objects_oh = torch.cat([road_continuous, road_onehot], dim=2)
-        return ego_obs, partner_objects, road_objects_oh
+        return ego_obs, partner_objects, road_objects
 
-    def _tower_forward(self, tower, ego_obs, partner_objects, road_objects_oh):
+    def _tower_forward(self, tower, ego_obs, partner_objects, road_objects):
         ego_feat = tower["ego"](ego_obs)
         partner_feat, _ = tower["partner"](partner_objects).max(dim=1)
-        road_feat, _ = tower["road"](road_objects_oh).max(dim=1)
+        road_feat, _ = _encode_road_objects(tower["road"], road_objects, self.road_features).max(dim=1)
         concat = torch.cat([ego_feat, partner_feat, road_feat], dim=1)
         return tower["backbone"](concat)
 
@@ -854,9 +849,9 @@ class DrivePaper(nn.Module):
         return self.forward(x, state)
 
     def encode_observations(self, observations, state=None):
-        ego_obs, partner_objects, road_objects_oh = self._parse_obs(observations)
-        actor_h = self._tower_forward(self.actor_tower, ego_obs, partner_objects, road_objects_oh)
-        critic_h = self._tower_forward(self.critic_tower, ego_obs, partner_objects, road_objects_oh)
+        ego_obs, partner_objects, road_objects = self._parse_obs(observations)
+        actor_h = self._tower_forward(self.actor_tower, ego_obs, partner_objects, road_objects)
+        critic_h = self._tower_forward(self.critic_tower, ego_obs, partner_objects, road_objects)
         return torch.cat([actor_h, critic_h], dim=1)
 
     def decode_actions(self, flat_hidden):
@@ -1009,22 +1004,17 @@ class DriveGameFormerConditioned(nn.Module):
         creward_mask = torch.zeros(B, 1, dtype=torch.bool, device=device)
         agent_mask = torch.cat([ego_mask, partner_mask], dim=1)
 
-        road_continuous = road_objects[:, :, :self.road_features - 1]
-        road_categorical = road_objects[:, :, self.road_features - 1]
-        road_onehot = F.one_hot(road_categorical.long(), num_classes=7)
-        road_objects = torch.cat([road_continuous, road_onehot], dim=2)
-
-        # Per-entity encoding
+        # Per-entity encoding (without materializing road one-hot tensor)
         ego_emb = self.ego_encoder(ego_obs).unsqueeze(1)
         partner_emb = self.partner_encoder(partner_objects)
-        road_emb = self.road_encoder(road_objects)
+        road_emb = _encode_road_objects(self.road_encoder, road_objects, self.road_features)
         creward_emb = self.creward_encoder(creward_obs).unsqueeze(1)
 
-        # Type embeddings
-        ego_emb = ego_emb + self.type_embed(torch.zeros(1, 1, dtype=torch.long, device=device))
-        partner_emb = partner_emb + self.type_embed(torch.ones(1, 1, dtype=torch.long, device=device))
-        road_emb = road_emb + self.type_embed(torch.full((1, 1), 2, dtype=torch.long, device=device))
-        creward_emb = creward_emb + self.type_embed(torch.full((1, 1), 3, dtype=torch.long, device=device))
+        # Type embeddings (direct weight indexing avoids per-forward index allocations)
+        ego_emb = ego_emb + self.type_embed.weight[0].view(1, 1, -1)
+        partner_emb = partner_emb + self.type_embed.weight[1].view(1, 1, -1)
+        road_emb = road_emb + self.type_embed.weight[2].view(1, 1, -1)
+        creward_emb = creward_emb + self.type_embed.weight[3].view(1, 1, -1)
 
         # Concatenate: 1 ego + 31 partners + 128 roads + 1 creward = 161 tokens
         tokens = torch.cat([ego_emb, partner_emb, road_emb, creward_emb], dim=1)
@@ -1033,11 +1023,12 @@ class DriveGameFormerConditioned(nn.Module):
         enc_out = self.encoder(tokens, src_key_padding_mask=scene_mask)
         agents = enc_out[:, :self.num_agents]
 
-        # Self-attention among agents
+        # Self-attention among agents (need_weights=False enables PyTorch SDPA fast path)
         agents_normed = self.dec_self_norm(agents)
         self_attn_out, _ = self.dec_self_attn(
             agents_normed, agents_normed, agents_normed,
             key_padding_mask=agent_mask,
+            need_weights=False,
         )
         agents = agents + self_attn_out
         agents = agents + self.dec_self_ffn(self.dec_self_ffn_norm(agents))
@@ -1047,6 +1038,7 @@ class DriveGameFormerConditioned(nn.Module):
         cross_attn_out, _ = self.dec_cross_attn(
             agents_normed, enc_out, enc_out,
             key_padding_mask=scene_mask,
+            need_weights=False,
         )
         agents = agents + cross_attn_out
         agents = agents + self.dec_cross_ffn(self.dec_cross_ffn_norm(agents))
@@ -1138,14 +1130,10 @@ class DriveLatentWorldModel(nn.Module):
 
         partner_objects = partner_obs.view(-1, self.max_partner_objects, self.partner_features)
         road_objects = road_obs.view(-1, self.max_road_objects, self.road_features)
-        road_continuous = road_objects[:, :, : self.road_features - 1]
-        road_categorical = road_objects[:, :, self.road_features - 1]
-        road_onehot = F.one_hot(road_categorical.long(), num_classes=7)
-        road_objects = torch.cat([road_continuous, road_onehot], dim=2)
 
         ego_features = self.ego_encoder(ego_obs)
         partner_features, _ = self.partner_encoder(partner_objects).max(dim=1)
-        road_features, _ = self.road_encoder(road_objects).max(dim=1)
+        road_features, _ = _encode_road_objects(self.road_encoder, road_objects, self.road_features).max(dim=1)
 
         concat_features = torch.cat([ego_features, road_features, partner_features], dim=1)
         embedding = F.relu(self.shared_embedding(concat_features))

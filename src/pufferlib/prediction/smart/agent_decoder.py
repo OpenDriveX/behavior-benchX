@@ -211,7 +211,7 @@ class SMARTAgentDecoder(nn.Module):
             shape_emb_1.repeat_interleave(repeats=num_tokens, dim=0),
         ]
         feature_a = torch.stack([
-            torch.norm(motion_vector_a[:, :, :2], p=2, dim=-1),
+            torch.linalg.vector_norm(motion_vector_a[:, :, :2], ord=2, dim=-1),
             angle_between_2d_vectors(
                 ctr_vector=head_vector_a,
                 nbr_vector=motion_vector_a[:, :, :2]),
@@ -256,7 +256,7 @@ class SMARTAgentDecoder(nn.Module):
         rel_pos_t = pos_t[edge_index_t[0]] - pos_t[edge_index_t[1]]
         rel_head_t = wrap_angle(head_t[edge_index_t[0]] - head_t[edge_index_t[1]])
         r_t = torch.stack([
-            torch.norm(rel_pos_t[:, :2], p=2, dim=-1),
+            torch.linalg.vector_norm(rel_pos_t[:, :2], ord=2, dim=-1),
             angle_between_2d_vectors(
                 ctr_vector=head_vector_t[edge_index_t[1]],
                 nbr_vector=rel_pos_t[:, :2]),
@@ -279,7 +279,7 @@ class SMARTAgentDecoder(nn.Module):
         rel_pos_a2a = pos_s[edge_index_a2a[0]] - pos_s[edge_index_a2a[1]]
         rel_head_a2a = wrap_angle(head_s[edge_index_a2a[0]] - head_s[edge_index_a2a[1]])
         r_a2a = torch.stack([
-            torch.norm(rel_pos_a2a[:, :2], p=2, dim=-1),
+            torch.linalg.vector_norm(rel_pos_a2a[:, :2], ord=2, dim=-1),
             angle_between_2d_vectors(
                 ctr_vector=head_vector_s[edge_index_a2a[1]],
                 nbr_vector=rel_pos_a2a[:, :2]),
@@ -316,7 +316,7 @@ class SMARTAgentDecoder(nn.Module):
         rel_orient_pl2a = wrap_angle(
             orient_pl_base[edge_index_pl2a[0]] - head_s[edge_index_pl2a[1]])
         r_pl2a = torch.stack([
-            torch.norm(rel_pos_pl2a[:, :2], p=2, dim=-1),
+            torch.linalg.vector_norm(rel_pos_pl2a[:, :2], ord=2, dim=-1),
             angle_between_2d_vectors(
                 ctr_vector=head_vector_s[edge_index_pl2a[1]],
                 nbr_vector=rel_pos_pl2a[:, :2]),
@@ -557,7 +557,7 @@ class SMARTAgentDecoder(nn.Module):
             pos_a[:, 1:H_tok] - pos_a[:, :H_tok - 1],
         ], dim=1)
         feat_hist_in = torch.stack([
-            torch.norm(motion_hist[:, :, :2], p=2, dim=-1),
+            torch.linalg.vector_norm(motion_hist[:, :, :2], ord=2, dim=-1),
             angle_between_2d_vectors(
                 ctr_vector=head_vector_a[:, :H_tok],
                 nbr_vector=motion_hist[:, :, :2]),
@@ -790,7 +790,7 @@ class SMARTAgentDecoder(nn.Module):
                                 rel_orient_pl2a = wrap_angle(
                                     orient_pl_base[edge_index_pl2a[0]] - head_q[edge_index_pl2a[1]])
                                 r_pl2a = torch.stack([
-                                    torch.norm(rel_pos_pl2a[:, :2], p=2, dim=-1),
+                                    torch.linalg.vector_norm(rel_pos_pl2a[:, :2], ord=2, dim=-1),
                                     angle_between_2d_vectors(
                                         ctr_vector=head_vec_q[edge_index_pl2a[1]],
                                         nbr_vector=rel_pos_pl2a[:, :2]),
@@ -823,7 +823,7 @@ class SMARTAgentDecoder(nn.Module):
                         rel_pos_t = pos_a[a_ids, abs_r] - pos_q[a_ids]
                         rel_head_t = wrap_angle(head_a[a_ids, abs_r] - head_q[a_ids])
                         r_t = torch.stack([
-                            torch.norm(rel_pos_t[:, :2], p=2, dim=-1),
+                            torch.linalg.vector_norm(rel_pos_t[:, :2], ord=2, dim=-1),
                             angle_between_2d_vectors(
                                 ctr_vector=head_vec_q[a_ids],
                                 nbr_vector=rel_pos_t[:, :2]),
@@ -842,7 +842,7 @@ class SMARTAgentDecoder(nn.Module):
                         rel_pos_a2a = pos_q[edge_index_a2a[0]] - pos_q[edge_index_a2a[1]]
                         rel_head_a2a = wrap_angle(head_q[edge_index_a2a[0]] - head_q[edge_index_a2a[1]])
                         r_a2a = torch.stack([
-                            torch.norm(rel_pos_a2a[:, :2], p=2, dim=-1),
+                            torch.linalg.vector_norm(rel_pos_a2a[:, :2], ord=2, dim=-1),
                             angle_between_2d_vectors(
                                 ctr_vector=head_vec_q[edge_index_a2a[1]],
                                 nbr_vector=rel_pos_a2a[:, :2]),
@@ -862,7 +862,7 @@ class SMARTAgentDecoder(nn.Module):
                         rel_orient_pl2a = wrap_angle(
                             orient_pl_base[edge_index_pl2a[0]] - head_q[edge_index_pl2a[1]])
                         r_pl2a = torch.stack([
-                            torch.norm(rel_pos_pl2a[:, :2], p=2, dim=-1),
+                            torch.linalg.vector_norm(rel_pos_pl2a[:, :2], ord=2, dim=-1),
                             angle_between_2d_vectors(
                                 ctr_vector=head_vec_q[edge_index_pl2a[1]],
                                 nbr_vector=rel_pos_pl2a[:, :2]),
@@ -948,7 +948,7 @@ class SMARTAgentDecoder(nn.Module):
                 head_vector_a[:, nxt] = head_vec_nxt
                 motion_nxt = pos_nxt - pos_a[:, q]
                 feat_nxt_in = torch.stack([
-                    torch.norm(motion_nxt[:, :2], p=2, dim=-1),
+                    torch.linalg.vector_norm(motion_nxt[:, :2], ord=2, dim=-1),
                     angle_between_2d_vectors(
                         ctr_vector=head_vec_nxt,
                         nbr_vector=motion_nxt[:, :2]),

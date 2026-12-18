@@ -59,6 +59,11 @@ from rich.table import Table
 from rich.console import Console
 
 
+def _can_use_fused_adam(params) -> bool:
+    """Return True when PyTorch fused Adam/AdamW CUDA kernel can safely accelerate ``params``."""
+    return bool(params) and all(p.is_cuda and p.is_floating_point() for p in params)
+
+
 def _build_muon_optimizer(
     params,
     lr: float,
@@ -66,7 +71,7 @@ def _build_muon_optimizer(
     eps: float = 1e-8,
     weight_decay: float = 0.0,
 ):
-    """Build native PyTorch 2.15 Muon (2D weights) + AdamW (non-2D params) optimizer."""
+    """Build native PyTorch 2.16 Muon (2D weights) + AdamW (non-2D params) optimizer."""
     return MuonWithAuxAdamW(
         params,
         lr=lr,
@@ -77,7 +82,7 @@ def _build_muon_optimizer(
 
 
 class MuonWithAuxAdamW(torch.optim.Optimizer):
-    """Native PyTorch 2.15 composite optimizer: Muon for 2D weights, AdamW for non-2D params.
+    """Native PyTorch 2.16 composite optimizer: Muon for 2D weights, AdamW for non-2D params.
 
     Replaces ``heavyball.ForeachMuon`` with first-party ``torch.optim.Muon`` (using
     ``adjust_lr_fn="match_rms_adamw"`` so the same learning rate works across 2D and
@@ -119,6 +124,7 @@ class MuonWithAuxAdamW(torch.optim.Optimizer):
                 betas=betas,
                 eps=eps,
                 weight_decay=weight_decay,
+                fused=True if _can_use_fused_adam(aux_params) else None,
             )
             if aux_params
             else None
@@ -353,16 +359,18 @@ class PuffeRL:
             )
 
         # Optimizer
+        policy_params = list(self.policy.parameters())
         if config["optimizer"] == "adam":
             optimizer = torch.optim.Adam(
-                self.policy.parameters(),
+                policy_params,
                 lr=config["learning_rate"],
                 betas=(config["adam_beta1"], config["adam_beta2"]),
                 eps=config["adam_eps"],
+                fused=True if _can_use_fused_adam(policy_params) else None,
             )
         elif config["optimizer"] == "muon":
             optimizer = _build_muon_optimizer(
-                self.policy.parameters(),
+                policy_params,
                 lr=config["learning_rate"],
                 betas=(config["adam_beta1"], config["adam_beta2"]),
                 eps=config["adam_eps"],
@@ -378,8 +386,8 @@ class PuffeRL:
         if logger is None:
             self.logger = NoLogger(config)
 
-        # Learning rate scheduler
-        epochs = config["total_timesteps"] // config["batch_size"]
+        # Learning rate scheduler (T_max >= 1 avoids ZeroDivisionError in PyTorch 2.16 CosineAnnealingLR)
+        epochs = max(1, config["total_timesteps"] // config["batch_size"])
         self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
         self.total_epochs = epochs
 
@@ -971,7 +979,7 @@ class PuffeRL:
                 loss = loss + aux_loss
                 for k, v in aux_logs.items():
                     losses[k] = losses.get(k, 0.0) + v / self.total_minibatches
-            self.amp_context.__enter__()  # TODO: AMP needs some debugging
+            self.amp_context.__exit__(None, None, None)
 
             # This breaks vloss clipping?
             self.values[idx, :-1] = newvalue.detach().float()
@@ -1536,8 +1544,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     policy = policy or load_policy(args, vecenv, env_name)
 
     if "LOCAL_RANK" in os.environ:
-        args["train"]["device"] = torch.cuda.current_device()
-        torch.distributed.init_process_group(backend="nccl", world_size=world_size)
+        current_dev = torch.cuda.current_device()
+        args["train"]["device"] = current_dev
+        torch.distributed.init_process_group(
+            backend="nccl",
+            world_size=world_size,
+            device_id=torch.device("cuda", current_dev),
+        )
         policy = policy.to(local_rank)
         model = torch.nn.parallel.DistributedDataParallel(policy, device_ids=[local_rank], output_device=local_rank)
         if hasattr(policy, "lstm"):
@@ -2010,14 +2023,14 @@ def load_policy(args, vecenv, env_name=""):
         else:
             raise pufferlib.APIUsageError("No run id provided for eval")
 
-        state_dict = torch.load(path, map_location="cpu")
+        state_dict = torch.load(path, map_location="cpu", weights_only=True)
         state_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
         policy.load_state_dict(state_dict)
     if load_path == "latest":
         load_path = max(glob.glob(f"experiments/{env_name}*.pt"), key=os.path.getctime)
 
     if load_path is not None:
-        state_dict = torch.load(load_path, map_location="cpu")
+        state_dict = torch.load(load_path, map_location="cpu", weights_only=True)
         state_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
         policy.load_state_dict(state_dict)
         # state_path = os.path.join(*load_path.split('/')[:-1], 'state.pt')

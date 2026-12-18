@@ -16,11 +16,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-      - name: Check ruff lint and optional lockfile
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Check ruff lint and lockfile
         run: |
           uvx ruff check
-          if [ -f uv.lock ]; then uv lock --check; fi
+          uv lock --check
 
   test:
     runs-on: ubuntu-latest
@@ -30,7 +30,7 @@ jobs:
         python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install native X11/OpenGL build headers for raylib 6.2
@@ -42,7 +42,7 @@ jobs:
         run: |
           uv venv --clear .venv --python ${{ matrix.python-version }}
           uv pip install --python .venv/bin/python \
-            --index-url https://download.pytorch.org/whl/cpu "torch>=2.15.0" "torchvision>=0.29.0"
+            --index-url https://download.pytorch.org/whl/cpu "torch>=2.16.0" "torchvision>=0.29.2"
           uv pip install --python .venv/bin/python \
             "numpy>=2.0" "scikit-build-core>=0.10" "cmake>=3.24" "ninja>=1.11" pytest
           uv build --wheel --no-build-isolation --python .venv/bin/python --out-dir dist

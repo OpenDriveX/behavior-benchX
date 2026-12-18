@@ -298,7 +298,7 @@ class WaymoBinaryDataset(Dataset):
             max_pred_agents = 32
             if int(vehicle2pred.sum().item()) > max_pred_agents:
                 sdc_pos = position[max(0, sdc_index), self.num_historical_steps - 1, :2]
-                dist = torch.norm(position[:, self.num_historical_steps - 1, :2] - sdc_pos, dim=-1)
+                dist = torch.linalg.vector_norm(position[:, self.num_historical_steps - 1, :2] - sdc_pos, ord=2, dim=-1)
                 dist[~vehicle2pred] = float('inf')
                 _, sorted_idx = dist.sort()
                 vehicle2pred.fill_(False)
@@ -458,7 +458,7 @@ class WaymoBinaryDataset(Dataset):
         if vehicle2pred.sum() > max_pred_agents:
             # Keep closest 32 to SDC (matching original SMART clip logic)
             sdc_pos = position[max(0, sdc_index), self.num_historical_steps - 1, :2]
-            dist = torch.norm(position[:, self.num_historical_steps - 1, :2] - sdc_pos, dim=-1)
+            dist = torch.linalg.vector_norm(position[:, self.num_historical_steps - 1, :2] - sdc_pos, ord=2, dim=-1)
             dist[~vehicle2pred] = float('inf')
             _, sorted_idx = dist.sort()
             vehicle2pred.fill_(False)
@@ -608,13 +608,14 @@ def create_dataloaders(config: dict, mode: str = 'pretrain',
     train_sampler = DistributedSampler(train_dataset, shuffle=True) if distributed else None
     val_sampler = DistributedSampler(val_dataset, shuffle=False) if distributed else None
 
+    use_pin_memory = torch.cuda.is_available()
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
         shuffle=(train_sampler is None),
         sampler=train_sampler,
         num_workers=num_workers,
-        pin_memory=True,
+        pin_memory=use_pin_memory,
         drop_last=True,
         collate_fn=_collate_hetero,
     )
@@ -624,7 +625,7 @@ def create_dataloaders(config: dict, mode: str = 'pretrain',
         shuffle=False,
         sampler=val_sampler,
         num_workers=num_workers,
-        pin_memory=True,
+        pin_memory=use_pin_memory,
         drop_last=True,
         collate_fn=_collate_hetero,
     )

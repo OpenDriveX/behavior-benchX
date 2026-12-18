@@ -100,8 +100,9 @@ def setup_distributed():
         rank = int(os.environ['RANK'])
         local_rank = int(os.environ['LOCAL_RANK'])
         world_size = int(os.environ['WORLD_SIZE'])
-        dist.init_process_group('nccl')
         torch.cuda.set_device(local_rank)
+        dist.init_process_group(
+            'nccl', device_id=torch.device('cuda', local_rank))
         return rank, local_rank, world_size
     return 0, 0, 1
 
@@ -152,15 +153,22 @@ class PufferPrediction:
                                             train_cfg.get('data_dir', 'experiments/prediction'))
 
         self.weight_decay = float(train_cfg.get('weight_decay', 0.1))
+        model_params = list(self.model.parameters())
+        use_fused = bool(model_params) and all(
+            p.is_cuda and p.is_floating_point() for p in model_params)
         if self.weight_decay > 0:
             self.optimizer = torch.optim.AdamW(
-                self.model.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+                model_params, lr=self.lr, weight_decay=self.weight_decay,
+                fused=True if use_fused else None)
         else:
             self.optimizer = torch.optim.Adam(
-                self.model.parameters(), lr=self.lr)
+                model_params, lr=self.lr,
+                fused=True if use_fused else None)
         # Use fp32 (matching original SMART precision: 32)
         self.use_amp = str(train_cfg.get('use_amp', 'false')).lower() in ('true', '1', 'yes')
-        self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp)
+        self._amp_device = 'cuda' if str(self.device).startswith('cuda') else 'cpu'
+        self._use_cuda_amp = self.use_amp and self._amp_device == 'cuda'
+        self.scaler = torch.amp.GradScaler('cuda', enabled=self._use_cuda_amp)
         self.epoch = 0
         self.global_step = 0
 
@@ -224,15 +232,15 @@ class PufferPrediction:
         _t_last_log = _t_epoch
 
         for batch in self.train_loader:
-            batch = batch.to(self.device)
+            batch = batch.to(self.device, non_blocking=True)
 
-            with torch.amp.autocast('cuda', enabled=self.use_amp):
+            with torch.amp.autocast(self._amp_device, enabled=self._use_cuda_amp):
                 pred = self.model(batch)
                 losses = self.raw_model.compute_loss(pred)
                 loss = losses['loss']
 
             # Skip NaN/Inf batches to prevent poisoning the model
-            if torch.isnan(loss) or torch.isinf(loss):
+            if not torch.isfinite(loss):
                 nan_batches += 1
                 self.optimizer.zero_grad()
                 continue
@@ -325,8 +333,8 @@ class PufferPrediction:
         _t_last_log = _t_start
 
         for batch in self.val_loader:
-            batch = batch.to(self.device)
-            with torch.amp.autocast('cuda', enabled=self.use_amp):
+            batch = batch.to(self.device, non_blocking=True)
+            with torch.amp.autocast(self._amp_device, enabled=self._use_cuda_amp):
                 pred = self.raw_model(batch)
                 losses = self.raw_model.compute_loss(pred)
 
@@ -375,12 +383,12 @@ class PufferPrediction:
         for batch_idx, batch in enumerate(loader):
             if max_batches is not None and batch_idx >= max_batches:
                 break
-            batch = batch.to(self.device)
+            batch = batch.to(self.device, non_blocking=True)
 
             # Run max_k rollouts (first greedy, rest sampled)
             all_preds = []
             for sample_i in range(max_k):
-                with torch.amp.autocast('cuda', enabled=self.use_amp):
+                with torch.amp.autocast(self._amp_device, enabled=self._use_cuda_amp):
                     result = self.raw_model.inference(
                         batch, greedy=(sample_i == 0))
                 all_preds.append(result['pred_traj'])
@@ -400,14 +408,14 @@ class PufferPrediction:
             ).max(dim=1).indices  # (N,)
 
             # Displacement errors: (max_k, N, T)
-            disps = torch.norm(
-                preds_stack - gt.unsqueeze(0), dim=-1)
+            disps = torch.linalg.vector_norm(
+                preds_stack - gt.unsqueeze(0), ord=2, dim=-1)
             disps = disps * valid.unsqueeze(0).float()
 
             # ADE per sample per agent: (max_k, N)
             ade_per_sample = disps.sum(dim=-1) / num_valid_per_agent.unsqueeze(0)
             # FDE per sample per agent: (max_k, N)
-            fde_per_sample = disps[:, torch.arange(gt.shape[0]), last_valid_idx]
+            fde_per_sample = disps[:, torch.arange(gt.shape[0], device=disps.device), last_valid_idx]
 
             for k in ks:
                 min_ade = ade_per_sample[:k].min(dim=0).values  # (N,)
@@ -433,12 +441,12 @@ class PufferPrediction:
         num_hist = self.raw_model.num_historical_steps
 
         batch = next(iter(loader))
-        batch = batch.to(self.device)
+        batch = batch.to(self.device, non_blocking=True)
 
         # Run rollouts (first greedy, rest top-k sampled)
         all_preds = []
         for si in range(num_samples):
-            with torch.amp.autocast('cuda'):
+            with torch.amp.autocast(self._amp_device, enabled=self._use_cuda_amp):
                 result = self.raw_model.inference(
                     batch, greedy=(si == 0))
             all_preds.append(result['pred_traj'].cpu())
@@ -826,7 +834,7 @@ def pretrain(args):
         batch_size=int(config.get('data', {}).get('batch_size', 4)),
         shuffle=False,
         num_workers=int(config.get('data', {}).get('num_workers', 8)),
-        pin_memory=True,
+        pin_memory=torch.cuda.is_available(),
         collate_fn=val_loader.collate_fn,
     )
 

@@ -36,7 +36,7 @@ jobs:
           new = re.sub(r'(?<!/)docs/assets/', base, txt)
           open("README.md", "w", encoding="utf-8").write(new)
           PY
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.13"
       - name: Build source distribution
@@ -75,7 +75,7 @@ jobs:
           new = re.sub(r'(?<!/)docs/assets/', base, txt)
           open("README.md", "w", encoding="utf-8").write(new)
           PY
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Free disk space on Linux runner for CUDA + PyTorch container build
         if: runner.os == 'Linux'
         run: |
@@ -145,7 +145,7 @@ jobs:
           merge-multiple: true
           path: dist/
       - name: Create GitHub Release with prebuilt wheels
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: dist/*.whl

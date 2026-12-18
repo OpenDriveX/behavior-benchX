@@ -189,7 +189,7 @@ class SMARTMapDecoder(nn.Module):
                     rel_orient_pt2pt = wrap_angle(
                         orient_pt[edge_index_pt2pt[0]] - orient_pt[edge_index_pt2pt[1]])
                     r_pt2pt = torch.stack([
-                        torch.norm(rel_pos_pt2pt[:, :2], p=2, dim=-1),
+                        torch.linalg.vector_norm(rel_pos_pt2pt[:, :2], ord=2, dim=-1),
                         angle_between_2d_vectors(
                             ctr_vector=orient_vector_pt[edge_index_pt2pt[1]],
                             nbr_vector=rel_pos_pt2pt[:, :2]),
@@ -220,7 +220,7 @@ class SMARTMapDecoder(nn.Module):
             rel_orient_pt2pt = wrap_angle(
                 orient_pt[edge_index_pt2pt[0]] - orient_pt[edge_index_pt2pt[1]])
             r_pt2pt = torch.stack([
-                torch.norm(rel_pos_pt2pt[:, :2], p=2, dim=-1),
+                torch.linalg.vector_norm(rel_pos_pt2pt[:, :2], ord=2, dim=-1),
                 angle_between_2d_vectors(
                     ctr_vector=orient_vector_pt[edge_index_pt2pt[1]],
                     nbr_vector=rel_pos_pt2pt[:, :2]),

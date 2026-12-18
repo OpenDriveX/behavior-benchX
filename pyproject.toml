@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.10", "numpy>=2.0", "torch>=2.15"]
+requires = ["scikit-build-core>=0.10", "numpy>=2.0", "torch>=2.16"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -27,8 +27,8 @@ dependencies = [
     "shapely>=2.0",
     "pyyaml>=6.0",
     "tqdm>=4.66",
-    "torch>=2.15.0",
-    "torchvision>=0.29.0",
+    "torch>=2.16.0",
+    "torchvision>=0.29.2",
     "psutil>=6.0",
     "nvidia-ml-py>=12.0",
     "rich>=13.0",
@@ -43,6 +43,7 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "ruff>=0.10",
+    "scikit-build-core>=0.10",
     "cmake>=3.24",
     "ninja>=1.11",
     "cibuildwheel>=2.22",
@@ -111,7 +112,7 @@ build = ["cp312-*", "cp313-*"]
 skip = ["*-musllinux_*", "*-win*", "*-manylinux_i686", "*-macosx_x86_64"]
 build-frontend = { name = "pip", args = ["--no-build-isolation"] }
 config-settings = { "cmake.build-type" = "Release" }
-before-build = "pip install --no-cache-dir torch>=2.15.0 numpy>=2.0 scikit-build-core>=0.10 ninja cmake"
+before-build = "pip install --no-cache-dir torch>=2.16.0 numpy>=2.0 scikit-build-core>=0.10 ninja cmake"
 
 [tool.cibuildwheel.linux]
 archs = ["x86_64"]

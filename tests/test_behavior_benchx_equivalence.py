@@ -832,7 +832,7 @@ def test_trajectory_tokenizer_mutated_codebook_no_stale_cache():
 
 
 def test_native_muon_optimizer_with_lr_scheduler():
-    """Verify PyTorch 2.15 native torch.optim.Muon (2D) + AdamW (non-2D) replaces heavyball."""
+    """Verify PyTorch 2.16 native torch.optim.Muon (2D) + AdamW (non-2D) replaces heavyball."""
     from pufferlib.pufferl import MuonWithAuxAdamW, _build_muon_optimizer
 
     torch.manual_seed(0)
@@ -4962,6 +4962,171 @@ def test_drive_move_dynamics_negative_zero_signbit_preserved(tmp_path: Path):
         assert math.copysign(1.0, h_val) == -1.0, f"Expected -0.0 heading, got {h_val!r}"
     finally:
         env.close()
+
+
+def test_drive_policies_sdpa_and_fused_road_encoder_parity():
+    """Verify Drive policy SDPA (need_weights=False), direct type_embed indexing, and fused road encoding."""
+    import copy
+    from types import SimpleNamespace
+
+    import gymnasium
+    import torch.nn.functional as F
+
+    from pufferlib.ocean.drive import binding
+    from pufferlib.ocean.torch import (
+        DriveConditionedPaper,
+        DriveGameFormer,
+        DriveGameFormerConditioned,
+        DriveLatentWorldModel,
+        DrivePaper,
+        DriveTransformer,
+        _encode_road_objects,
+    )
+
+    def _make_proxy(reward_conditioning: bool = False, dynamics_model: str = "classic"):
+        ego_dim = 10 if dynamics_model == "jerk" else 7
+        max_p, pf = 4, 6
+        max_r, rf = 8, 7
+        cre = binding.CREWARD_FEATURES if reward_conditioning else 0
+        obs_dim = ego_dim + max_p * pf + max_r * rf + cre
+        return SimpleNamespace(
+            dynamics_model=dynamics_model,
+            max_partner_objects=max_p,
+            partner_features=pf,
+            max_road_objects=max_r,
+            road_features=rf,
+            single_observation_space=gymnasium.spaces.Box(-np.inf, np.inf, shape=(obs_dim,), dtype=np.float32),
+            single_action_space=gymnasium.spaces.MultiDiscrete([12] if dynamics_model == "jerk" else [91]),
+        )
+
+    def _make_obs(proxy, batch_size: int = 3, seed: int = 0):
+        gen = torch.Generator().manual_seed(seed)
+        obs_dim = proxy.single_observation_space.shape[0]
+        obs = torch.randn(batch_size, obs_dim, generator=gen, dtype=torch.float32)
+        ego_dim = 10 if proxy.dynamics_model == "jerk" else 7
+        p_end = ego_dim + proxy.max_partner_objects * proxy.partner_features
+        r_end = p_end + proxy.max_road_objects * proxy.road_features
+        road = obs[:, p_end:r_end].view(batch_size, proxy.max_road_objects, proxy.road_features)
+        road[:, :, -1] = torch.randint(0, 7, (batch_size, proxy.max_road_objects), generator=gen).float()
+        # Zero out one partner and one road slot to exercise padding masks
+        partner = obs[:, ego_dim:p_end].view(batch_size, proxy.max_partner_objects, proxy.partner_features)
+        partner[:, -1, :] = 0.0
+        road[:, -1, :] = 0.0
+        return obs
+
+    # 1. Exact forward + backward parity of _encode_road_objects vs explicit F.one_hot + torch.cat
+    torch.manual_seed(42)
+    road_enc = torch.nn.Sequential(
+        torch.nn.Linear(13, 32),
+        torch.nn.LayerNorm(32),
+        torch.nn.GELU(),
+        torch.nn.Linear(32, 32),
+    )
+    road_enc_ref = copy.deepcopy(road_enc)
+    road_in = torch.randn(4, 8, 7)
+    road_in[:, :, -1] = torch.randint(0, 7, (4, 8)).float()
+
+    y_fast = _encode_road_objects(road_enc, road_in, road_features=7)
+    y_ref = road_enc_ref(
+        torch.cat([road_in[:, :, :6], F.one_hot(road_in[:, :, 6].long(), num_classes=7)], dim=2)
+    )
+    torch.testing.assert_close(y_fast, y_ref, atol=1e-6, rtol=1e-6)
+    y_fast.sum().backward()
+    y_ref.sum().backward()
+    for p_fast, p_ref in zip(road_enc.parameters(), road_enc_ref.parameters()):
+        torch.testing.assert_close(p_fast.grad, p_ref.grad, atol=1e-5, rtol=1e-5)
+
+    # 2. Forward + backward smoke and gradient sanity on all updated Drive policies
+    specs = [
+        (DriveTransformer, _make_proxy(), {"input_size": 32, "hidden_size": 32, "num_heads": 4}),
+        (DriveGameFormer, _make_proxy(), {"input_size": 32, "hidden_size": 32, "num_heads": 4, "num_enc_layers": 1}),
+        (
+            DriveGameFormerConditioned,
+            _make_proxy(reward_conditioning=True),
+            {"input_size": 32, "hidden_size": 32, "num_heads": 4, "num_enc_layers": 1},
+        ),
+        (
+            DriveConditionedPaper,
+            _make_proxy(reward_conditioning=True, dynamics_model="jerk"),
+            {"input_size": 32, "hidden_size": 64},
+        ),
+        (DrivePaper, _make_proxy(), {"input_size": 32, "hidden_size": 64}),
+        (DriveLatentWorldModel, _make_proxy(), {"input_size": 32, "hidden_size": 32}),
+    ]
+    for cls, proxy, kwargs in specs:
+        torch.manual_seed(7)
+        policy = cls(proxy, **kwargs)
+        obs = _make_obs(proxy, batch_size=3, seed=11)
+        actions, value = policy(obs)
+        logits = actions[0] if isinstance(actions, (list, tuple)) else actions
+        loss = logits.sum() + value.sum()
+        loss.backward()
+        assert torch.isfinite(loss)
+        if hasattr(policy, "type_embed"):
+            assert policy.type_embed.weight.grad is not None
+            assert torch.isfinite(policy.type_embed.weight.grad).all()
+        if hasattr(policy, "road_encoder"):
+            assert policy.road_encoder[0].weight.grad is not None
+            assert torch.isfinite(policy.road_encoder[0].weight.grad).all()
+
+
+def test_pytorch_216_optimizer_fused_fallback_and_checkpoints():
+    """Verify fused-Adam CPU fallback, hyperparam preservation, and weights_only=True checkpoints."""
+    from pufferlib.prediction.puffer_prediction import PufferPrediction
+    from pufferlib.pufferl import _can_use_fused_adam
+
+    # CPU params fall back safely (not CUDA)
+    cpu_lin = torch.nn.Linear(8, 4)
+    assert _can_use_fused_adam(list(cpu_lin.parameters())) is False
+    assert _can_use_fused_adam([]) is False
+
+    # PufferPrediction preserves AdamW defaults/config hyperparams and disables CUDA AMP on CPU
+    tiny_model = torch.nn.Linear(8, 4)
+    trainer = PufferPrediction(
+        config={"train": {"learning_rate": 3e-4, "weight_decay": 0.01, "use_amp": "true", "max_epochs": 5}},
+        model=tiny_model,
+        train_loader=[],
+        val_loader=[],
+        device="cpu",
+    )
+    assert isinstance(trainer.optimizer, torch.optim.AdamW)
+    pg = trainer.optimizer.param_groups[0]
+    assert trainer.optimizer.defaults["lr"] == pytest.approx(3e-4)
+    assert pg["initial_lr"] == pytest.approx(3e-4)
+    assert pg["lr"] == pytest.approx(3e-4 / 5.0)  # step-0 linear warmup (warmup_epochs=5)
+    assert pg["betas"] == (0.9, 0.999)
+    assert pg["eps"] == pytest.approx(1e-8)
+    assert pg["weight_decay"] == pytest.approx(0.01)
+    assert pg["fused"] is None
+    assert trainer._amp_device == "cpu"
+    assert trainer._use_cuda_amp is False
+
+    # Zero weight_decay path creates Adam with CPU fused fallback and exact defaults
+    trainer_adam = PufferPrediction(
+        config={"train": {"learning_rate": 1e-3, "weight_decay": 0.0, "warmup_epochs": 1, "max_epochs": 5}},
+        model=torch.nn.Linear(8, 4),
+        train_loader=[],
+        val_loader=[],
+        device="cpu",
+    )
+    assert isinstance(trainer_adam.optimizer, torch.optim.Adam)
+    assert not isinstance(trainer_adam.optimizer, torch.optim.AdamW)
+    assert trainer_adam.optimizer.defaults["lr"] == pytest.approx(1e-3)
+    assert trainer_adam.optimizer.param_groups[0]["betas"] == (0.9, 0.999)
+    assert trainer_adam.optimizer.param_groups[0]["eps"] == pytest.approx(1e-8)
+    assert trainer_adam.optimizer.param_groups[0]["fused"] is None
+
+    # Bundled repo checkpoints load cleanly under PyTorch 2.16 weights_only=True
+    repo_root = Path(__file__).resolve().parent.parent
+    for rel in (
+        "weights/simple_ppo.pt",
+        "weights/conditioned_ppo.pt",
+        "weights/SMART_epoch_030.pt",
+    ):
+        ckpt_path = repo_root / rel
+        if ckpt_path.exists():
+            obj = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            assert isinstance(obj, dict) and len(obj) > 0
 
 
 

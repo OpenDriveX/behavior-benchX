@@ -95,7 +95,7 @@ class BaselinePredictionModel(nn.Module):
         dy = hist_pos[:, 1:, 1] - hist_pos[:, :-1, 1]
         cos_h = hist_head[:, 1:].cos()
         sin_h = hist_head[:, 1:].sin()
-        speed = velocity[:, 1:T_h].norm(dim=-1)
+        speed = torch.linalg.vector_norm(velocity[:, 1:T_h], ord=2, dim=-1)
         valid_flag = (hist_valid[:, 1:] & hist_valid[:, :-1]).float()
 
         disp_features = torch.stack([dx, dy, cos_h, sin_h, speed, valid_flag], dim=1)
@@ -230,7 +230,7 @@ class BaselinePredictionModel(nn.Module):
         # Joint WTA: sum endpoint distances per mode across agents in each scene
         gt_endpoint = gt_m[:, -1, :]                    # (M, 2)
         traj_endpoint = traj_m[:, :, -1, :]             # (M, K, 2)
-        endpoint_dist = (traj_endpoint - gt_endpoint.unsqueeze(1)).norm(dim=-1)  # (M, K)
+        endpoint_dist = torch.linalg.vector_norm(traj_endpoint - gt_endpoint.unsqueeze(1), ord=2, dim=-1)  # (M, K)
 
         # Sum per scene
         batch_ids = scene_logits.shape[0]

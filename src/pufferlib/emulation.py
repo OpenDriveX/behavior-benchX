@@ -501,9 +501,9 @@ class GymnaxPufferEnv(pufferlib.PufferEnv):
         self.rng, _rng = jax.random.split(self.rng)
         self.rngs = jax.random.split(_rng, self.num_agents)
         obs, self.state = self.reset_fn(self.rngs, params)
-        from torch.utils import dlpack as torch_dlpack
+        import torch
 
-        self.observations = torch_dlpack.from_dlpack(jax.dlpack.to_dlpack(obs))
+        self.observations = torch.from_dlpack(obs)
         return self.observations, []
 
     def step(self, action):
@@ -514,9 +514,9 @@ class GymnaxPufferEnv(pufferlib.PufferEnv):
         obs, self.state, reward, done, info = self.step_fn(self.rngs, self.state, action, self.env_params)
 
         # Convert JAX array to DLPack, then to PyTorch tensor
-        from torch.utils import dlpack as torch_dlpack
+        import torch
 
-        self.observations = torch_dlpack.from_dlpack(jax.dlpack.to_dlpack(obs))
+        self.observations = torch.from_dlpack(obs)
         self.rewards = np.asarray(reward)
         self.terminals = np.asarray(done)
         infos = [{k: v.mean().item() for k, v in info.items()}]
