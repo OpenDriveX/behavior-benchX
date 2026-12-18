@@ -491,8 +491,8 @@ def test_r12_smart_cuda_ops_parity_and_validation():
         y_cu = fe(continuous_inputs=c)
         ang = c.unsqueeze(-1) * (fe.freqs.weight * (2.0 * np.pi))
         feat = torch.cat([ang.cos(), ang.sin(), c.unsqueeze(-1)], dim=-1)
-        y_ref = fe.to_out(fe.mlps[0](feat[:, 0]) + fe.mlps[1](feat[:, 1]) + fe.mlps[2](feat[:, 2]))
-    assert float((y_cu - y_ref).abs().max().item()) < 5e-5
+        y_fe_ref = fe.to_out(fe.mlps[0](feat[:, 0]) + fe.mlps[1](feat[:, 1]) + fe.mlps[2](feat[:, 2]))
+    assert float((y_cu - y_fe_ref).abs().max().item()) < 5e-5
 
     layer = AttentionLayer(128, 8, 16, dropout=0.0, bipartite=False, has_pos_emb=True).to(dev).eval()
     x = torch.randn(32, 128, device=dev)
@@ -542,7 +542,7 @@ def test_r12_smart_cuda_ops_parity_and_validation():
     w0_big_pad = torch.nn.functional.pad(w0_orig, (0, 0, 0, 40)).contiguous()
     with torch.no_grad():
         y_big_pad = torch.ops.pufferlib.fourier_embed_eval_cuda(c[:256], f_args[0], w0_big_pad, *f_args[2:])
-    assert float((y_big_pad - y_ref[:256]).abs().max().item()) < 5e-5
+    assert float((y_big_pad - y_fe_ref[:256]).abs().max().item()) < 5e-5
     with pytest.raises(RuntimeError):
         torch.ops.pufferlib.fourier_embed_eval_cuda(c[:8], f_args[0], w0_orig, f_args[2].cpu(), *f_args[3:])
     with pytest.raises(RuntimeError):

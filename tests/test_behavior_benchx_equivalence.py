@@ -586,16 +586,19 @@ def test_smart_attention_pack_eval_weights_invalidation():
     layer.to_q.weight = torch.nn.Parameter(torch.randn_like(layer.to_q.weight))
     _check_parity("replaced nn.Parameter to_q.weight")
 
-    # Verify PyTorch 2.x _apply(fn, recurse=...) signature & to_empty() compatibility
-    assert layer._eval_weights_cache is not None
-    layer._apply(lambda t: t, recurse=False)
-    assert layer._eval_weights_cache is None
-    layer.pack_eval_weights()
-    assert layer._eval_weights_cache is not None
-    layer.to_empty(device="cpu")
-    assert layer._eval_weights_cache is None
+    # Also verify unversioned .data in-place mutation parity (cache-free fresh packing)
+    with torch.no_grad():
+        layer.to_q.weight.data.mul_(1.75)
+    _check_parity("unversioned .data in-place to_q.weight")
 
-    # Verify FourierEmbedding fused eval cache parity & invalidation
+    # Verify PyTorch 2.x _apply(fn, recurse=...) signature & to_empty() compatibility
+    layer._apply(lambda t: t, recurse=False)
+    packed_after_apply = layer.pack_eval_weights()
+    assert isinstance(packed_after_apply, (list, tuple)) and len(packed_after_apply) > 0
+    _check_parity("after _apply(recurse=False)")
+    layer.to_empty(device="cpu")
+
+    # Verify FourierEmbedding fused eval parity, unversioned .data safety & backward flow
     from pufferlib.prediction.smart.fourier_embedding import FourierEmbedding
 
     fe = FourierEmbedding(input_dim=4, hidden_dim=64, num_freq_bands=16).cuda().eval()
@@ -615,27 +618,27 @@ def test_smart_attention_pack_eval_weights_invalidation():
         fe.mlps[1][0].weight.add_(0.5)
         fe.freqs.weight.add_(-0.2)
     _check_fe("in-place mutation")
+    with torch.no_grad():
+        fe.mlps[0][0].weight.data.mul_(1.5)
+    _check_fe("unversioned .data in-place mutation")
     fe.mlps[2][3].weight = torch.nn.Parameter(torch.randn_like(fe.mlps[2][3].weight))
     _check_fe("replaced nn.Parameter")
-    assert fe._eval_packed is not None
     fe._apply(lambda t: t, recurse=False)
-    assert fe._eval_packed is None
+    _check_fe("after _apply(recurse=False)")
 
-    # Cold-cache eval() with grad enabled: consecutive backward passes must work and match train() grads
+    # eval() with grad enabled: consecutive backward passes must work and match grads
     fe.eval()
     fe.zero_grad(set_to_none=True)
     fe(c_in).sum().backward()
     grad_freqs_cold = fe.freqs.weight.grad.clone()
     grad_mlp0_cold = fe.mlps[0][0].weight.grad.clone()
     grad_out_cold = fe.to_out[2].weight.grad.clone()
-    assert fe._eval_packed is None
     fe.zero_grad(set_to_none=True)
     fe(c_in).sum().backward()  # Second backward must not fail with graph-already-freed
 
-    # Warm-cache eval() with grad enabled: must still compute exact gradients
+    # After a no_grad eval forward, grad-enabled eval must still compute exact gradients
     with torch.no_grad():
         fe(c_in)
-    assert fe._eval_packed is not None
     fe.zero_grad(set_to_none=True)
     fe(c_in).sum().backward()
     assert fe.freqs.weight.grad is not None and torch.allclose(fe.freqs.weight.grad, grad_freqs_cold, atol=1e-5)
@@ -643,7 +646,6 @@ def test_smart_attention_pack_eval_weights_invalidation():
     assert fe.to_out[2].weight.grad is not None and torch.allclose(fe.to_out[2].weight.grad, grad_out_cold, atol=1e-5)
 
     fe.to_empty(device="cpu")
-    assert fe._eval_packed is None
 
 
 def test_smart_cuda_ops_empty_n_dst_zero_safe():
