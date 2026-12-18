@@ -200,11 +200,12 @@ class SMARTMapDecoder(nn.Module):
                 dst_ptr, src_sorted, perm = build_csr(edge_index_pt2pt, x_pt.size(0))
                 r_sorted = r_pt2pt.index_select(0, perm) if r_pt2pt.size(0) > 0 else r_pt2pt
 
+            zeros_hd = self.pt2pt_layers[0].to_v.bias.new_zeros((self.pt2pt_layers[0].num_heads * self.pt2pt_layers[0].head_dim,))
             for i in range(self.num_layers):
                 layer = self.pt2pt_layers[i]
                 x_pt, _ = attn_eval(
                     x_pt, None, None, r_sorted, dst_ptr, src_sorted,
-                    layer.pack_eval_weights(),
+                    layer.pack_eval_weights(mode="self", zeros_hd=zeros_hd),
                     layer.num_heads, layer.head_dim, layer.scale,
                     True, layer.has_pos_emb, False,
                 )

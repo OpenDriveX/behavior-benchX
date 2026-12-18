@@ -510,6 +510,303 @@ class Evaluator:
         metrics.mean_speed_mps = float(ego_speed_sum) / max(int(ego_speed_steps), 1)
         return collision_snapshots
 
+    def _can_use_pure_c_batch(self) -> bool:
+        """Return True when env_reward_overrides are fully supported by binding.eval_maps_batch."""
+        overrides = self.config.env_reward_overrides or {}
+        if overrides.get("mix_traffic"):
+            return False
+        if overrides.get("placeholder_agents", 0):
+            return False
+        if overrides.get("idm_others"):
+            return False
+        if "control_mode" in overrides or "init_mode" in overrides:
+            return False
+        return True
+
+    def _run_pure_c_batch(
+        self,
+        map_ids: List[int],
+        ego_agent_indices: Dict[int, int],
+        pool_size: int,
+        all_collision_snapshots: List[Dict[str, Any]],
+    ) -> None:
+        """Run all maps in one GIL-free C batch (1..pool_size C threads, zero obs buffers)."""
+        pure_c_cfg = self._extract_pure_c_config()
+        assert pure_c_cfg is not None
+        for mid in map_ids:
+            if mid < 0:
+                raise ValueError(f"map_id must be non-negative, got {mid}")
+
+        overrides = dict(self.config.env_reward_overrides or {})
+        data_root = overrides.get("data_root") or os.environ.get("DRIVE_BINARIES_DATA_ROOT")
+        if not data_root:
+            raise ValueError(
+                "data_root is not specified and environment variable DRIVE_BINARIES_DATA_ROOT is not set"
+            )
+        split = str(overrides.get("split", self.config.split))
+        eval_ini = str(
+            overrides.get("ini_file")
+            or os.path.join(os.path.dirname(__file__), "..", "config", "evaluation.ini")
+        )
+        action_type = str(overrides.get("action_type", self.config.action_type))
+        dynamics_model = str(overrides.get("dynamics_model", self.config.dynamics_model))
+        action_type_flag = 0 if action_type == "discrete" else 1
+        dynamics_flag = 1 if dynamics_model == "jerk" else 0
+        report_interval = int(overrides.get("report_interval", 1))
+        should_end_on_done = 1 if self.config.goal_behavior >= 2 else 0
+
+        c_kwargs: Dict[str, Any] = {
+            "data_root": data_root,
+            "split": split,
+            "ini_file": eval_ini,
+            "human_agent_idx": 0,
+            "episode_length": int(overrides.get("episode_length", self.config.episode_length)),
+            "action_type_override": action_type_flag,
+            "dynamics_model_override": dynamics_flag,
+            "reward_conditioning": int(bool(overrides.get("reward_conditioning", self.config.reward_conditioning))),
+            "creward_deterministic": int(bool(overrides.get("creward_deterministic", self.config.creward_deterministic))),
+            "max_controlled_agents": int(overrides.get("max_controlled_agents", -1)),
+            "idm_others": 0,
+            "init_mode": 0,
+            "control_mode": 4,
+            "init_steps": int(overrides.get("init_steps", 0)),
+            "goal_behavior": int(overrides.get("goal_behavior", self.config.goal_behavior)),
+            "goal_target_distance": float(overrides.get("goal_target_distance", self.config.goal_target_distance)),
+            "goal_lane_change_prob": float(overrides.get("goal_lane_change_prob", self.config.goal_lane_change_prob)),
+            "goal_radius": float(overrides.get("goal_radius", 2.0)),
+            "goal_speed": float(overrides.get("goal_speed", 100.0)),
+            "collision_behavior": int(overrides.get("collision_behavior", self.config.collision_behavior)),
+            "offroad_behavior": int(overrides.get("offroad_behavior", self.config.offroad_behavior)),
+            "termination_mode": int(overrides.get("termination_mode", self.config.termination_mode)),
+            "include_global_state": int(bool(overrides.get("include_global_state", False))),
+            "placeholder_agents": 0,
+            "max_obs_partners": int(overrides.get("max_obs_partners", binding.MAX_OBS_PARTNERS)),
+        }
+        if getattr(self.config, "emit_jerk_ego_obs", False) or overrides.get("emit_jerk_ego_obs"):
+            c_kwargs["emit_jerk_ego_obs"] = 1
+        for rk, default_val in (
+            ("reward_speed_limit", -0.1),
+            ("reward_lane_alignment", 0.0),
+            ("reward_lane_distance", 0.0),
+            ("reward_velocity", 0.0),
+            ("reward_comfort", 0.0),
+            ("reward_l_align", 0.0),
+            ("reward_l_align_vel", 0.5),
+            ("reward_l_center", 0.0),
+            ("reward_l_center_bias", 0.0),
+            ("reward_reverse", 0.0),
+            ("reward_jerk_legacy", 0.0),
+            ("reward_timestep", 0.0),
+        ):
+            val = overrides.get(rk, default_val)
+            if val is not None:
+                c_kwargs[rk] = float(val)
+
+        if c_kwargs["creward_deterministic"]:
+            creward_ego = dict(self.config.creward_ego or {})
+            creward_traffic = Drive._normalize_creward_traffic(self.config.creward_traffic)
+            for field in Drive._CREWARD_FIELDS:
+                c_kwargs[f"creward_ego_{field}"] = float(creward_ego.get(field, 0.0))
+            profiles = creward_traffic or [{}]
+            c_kwargs["creward_traffic_count"] = len(profiles)
+            for pi, prof in enumerate(profiles):
+                for field in Drive._CREWARD_FIELDS:
+                    c_kwargs[f"creward_traffic_{pi}_{field}"] = float(prof.get(field, 0.0))
+
+        MOVEMENT_DYNAMICS = 0
+        MOVEMENT_IDM = 1
+        planner_type = pure_c_cfg["planner_type"]
+        p_sub = pure_c_cfg["planner_cfg"]
+        traffic_type = pure_c_cfg["traffic_type"]
+        t_sub = pure_c_cfg["traffic_cfg"]
+
+        traffic_mode = MOVEMENT_IDM if traffic_type == "idm" else MOVEMENT_DYNAMICS
+        t_tv = float(t_sub.get("target_velocity", 15.0))
+        t_mg = float(t_sub.get("min_gap", 1.0))
+        t_ht = float(t_sub.get("headway_time", 1.5))
+        t_am = float(t_sub.get("accel_max", 1.0))
+        t_dm = float(t_sub.get("decel_max", 2.0))
+
+        pdm_vels = None
+        pdm_offs = None
+        pdm_other_mode = MOVEMENT_DYNAMICS
+        pdm_horizon = 0
+        pdm_target_speed_norm = 0.0
+        pdm_ep_len = int(self.config.episode_length)
+
+        if planner_type == "pdm":
+            from pufferlib.planning.registry import _build_pdm_config
+
+            planner_mode = 2
+            pdm_ep_len_cfg = int(pure_c_cfg.get("pdm_episode_length", 91))
+            pdm_cfg = _build_pdm_config(p_sub, pdm_ep_len_cfg)
+            max_vel_ms = pdm_cfg.max_velocity if pdm_cfg.max_velocity > 0 else pdm_cfg.max_velocity_kmh / 3.6
+            pdm_vels = np.array(
+                [frac * max_vel_ms for frac in pdm_cfg.velocity_fractions for _ in pdm_cfg.lateral_offsets],
+                dtype=np.float32,
+            )
+            pdm_offs = np.array(
+                [off for _ in pdm_cfg.velocity_fractions for off in pdm_cfg.lateral_offsets],
+                dtype=np.float32,
+            )
+            p_tv = float(max_vel_ms)
+            p_mg = float(pdm_cfg.idm_min_gap)
+            p_ht = float(pdm_cfg.idm_headway_time)
+            p_am = float(pdm_cfg.idm_accel_max)
+            p_dm = float(pdm_cfg.idm_decel_max)
+            pdm_other_mode = MOVEMENT_IDM if pdm_cfg.proposal_other_planner == "idm" else MOVEMENT_DYNAMICS
+            pdm_horizon = int(pdm_cfg.horizon)
+            pdm_target_speed_norm = float((pdm_cfg.target_speed_kmh / 3.6) / 100.0)
+            pdm_ep_len = int(pdm_cfg.episode_length)
+        elif planner_type == "idm":
+            planner_mode = 1
+            p_tv = float(p_sub.get("target_velocity", 15.0))
+            p_mg = float(p_sub.get("min_gap", 1.0))
+            p_ht = float(p_sub.get("headway_time", 1.5))
+            p_am = float(p_sub.get("accel_max", 1.0))
+            p_dm = float(p_sub.get("decel_max", 2.0))
+        else:
+            planner_mode = 0
+            p_tv, p_mg, p_ht, p_am, p_dm = 15.0, 1.0, 1.5, 1.0, 2.0
+
+        ego_reqs = [int(ego_agent_indices.get(mid, 0)) for mid in map_ids]
+        if pool_size > 1:
+            log.info(
+                "Running Evaluator across %d GIL-free C threads (%d maps, zero-obs C batch)",
+                pool_size,
+                len(map_ids),
+            )
+        raw_results = binding.eval_maps_batch(
+            map_ids,
+            ego_reqs,
+            int(pool_size),
+            planner_mode,
+            p_tv,
+            p_mg,
+            p_ht,
+            p_am,
+            p_dm,
+            traffic_mode,
+            t_tv,
+            t_mg,
+            t_ht,
+            t_am,
+            t_dm,
+            int(self.config.episode_length),
+            should_end_on_done,
+            report_interval,
+            pdm_vels,
+            pdm_offs,
+            pdm_other_mode,
+            pdm_horizon,
+            pdm_target_speed_norm,
+            pdm_ep_len,
+            **c_kwargs,
+        )
+
+        component_names = Drive.REWARD_COMPONENT_NAMES
+        _keys = ["x", "y", "vx", "vy", "heading", "length", "width"]
+        for map_idx, item in enumerate(raw_results):
+            if item is None:
+                log.warning("  Skipped map %d (ID=%d)", map_idx, map_ids[map_idx])
+                continue
+            (
+                actual_map_id,
+                _ego_action_idx,
+                map_time_s,
+                ep_res,
+                comp_totals,
+                comp_totals_raw,
+                log_tuple,
+                road_lanes,
+            ) = item
+            (
+                total_reward,
+                num_steps,
+                final_goal_distance,
+                ego_speed_sum,
+                ego_speed_steps,
+                planning_time_ms,
+                _has_vec_log,
+                col_payload,
+            ) = ep_res
+
+            metrics = MapMetrics(map_id=int(actual_map_id))
+            metrics.total_reward = float(total_reward)
+            metrics.num_steps = int(num_steps)
+            metrics.final_goal_distance = float(final_goal_distance)
+            metrics.planning_time_ms = float(planning_time_ms)
+            metrics.total_time_s = float(map_time_s)
+
+            at_fault_steps = 0
+            if col_payload is not None and len(col_payload) == 9:
+                col_step, other_idx, col_x, col_y, col_ox, col_oy, er, orr, hist_list = col_payload
+                ego_col = {
+                    "x": float(col_x), "y": float(col_y),
+                    "vx": float(er[2]), "vy": float(er[3]),
+                    "heading": float(er[4]), "length": float(er[5]),
+                    "width": float(er[6]), "type": int(er[7]),
+                }
+                other_col = {
+                    "x": float(col_ox), "y": float(col_oy),
+                    "vx": float(orr[2]), "vy": float(orr[3]),
+                    "heading": float(orr[4]), "length": float(orr[5]),
+                    "width": float(orr[6]), "type": int(orr[7]),
+                }
+                ctype = classify_collision(ego_col, other_col)
+                fault = is_at_fault(
+                    ctype, ego_col, other_col,
+                    entities=road_lanes if road_lanes is not None else [],
+                    ego_position_history=hist_list,
+                )
+                if fault:
+                    at_fault_steps += 1
+                all_collision_snapshots.append({
+                    "map_id": int(actual_map_id),
+                    "step": int(col_step),
+                    "ego": {k: ego_col.get(k, 0) for k in _keys},
+                    "other": {k: other_col.get(k, 0) for k in _keys},
+                    "collision_type": ctype.name if hasattr(ctype, "name") else str(ctype),
+                    "at_fault": fault,
+                    "ego_position_history": hist_list,
+                })
+
+            if log_tuple is not None:
+                (
+                    completion_rate,
+                    collision_rate,
+                    offroad_rate,
+                    episode_return,
+                    score,
+                    lane_alignment_rate,
+                    lane_distance_count,
+                    comfort_violations,
+                    lane_aligned_steps,
+                    lane_distance_avg,
+                ) = log_tuple
+                metrics.goal_reached = completion_rate > 0 if completion_rate != -1 else False
+                metrics.collision_rate = float(collision_rate)
+                metrics.offroad_rate = float(offroad_rate)
+                metrics.episode_return = float(episode_return)
+                metrics.score = float(score)
+                metrics.lane_alignment_rate = float(lane_alignment_rate)
+                steps_alive = max(float(lane_distance_count), 1.0)
+                metrics.score_comfort = max(0.0, 1.0 - min(float(comfort_violations) / (3.0 * steps_alive), 1.0))
+                metrics.score_l_align = max(0.0, min(float(lane_aligned_steps) / steps_alive, 1.0))
+                metrics.score_l_center = max(0.0, 1.0 - min(float(lane_distance_avg) / 2.0, 1.0))
+
+            metrics.at_fault_collision_rate = 1.0 if at_fault_steps > 0 else 0.0
+            metrics.mean_speed_mps = float(ego_speed_sum) / max(int(ego_speed_steps), 1)
+            metrics.reward_components = {
+                name: float(comp_totals[i]) for i, name in enumerate(component_names)
+            }
+            metrics.reward_components_raw = {
+                name: float(comp_totals_raw[i]) for i, name in enumerate(component_names)
+            }
+            self.all_metrics.append(metrics)
+
+        self._print_dashboard(force=True)
+
     def run(self, map_ids: List[int], ego_agent_indices: Optional[Dict[int, int]] = None) -> Dict[str, Any]:
         """
         Run evaluation on specified maps sequentially.
@@ -539,7 +836,13 @@ class Evaluator:
         pool_size = self._resolve_num_workers(map_ids)
         self.resolved_num_workers = pool_size
 
-        if pool_size <= 1:
+        if (
+            self._can_use_c_thread_pool()
+            and hasattr(binding, "eval_maps_batch")
+            and self._can_use_pure_c_batch()
+        ):
+            self._run_pure_c_batch(map_ids, ego_agent_indices, pool_size, all_collision_snapshots)
+        elif pool_size <= 1:
             for map_idx, map_id in enumerate(map_ids):
                 ego_idx = ego_agent_indices.get(map_id, 0)
                 metrics, snapshots = self._evaluate_map(map_idx, map_id, ego_agent_idx=ego_idx)

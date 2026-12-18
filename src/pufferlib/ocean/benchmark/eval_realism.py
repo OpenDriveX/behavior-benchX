@@ -736,6 +736,14 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
             "heading": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
             "id": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.int32),
         }
+        is_det = (
+            getattr(env, "goal_behavior", 0) != 5
+            and not (getattr(env, "reward_conditioning", 0) and not getattr(env, "creward_deterministic", False))
+        )
+        valid_buf = np.empty(
+            (total_agents, 1 if (is_det and num_rollouts > 1) else num_rollouts, sim_steps),
+            dtype=bool,
+        )
         mv_mode = 1 if planner_type == "idm" else 0
         tv = float(type_cfg.get("target_velocity", 15.0))
         binding.vec_rollout_c_native(
@@ -754,17 +762,15 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
             map_sim["z"],
             map_sim["heading"],
             map_sim["id"],
+            int(getattr(env, "num_workers", 1)),
+            valid_buf,
         )
         env.tick = sim_steps
-        is_det = (
-            getattr(env, "goal_behavior", 0) != 5
-            and not (getattr(env, "reward_conditioning", 0) and not getattr(env, "creward_deterministic", False))
+        map_sim_valid = (
+            np.broadcast_to(valid_buf, (total_agents, num_rollouts, sim_steps))
+            if valid_buf.shape[1] != num_rollouts
+            else valid_buf
         )
-        if is_det and num_rollouts > 1:
-            v0 = _detect_sim_valid(map_sim["x"][:, 0, :])
-            map_sim_valid = np.broadcast_to(v0[:, None, :], (total_agents, num_rollouts, sim_steps)).copy()
-        else:
-            map_sim_valid = _detect_sim_valid(map_sim["x"])
     else:
         map_sim = {
             "x": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.float32),
@@ -1180,9 +1186,56 @@ def _warn_duplicate_scenario_ids(gt, num_envs: int) -> bool:
 
 def _compute_and_collect(evaluator, gt, sim, sim_valid, agent_state, road_edges, num_rollouts):
     """Apply sim_valid masking to GT, compute WOSAC metrics, return DataFrame."""
-    sim_valid_all = np.all(sim_valid, axis=1, keepdims=True)
-    n_excluded = int(np.sum(gt["valid"].astype(bool) & ~sim_valid_all))
-    gt["valid"] = gt["valid"] * sim_valid_all.astype(gt["valid"].dtype)
+    n_excluded = None
+    gt_val = gt["valid"]
+    if (
+        isinstance(gt_val, np.ndarray)
+        and isinstance(sim_valid, np.ndarray)
+        and gt_val.ndim == 3
+        and sim_valid.ndim == 3
+        and gt_val.shape[1] == 1
+        and gt_val.flags.c_contiguous
+        and gt_val.flags.writeable
+    ):
+        try:
+            import pufferlib._C  # noqa: F401
+            mask_op = getattr(torch.ops.pufferlib, "wosac_apply_sim_valid_mask_cpu", None)
+        except ImportError:
+            mask_op = None
+        if mask_op is not None:
+            # Zero-copy collapse when sim_valid is a deterministic broadcast view (stride[1] == 0);
+            # unwrap writable base buffer when broadcast_to made a read-only view so torch.from_numpy emits 0 warnings.
+            sv_eff = sim_valid[:, :1, :] if (sim_valid.shape[1] > 1 and sim_valid.strides[1] == 0) else sim_valid
+            if not sv_eff.flags.writeable:
+                base = sv_eff.base
+                if (
+                    isinstance(base, np.ndarray)
+                    and base.shape == sv_eff.shape
+                    and base.dtype == sv_eff.dtype
+                    and base.flags.c_contiguous
+                    and base.flags.writeable
+                ):
+                    sv_eff = base
+                else:
+                    sv_eff = np.array(sv_eff, copy=True, order="C")
+            elif not sv_eff.flags.c_contiguous:
+                sv_eff = np.ascontiguousarray(sv_eff)
+            from pufferlib.hardware import resolve_wosac_metric_workers
+            raw_nw = getattr(evaluator, "_raw_num_workers", 1)
+            n_workers = resolve_wosac_metric_workers(
+                raw_nw, num_maps=max(1, int(gt_val.shape[0])), num_rollouts=max(1, int(sv_eff.shape[1]))
+            )
+            n_excluded = int(
+                mask_op(
+                    torch.from_numpy(gt_val),
+                    torch.from_numpy(sv_eff),
+                    int(n_workers),
+                )
+            )
+    if n_excluded is None:
+        sim_valid_all = np.all(sim_valid, axis=1, keepdims=True)
+        n_excluded = int(np.sum(gt["valid"].astype(bool) & ~sim_valid_all))
+        gt["valid"] = gt["valid"] * sim_valid_all.astype(gt["valid"].dtype)
     if n_excluded > 0:
         log.info("Excluded %d agent-steps where sim agent was removed but GT was valid", n_excluded)
 
@@ -1676,6 +1729,7 @@ def main():
         max_controlled_agents=-1,
         use_all_maps=True,
         ini_file=realism_ini,
+        num_workers=hw_plan.num_workers,
         **env_extra_kwargs,
     )
 

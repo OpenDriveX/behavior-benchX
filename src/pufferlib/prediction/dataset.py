@@ -18,15 +18,20 @@ from torch.utils.data import ConcatDataset, DataLoader, Dataset
 from pufferlib.prediction.binary_reader import list_binary_files, read_binary_scenario
 from pufferlib.prediction.map_tokenizer import load_map_codebook, tokenize_roads, tokenize_roads_prepacked
 from pufferlib.prediction.smart.graph_data import Batch, HeteroData
-from pufferlib.prediction.trajectory_tokenizer import compute_token_data, load_motion_codebook
+from pufferlib.prediction.trajectory_tokenizer import (
+    _get_codebook_blas_views,
+    compute_token_data,
+    load_motion_codebook,
+)
 
 _DS_CPP_PROBED = False
 _READ_FAST_OP = None
 _CLEAN_TRAJ_OP = None
+_FINALIZE_AGENT_OP = None
 
 
 def _get_dataset_cpp_ops():
-    global _DS_CPP_PROBED, _READ_FAST_OP, _CLEAN_TRAJ_OP
+    global _DS_CPP_PROBED, _READ_FAST_OP, _CLEAN_TRAJ_OP, _FINALIZE_AGENT_OP
     if not _DS_CPP_PROBED:
         _DS_CPP_PROBED = True
         try:
@@ -34,9 +39,10 @@ def _get_dataset_cpp_ops():
 
             _READ_FAST_OP = getattr(torch.ops.pufferlib, "read_binary_scenario_tensors_cpu", None)
             _CLEAN_TRAJ_OP = getattr(torch.ops.pufferlib, "clean_agent_trajectories_cpu", None)
+            _FINALIZE_AGENT_OP = getattr(torch.ops.pufferlib, "finalize_agent_metadata_cpu", None)
         except (ImportError, AttributeError):
             pass
-    return _READ_FAST_OP, _CLEAN_TRAJ_OP
+    return _READ_FAST_OP, _CLEAN_TRAJ_OP, _FINALIZE_AGENT_OP
 
 
 class WaymoBinaryDataset(Dataset):
@@ -89,11 +95,17 @@ class WaymoBinaryDataset(Dataset):
 
         self.map_codebook = load_map_codebook()
         motion_data = load_motion_codebook()
-        codebook_veh = motion_data.get("_ro_token", motion_data["token"])["veh"]  # (2048, 4, 2)
+        cb_map = motion_data.get("_ro_token", motion_data["token"])
+        codebook_veh = cb_map["veh"]  # (2048, 4, 2)
         if num_actions > 0 and num_actions < codebook_veh.shape[0]:
             self.motion_codebook_veh = codebook_veh[:num_actions]
+            self._motion_handles = None
         else:
             self.motion_codebook_veh = codebook_veh
+            _, _, _, _, _, h_veh = _get_codebook_blas_views(cb_map["veh"])
+            _, _, _, _, _, h_ped = _get_codebook_blas_views(cb_map["ped"])
+            _, _, _, _, _, h_cyc = _get_codebook_blas_views(cb_map["cyc"])
+            self._motion_handles = (h_veh, h_ped, h_cyc) if (h_veh > 0 and h_ped > 0 and h_cyc > 0) else None
 
     def __len__(self):
         return len(self.file_list)
@@ -111,20 +123,20 @@ class WaymoBinaryDataset(Dataset):
                 return torch.load(cache_path, weights_only=False)
             self.cache_misses += 1
 
-        _read_fast, _ = _get_dataset_cpp_ops()
+        _read_fast, _, _ = _get_dataset_cpp_ops()
 
         if _read_fast is not None:
             T = self.num_historical_steps + self.num_future_steps
             pos_t, head_t, vel_t, valid_t, type_t, shape_t, sdc_t, px_t, py_t, off_t, rtype_t, pltype_t = _read_fast(
                 filepath, T
             )
-            data = self._process_tensors(
-                pos_t.numpy(),
-                head_t.numpy(),
-                vel_t.numpy(),
-                valid_t.numpy(),
-                type_t.numpy(),
-                shape_t.numpy(),
+            data = self._process_tensors_torch(
+                pos_t,
+                head_t,
+                vel_t,
+                valid_t,
+                type_t,
+                shape_t,
                 int(sdc_t.item()),
                 prepacked_roads=(px_t, py_t, off_t, rtype_t, pltype_t),
             )
@@ -199,6 +211,125 @@ class WaymoBinaryDataset(Dataset):
 
         return self._process_tensors(pos_np, head_np, vel_np, valid_np, type_np, shape_np, sdc_index, roads=roads)
 
+    def _process_tensors_torch(
+        self,
+        position: torch.Tensor,
+        heading: torch.Tensor,
+        velocity: torch.Tensor,
+        valid_mask: torch.Tensor,
+        agent_type: torch.Tensor,
+        shape: torch.Tensor,
+        sdc_index: int,
+        prepacked_roads: tuple[torch.Tensor, ...],
+    ) -> HeteroData:
+        """Pure-PyTorch zero-NumPy-ping-pong HeteroData builder for C++ _read_fast path."""
+        N, T, _ = position.shape
+
+        if self.max_agents > 0 and N > self.max_agents and sdc_index >= 0:
+            t_ref = self.num_historical_steps - 1
+            pos_ref = position[:, t_ref].to(torch.float64)
+            diff = pos_ref - pos_ref[sdc_index]
+            distances = diff[:, 0] * diff[:, 0] + diff[:, 1] * diff[:, 1]
+            sorted_idx = torch.argsort(distances, stable=True)[:self.max_agents]
+            position = position.index_select(0, sorted_idx).contiguous()
+            heading = heading.index_select(0, sorted_idx).contiguous()
+            velocity = velocity.index_select(0, sorted_idx).contiguous()
+            valid_mask = valid_mask.index_select(0, sorted_idx).contiguous()
+            agent_type = agent_type.index_select(0, sorted_idx).contiguous()
+            shape = shape.index_select(0, sorted_idx).contiguous()
+            matches = (sorted_idx == sdc_index).nonzero(as_tuple=False)
+            sdc_index = int(matches[0].item()) if matches.numel() > 0 else 0
+            N = int(sorted_idx.shape[0])
+
+        t_center = self.num_historical_steps - 1
+        sdc_i = max(0, min(sdc_index, N - 1))
+        if bool(valid_mask[sdc_i, t_center].item()):
+            center_pos = position[sdc_i, t_center].clone()
+        else:
+            valid_t = valid_mask[sdc_i].nonzero(as_tuple=False)
+            if valid_t.numel() > 0:
+                center_pos = position[sdc_i, int(valid_t[0].item())].clone()
+            else:
+                center_pos = torch.zeros(2, dtype=torch.float32)
+
+        _, _clean_traj, _finalize_agent = _get_dataset_cpp_ops()
+        if _clean_traj is not None:
+            _clean_traj(position, heading, velocity, valid_mask, center_pos)
+        else:
+            return self._process_tensors(
+                position.numpy(),
+                heading.numpy(),
+                velocity.numpy(),
+                valid_mask.numpy(),
+                agent_type.numpy(),
+                shape.numpy(),
+                sdc_index,
+                prepacked_roads=prepacked_roads,
+            )
+
+        token_data = compute_token_data(
+            positions=position,
+            headings=heading,
+            valid_masks=valid_mask,
+            shift=self.shift,
+            codebook=self.motion_codebook_veh,
+            agent_types=agent_type,
+            center_pos=center_pos,
+            motion_handles=self._motion_handles,
+        )
+
+        # Single-thread C++ helper: centers position in-place + computes token_valid + category
+        if _finalize_agent is not None:
+            token_valid, category = _finalize_agent(
+                position, valid_mask, center_pos, int(sdc_index), int(self.num_historical_steps), int(self.shift), 32
+            )
+        else:
+            position.sub_(center_pos)
+            num_tokens = (T - 1) // self.shift
+            end_idx = num_tokens * self.shift
+            token_valid = (
+                valid_mask[:, self.shift:end_idx + 1:self.shift]
+                & valid_mask[:, :end_idx - self.shift + 1:self.shift]
+            )
+            category = torch.zeros(N, dtype=torch.long)
+            vehicle2pred = valid_mask[:, self.num_historical_steps:].any(dim=1)
+            if 0 <= sdc_index < N:
+                vehicle2pred[sdc_index] = False
+            max_pred_agents = 32
+            if int(vehicle2pred.sum().item()) > max_pred_agents:
+                sdc_pos = position[max(0, sdc_index), self.num_historical_steps - 1, :2]
+                dist = torch.norm(position[:, self.num_historical_steps - 1, :2] - sdc_pos, dim=-1)
+                dist[~vehicle2pred] = float('inf')
+                _, sorted_idx = dist.sort()
+                vehicle2pred.fill_(False)
+                vehicle2pred[sorted_idx[:max_pred_agents]] = True
+            category[vehicle2pred] = 3
+            if 0 <= sdc_index < N:
+                category[sdc_index] = 5
+
+        map_data = tokenize_roads_prepacked(
+            *prepacked_roads, self.map_codebook, center_pos=center_pos, include_edge_index=False
+        )
+
+        data = HeteroData()
+        data['agent'] = {
+            'position': position,
+            'heading': heading,
+            'velocity': velocity,
+            'valid_mask': valid_mask,
+            'type': agent_type,
+            'shape': shape,
+            'category': category,
+            'num_nodes': N,
+            'av_index': max(0, sdc_index),
+            'token_pos': token_data['token_pos'],
+            'token_heading': token_data['token_heading'],
+            'token_idx': token_data['token_idx'],
+            'agent_valid_mask': token_valid,
+        }
+        data['pt_token'] = map_data['pt_token']
+        return data
+
     def _process_tensors(
         self,
         pos_np: np.ndarray,
@@ -252,7 +383,7 @@ class WaymoBinaryDataset(Dataset):
         center_pos = torch.from_numpy(center_pos_np)
 
         # --- Fill invalid positions with nearest valid + clean >1.0 rad heading jumps ---
-        _, _clean_traj = _get_dataset_cpp_ops()
+        _, _clean_traj, _ = _get_dataset_cpp_ops()
         if _clean_traj is not None and position.is_contiguous() and heading.is_contiguous() and velocity.is_contiguous() and valid_mask.is_contiguous():
             _clean_traj(position, heading, velocity, valid_mask, center_pos)
         else:

@@ -68,15 +68,6 @@ class AttentionLayer(nn.Module):
         self.ff_prenorm = nn.LayerNorm(hidden_dim)
         self.ff_postnorm = nn.LayerNorm(hidden_dim)
         self.apply(weight_init)
-        self._eval_weights_key = None
-        self._eval_weights_cache = None
-        self._eval_weights_refs = None
-
-    def _apply(self, fn, recurse=True):
-        self._eval_weights_key = None
-        self._eval_weights_cache = None
-        self._eval_weights_refs = None
-        return super()._apply(fn, recurse=recurse)
 
     def _pack_cpu_r_weights(self):
         """Pack contiguous (pr_w, pr_b, w_krvr_t, b_krvr) on demand for CPU eval fused edge attention."""
@@ -92,89 +83,54 @@ class AttentionLayer(nn.Module):
                 b_krvr,
             )
 
-    def pack_eval_weights(self):
-        """Pack and cache contiguous fused weights for C++/CUDA eval kernels."""
-        if self.has_pos_emb:
-            refs = (
-                self.attn_prenorm_x_src.weight,
-                self.attn_prenorm_x_src.bias,
-                self.attn_prenorm_x_dst.weight,
-                self.attn_prenorm_x_dst.bias,
-                self.attn_prenorm_r.weight,
-                self.attn_prenorm_r.bias,
-                self.to_q.weight,
-                self.to_q.bias,
-                self.to_k.weight,
-                self.to_v.weight,
-                self.to_v.bias,
-                self.to_k_r.weight,
-                self.to_v_r.weight,
-                self.to_v_r.bias,
-                self.to_s.weight,
-                self.to_s.bias,
-                self.to_g.weight,
-                self.to_g.bias,
-                self.to_out.weight,
-                self.to_out.bias,
-                self.attn_postnorm.weight,
-                self.attn_postnorm.bias,
-                self.ff_prenorm.weight,
-                self.ff_prenorm.bias,
-                self.ff_mlp[0].weight,
-                self.ff_mlp[0].bias,
-                self.ff_mlp[3].weight,
-                self.ff_mlp[3].bias,
-                self.ff_postnorm.weight,
-                self.ff_postnorm.bias,
-            )
-        else:
-            refs = (
-                self.attn_prenorm_x_src.weight,
-                self.attn_prenorm_x_src.bias,
-                self.attn_prenorm_x_dst.weight,
-                self.attn_prenorm_x_dst.bias,
-                self.to_q.weight,
-                self.to_q.bias,
-                self.to_k.weight,
-                self.to_v.weight,
-                self.to_v.bias,
-                self.to_s.weight,
-                self.to_s.bias,
-                self.to_g.weight,
-                self.to_g.bias,
-                self.to_out.weight,
-                self.to_out.bias,
-                self.attn_postnorm.weight,
-                self.attn_postnorm.bias,
-                self.ff_prenorm.weight,
-                self.ff_prenorm.bias,
-                self.ff_mlp[0].weight,
-                self.ff_mlp[0].bias,
-                self.ff_mlp[3].weight,
-                self.ff_mlp[3].bias,
-                self.ff_postnorm.weight,
-                self.ff_postnorm.bias,
-            )
-        key = tuple((id(t), t.data_ptr(), t.device, t.dtype, t._version) for t in refs)
-        if self._eval_weights_cache is not None and self._eval_weights_key == key:
-            return self._eval_weights_cache
+    def pack_eval_weights(
+        self,
+        mode: str = "all",
+        zeros_hd: torch.Tensor | None = None,
+    ) -> list[torch.Tensor]:
+        """Pack fresh live layer weights for fused C++/CUDA eval (.data mutation safe).
 
+        ``mode`` avoids building unused concatenated projections:
+        - ``"self"``: only builds ``w_qkvgs``/``b_qkvgs`` (slices ``w_kv``/``b_kv`` zero-copy).
+        - ``"cross"``: only builds ``w_qgs``/``b_qgs`` and ``w_kv``/``b_kv``.
+        - ``"temporal"``: builds ``w_qkvgs``/``b_qkvgs`` and ``w_qgs``/``b_qgs`` (slices ``w_kv``/``b_kv`` zero-copy).
+        - ``"all"``: builds all projections (default, backwards compatible).
+        """
         with torch.no_grad():
             hd = self.num_heads * self.head_dim
-            zeros_hd = self.to_v.bias.new_zeros((hd,))
+            if zeros_hd is None:
+                zeros_hd = self.to_v.bias.new_zeros((hd,))
+            empty = self.to_q.weight.new_empty((0,))
             w_g1 = self.to_g.weight[:, :hd].contiguous()
             w_g2 = self.to_g.weight[:, hd:].contiguous()
 
-            w_qgs = torch.cat((self.to_q.weight, w_g2, self.to_s.weight), dim=0).contiguous()
-            b_qgs = torch.cat((self.to_q.bias, self.to_g.bias, self.to_s.bias), dim=0).contiguous()
-            w_kv = torch.cat((self.to_k.weight, self.to_v.weight), dim=0).contiguous()
-            b_kv = torch.cat((zeros_hd, self.to_v.bias), dim=0).contiguous()
-            w_qkvgs = torch.cat(
-                (self.to_q.weight, self.to_k.weight, self.to_v.weight, w_g2, self.to_s.weight), dim=0
-            ).contiguous()
-            b_qkvgs = torch.cat(
-                (self.to_q.bias, zeros_hd, self.to_v.bias, self.to_g.bias, self.to_s.bias), dim=0
-            ).contiguous()
+            if mode == "self":
+                w_qkvgs = torch.cat(
+                    (self.to_q.weight, self.to_k.weight, self.to_v.weight, w_g2, self.to_s.weight), dim=0
+                ).contiguous()
+                b_qkvgs = torch.cat(
+                    (self.to_q.bias, zeros_hd, self.to_v.bias, self.to_g.bias, self.to_s.bias), dim=0
+                ).contiguous()
+                w_qgs = b_qgs = empty
+                w_kv = w_qkvgs.narrow(0, hd, 2 * hd)
+                b_kv = b_qkvgs.narrow(0, hd, 2 * hd)
+            elif mode == "cross":
+                w_qgs = torch.cat((self.to_q.weight, w_g2, self.to_s.weight), dim=0).contiguous()
+                b_qgs = torch.cat((self.to_q.bias, self.to_g.bias, self.to_s.bias), dim=0).contiguous()
+                w_kv = torch.cat((self.to_k.weight, self.to_v.weight), dim=0).contiguous()
+                b_kv = torch.cat((zeros_hd, self.to_v.bias), dim=0).contiguous()
+                w_qkvgs = b_qkvgs = empty
+            else:
+                w_qgs = torch.cat((self.to_q.weight, w_g2, self.to_s.weight), dim=0).contiguous()
+                b_qgs = torch.cat((self.to_q.bias, self.to_g.bias, self.to_s.bias), dim=0).contiguous()
+                w_qkvgs = torch.cat(
+                    (self.to_q.weight, self.to_k.weight, self.to_v.weight, w_g2, self.to_s.weight), dim=0
+                ).contiguous()
+                b_qkvgs = torch.cat(
+                    (self.to_q.bias, zeros_hd, self.to_v.bias, self.to_g.bias, self.to_s.bias), dim=0
+                ).contiguous()
+                w_kv = w_qkvgs.narrow(0, hd, 2 * hd)
+                b_kv = b_qkvgs.narrow(0, hd, 2 * hd)
 
             if self.has_pos_emb:
                 pr_w = self.attn_prenorm_r.weight.contiguous()
@@ -182,7 +138,6 @@ class AttentionLayer(nn.Module):
                 w_krvr = torch.cat((self.to_k_r.weight, self.to_v_r.weight), dim=0).contiguous()
                 b_krvr = torch.cat((zeros_hd, self.to_v_r.bias), dim=0).contiguous()
             else:
-                empty = self.to_q.weight.new_empty((0,))
                 pr_w = pr_b = w_krvr = b_krvr = empty
 
             packed = [
@@ -214,14 +169,15 @@ class AttentionLayer(nn.Module):
                 w_qkvgs,
                 b_qkvgs,
             ]
-        self._eval_weights_key = key
-        self._eval_weights_cache = packed
-        self._eval_weights_refs = refs
         return packed
 
-    def precompute_kv_packed(self, x_src: torch.Tensor) -> torch.Tensor:
+    def precompute_kv_packed(
+        self,
+        x_src: torch.Tensor,
+        packed_weights: list[torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Compute packed (N_src, 2*H*D) [K, V] via single fused GEMM."""
-        w = self.pack_eval_weights()
+        w = self.pack_eval_weights(mode="cross") if packed_weights is None else packed_weights
         x_src_norm = self.attn_prenorm_x_src(x_src)
         return torch.nn.functional.linear(x_src_norm, w[8], w[9]).contiguous()
 

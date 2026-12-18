@@ -116,6 +116,7 @@ class Drive(pufferlib.PufferEnv):
                                # For traffic: either a dict (single profile) or
                                # a list of dicts/tuples (multiple profiles,
                                # cycled per-agent by entity index).
+        num_workers="auto",    # Parallel C threads for multi-map init/reset/rollout ("auto" or positive int)
     ):
         # env
         self.dt = dt
@@ -296,6 +297,28 @@ class Drive(pufferlib.PufferEnv):
         if self.mix_traffic and self.ppo_fraction < 1.0:
             shared_num_agents = max(1, int(num_agents * self.ppo_fraction))
 
+        # Resolve parallel C worker count for multi-map init/reset/rollout.
+        # Manual positive integer ALWAYS wins. Under "auto", enable multi-threading only
+        # for multi-map batch evaluation (use_all_maps=True, map_id<0, num_maps>=8) in MainProcess
+        # so single-map Evaluator / RL worker processes never oversubscribe or pay probe overhead.
+        if num_workers is None or (isinstance(num_workers, str) and num_workers.strip().lower() == "auto"):
+            if use_all_maps and self.map_id < 0 and num_maps >= 8:
+                import multiprocessing as _mp
+                if _mp.current_process().name == "MainProcess":
+                    from pufferlib.hardware import resolve_num_workers
+                    self.num_workers = resolve_num_workers(
+                        "auto", workload="drive_eval", num_items=num_maps
+                    )
+                else:
+                    self.num_workers = 1
+            else:
+                self.num_workers = 1
+        else:
+            from pufferlib.hardware import resolve_num_workers
+            self.num_workers = resolve_num_workers(
+                num_workers, workload="drive_eval", num_items=max(1, num_maps)
+            )
+
         # Iterate through all maps to count total agents that can be initialized for each map
         # Retain MapAsset handles in a capsule so env_init reuses them even when num_envs > 128.
         agent_offsets, map_ids, num_envs, preloaded_assets = binding.shared_with_assets(
@@ -313,6 +336,7 @@ class Drive(pufferlib.PufferEnv):
             goal_lane_change_prob=self.goal_lane_change_prob,
             use_all_maps=use_all_maps,
             map_id=self.map_id,
+            num_workers=self.num_workers,
             **self._extra_c_kwargs(),
         )
 
@@ -335,70 +359,62 @@ class Drive(pufferlib.PufferEnv):
         self.reward_components_raw = np.zeros(
             (self.num_agents, len(self.REWARD_COMPONENT_NAMES)), dtype=np.float32
         )
-        env_ids = []
-        for i in range(num_envs):
-            cur = agent_offsets[i]
-            nxt = agent_offsets[i + 1]
-            env_id = binding.env_init(
-                self.observations[cur:nxt],
-                self.actions[cur:nxt],
-                self.rewards[cur:nxt],
-                self.terminals[cur:nxt],
-                self.truncations[cur:nxt],
-                seed,
-                action_type=self._action_type_flag,
-                human_agent_idx=human_agent_idx,
-                reward_vehicle_collision=reward_vehicle_collision,
-                reward_offroad_collision=reward_offroad_collision,
-                reward_speed_limit=self.reward_speed_limit,
-                reward_lane_alignment=self.reward_lane_alignment,
-                reward_lane_distance=self.reward_lane_distance,
-                reward_velocity=self.reward_velocity,
-                reward_comfort=self.reward_comfort,
-                reward_l_align=self.reward_l_align,
-                reward_l_align_vel=self.reward_l_align_vel,
-                reward_l_center=self.reward_l_center,
-                reward_l_center_bias=self.reward_l_center_bias,
-                reward_reverse=self.reward_reverse,
-                reward_jerk_legacy=self.reward_jerk_legacy,
-                reward_conditioning=self.reward_conditioning,
-                reward_timestep=self.reward_timestep,
-                reward_goal=reward_goal,
-                reward_goal_post_respawn=reward_goal_post_respawn,
-                goal_radius=goal_radius,
-                goal_speed=goal_speed,
-                goal_behavior=self.goal_behavior,
-                goal_target_distance=self.goal_target_distance,
-                goal_lane_change_prob=self.goal_lane_change_prob,
-                collision_behavior=self.collision_behavior,
-                offroad_behavior=self.offroad_behavior,
-                dt=dt,
-                episode_length=(int(episode_length) if episode_length is not None else None),
-                termination_mode=(int(self.termination_mode) if self.termination_mode is not None else 0),
-                max_controlled_agents=self.max_controlled_agents,
-                idm_others=int(self.idm_others),
-                map_id=map_ids[i],
-                max_agents=nxt - cur,
-                ini_file=self.ini_file,
-                init_steps=init_steps,
-                init_mode=self.init_mode,
-                control_mode=self.control_mode,
-
-                data_root=self.data_root,
-                split=split,
-                include_global_state=int(self.include_global_state),
-                placeholder_agents=self.placeholder_agents,
-                max_obs_partners=self.max_obs_partners,
-                reward_components=self.reward_components[cur:nxt],
-                reward_components_raw=self.reward_components_raw[cur:nxt],
-                preloaded_assets=preloaded_assets,
-                preloaded_idx=i,
-                **self._extra_c_kwargs(),
-            )
-            env_ids.append(env_id)
+        self.c_envs = binding.vec_init_from_assets(
+            self.observations,
+            self.actions,
+            self.rewards,
+            self.terminals,
+            self.truncations,
+            self.reward_components,
+            self.reward_components_raw,
+            agent_offsets,
+            map_ids,
+            preloaded_assets,
+            seed,
+            self.num_workers,
+            action_type=self._action_type_flag,
+            human_agent_idx=human_agent_idx,
+            reward_vehicle_collision=reward_vehicle_collision,
+            reward_offroad_collision=reward_offroad_collision,
+            reward_speed_limit=self.reward_speed_limit,
+            reward_lane_alignment=self.reward_lane_alignment,
+            reward_lane_distance=self.reward_lane_distance,
+            reward_velocity=self.reward_velocity,
+            reward_comfort=self.reward_comfort,
+            reward_l_align=self.reward_l_align,
+            reward_l_align_vel=self.reward_l_align_vel,
+            reward_l_center=self.reward_l_center,
+            reward_l_center_bias=self.reward_l_center_bias,
+            reward_reverse=self.reward_reverse,
+            reward_jerk_legacy=self.reward_jerk_legacy,
+            reward_conditioning=self.reward_conditioning,
+            reward_timestep=self.reward_timestep,
+            reward_goal=reward_goal,
+            reward_goal_post_respawn=reward_goal_post_respawn,
+            goal_radius=goal_radius,
+            goal_speed=goal_speed,
+            goal_behavior=self.goal_behavior,
+            goal_target_distance=self.goal_target_distance,
+            goal_lane_change_prob=self.goal_lane_change_prob,
+            collision_behavior=self.collision_behavior,
+            offroad_behavior=self.offroad_behavior,
+            dt=dt,
+            episode_length=(int(episode_length) if episode_length is not None else None),
+            termination_mode=(int(self.termination_mode) if self.termination_mode is not None else 0),
+            max_controlled_agents=self.max_controlled_agents,
+            idm_others=int(self.idm_others),
+            ini_file=self.ini_file,
+            init_steps=init_steps,
+            init_mode=self.init_mode,
+            control_mode=self.control_mode,
+            data_root=self.data_root,
+            split=split,
+            include_global_state=int(self.include_global_state),
+            placeholder_agents=self.placeholder_agents,
+            max_obs_partners=self.max_obs_partners,
+            **self._extra_c_kwargs(),
+        )
         del preloaded_assets
-
-        self.c_envs = binding.vectorize(*env_ids)
 
     def reset(self, seed=0):
         binding.vec_reset(self.c_envs, seed)

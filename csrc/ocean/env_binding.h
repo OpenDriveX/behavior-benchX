@@ -269,6 +269,7 @@ static PyObject *env_put(PyObject *self, PyObject *args, PyObject *kwargs) {
 typedef struct {
     Env **envs;
     int num_envs;
+    int num_workers;
 } VecEnv;
 
 static VecEnv *unpack_vecenv(PyObject *args) {
@@ -514,8 +515,15 @@ static PyObject *vec_reset(PyObject *self, PyObject *args) {
     }
     if (all_rand_free) {
         Py_BEGIN_ALLOW_THREADS
-        for (int i = 0; i < vec->num_envs; i++) {
-            c_reset(vec->envs[i]);
+#ifdef BBX_DRIVE_PARALLEL_FOR
+        if (vec->num_workers > 1 && vec->num_envs >= 8) {
+            BBX_DRIVE_PARALLEL_FOR(vec->num_envs, vec->num_workers, bbx_vec_reset_cb, vec->envs);
+        } else
+#endif
+        {
+            for (int i = 0; i < vec->num_envs; i++) {
+                c_reset(vec->envs[i]);
+            }
         }
         Py_END_ALLOW_THREADS
         Py_RETURN_NONE;

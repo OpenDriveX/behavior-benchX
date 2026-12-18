@@ -65,15 +65,6 @@ class FourierEmbedding(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
         )
         self.apply(weight_init)
-        self._eval_packed_key = None
-        self._eval_packed = None
-        self._eval_packed_refs = None
-
-    def _apply(self, fn, recurse=True):
-        self._eval_packed_key = None
-        self._eval_packed = None
-        self._eval_packed_refs = None
-        return super()._apply(fn, recurse=recurse)
 
     def _pack_eval_weights_fresh(self):
         with torch.no_grad():
@@ -96,19 +87,57 @@ class FourierEmbedding(nn.Module):
                 b1_sum = torch.stack([m[3].bias for m in self.mlps], dim=0).sum(dim=0).contiguous()
         return (freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum)
 
-    def _get_eval_packed(self):
-        refs = [self.freqs.weight]
-        for m in self.mlps:
-            refs.extend((m[0].weight, m[0].bias, m[1].weight, m[1].bias, m[3].weight, m[3].bias))
-        refs_t = tuple(refs)
-        key = tuple((id(t), t.data_ptr(), t.device, t.dtype, t._version) for t in refs_t)
-        if self._eval_packed is not None and self._eval_packed_key == key:
-            return self._eval_packed
-        packed = self._pack_eval_weights_fresh()
-        self._eval_packed = packed
-        self._eval_packed_key = key
-        self._eval_packed_refs = refs_t
-        return self._eval_packed
+    def pack_eval_cuda_args(self):
+        """Pack fresh live weights once for a multi-step eval call (.data mutation safe).
+
+        Pads ``w0`` along ``feat_dim`` (2*F+1) to a multiple of 4 (e.g. 129 -> 132)
+        with zeros so cuBLAS strided-batched SGEMM uses 16-byte aligned LDG.128.
+        """
+        freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = self._pack_eval_weights_fresh()
+        feat_dim = w0.size(1)
+        pad = (-feat_dim) & 3
+        if pad:
+            w0 = F.pad(w0, (0, 0, 0, pad)).contiguous()
+        ln_out = self.to_out[0]
+        lin_out = self.to_out[2]
+        return (
+            freq_2pi,
+            w0,
+            b0.squeeze(1).contiguous(),
+            ln_w.squeeze(1).contiguous(),
+            ln_b.squeeze(1).contiguous(),
+            ln_eps,
+            w1,
+            b1_sum,
+            ln_out.weight.contiguous(),
+            ln_out.bias.contiguous(),
+            ln_out.eps,
+            lin_out.weight.contiguous(),
+            lin_out.bias.contiguous(),
+        )
+
+    def forward_prepacked(
+        self,
+        continuous_inputs: torch.Tensor,
+        packed_weights: tuple,
+        cat_sum: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Eval forward reusing fresh weights packed once at the start of an inference call."""
+        freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = packed_weights
+        c_unsq = continuous_inputs.unsqueeze(-1)
+        ang = c_unsq * freq_2pi
+        feat = torch.cat((ang.cos(), ang.sin(), c_unsq), dim=-1).transpose(0, 1).contiguous()
+        h = torch.bmm(feat, w0).add_(b0)
+        h = F.layer_norm(h, (self.hidden_dim,), eps=ln_eps).mul_(ln_w).add_(ln_b)
+        F.relu_(h)
+        x = torch.bmm(h, w1).sum(dim=0).add_(b1_sum)
+        if cat_sum is not None:
+            x = x + cat_sum
+        ln_out = self.to_out[0]
+        lin_out = self.to_out[2]
+        x = F.layer_norm(x, (self.hidden_dim,), ln_out.weight, ln_out.bias, ln_out.eps)
+        x = F.relu_(x)
+        return F.linear(x, lin_out.weight, lin_out.bias)
 
     def forward(self,
                 continuous_inputs: torch.Tensor | None = None,
@@ -124,37 +153,38 @@ class FourierEmbedding(nn.Module):
             if continuous_inputs.shape[0] == 0:
                 return continuous_inputs.new_empty((0, self.hidden_dim))
             if not self.training and not torch.is_grad_enabled() and self.input_dim >= 1:
-                if continuous_inputs.device.type == "cpu" or self.input_dim == 1:
-                    freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = self._pack_eval_weights_fresh()
-                else:
-                    freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = self._get_eval_packed()
                 if (
                     categorical_embs is None
                     and continuous_inputs.dtype == torch.float32
-                    and freq_2pi.dtype == torch.float32
+                    and self.freqs.weight.dtype == torch.float32
                 ):
-                    fused_op = _get_fourier_cuda_op() if continuous_inputs.is_cuda else (
-                        _get_fourier_cpu_op() if continuous_inputs.device.type == "cpu" else None
-                    )
-                    if fused_op is not None:
-                        ln_out = self.to_out[0]
-                        lin_out = self.to_out[2]
-                        return fused_op(
-                            continuous_inputs,
-                            freq_2pi,
-                            w0,
-                            b0.squeeze(1),
-                            ln_w.squeeze(1),
-                            ln_b.squeeze(1),
-                            ln_eps,
-                            w1,
-                            b1_sum,
-                            ln_out.weight,
-                            ln_out.bias,
-                            ln_out.eps,
-                            lin_out.weight,
-                            lin_out.bias,
-                        )
+                    if continuous_inputs.is_cuda:
+                        fused_op = _get_fourier_cuda_op()
+                        if fused_op is not None:
+                            return fused_op(continuous_inputs, *self.pack_eval_cuda_args())
+                    elif continuous_inputs.device.type == "cpu":
+                        fused_op = _get_fourier_cpu_op()
+                        if fused_op is not None:
+                            freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = self._pack_eval_weights_fresh()
+                            ln_out = self.to_out[0]
+                            lin_out = self.to_out[2]
+                            return fused_op(
+                                continuous_inputs,
+                                freq_2pi,
+                                w0,
+                                b0.squeeze(1),
+                                ln_w.squeeze(1),
+                                ln_b.squeeze(1),
+                                ln_eps,
+                                w1,
+                                b1_sum,
+                                ln_out.weight,
+                                ln_out.bias,
+                                ln_out.eps,
+                                lin_out.weight,
+                                lin_out.bias,
+                            )
+                freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = self._pack_eval_weights_fresh()
                 c_unsq = continuous_inputs.unsqueeze(-1)
                 ang = c_unsq * freq_2pi
                 feat = torch.cat((ang.cos(), ang.sin(), c_unsq), dim=-1).transpose(0, 1).contiguous()  # (D, N, 2F+1)

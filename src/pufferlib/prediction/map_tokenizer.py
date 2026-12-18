@@ -22,10 +22,12 @@ _INTERP_BATCH_OP = None
 _PREPARE_MAP_CB_OP = None
 _MATCH_MAP_OP = None
 _MATCH_MAP_LOCAL_OP = None
+_TOKENIZE_PREPACKED_OP = None
+_ZERO_CENTER_F32 = torch.zeros(2, dtype=torch.float32)
 
 
 def _get_map_cpp_ops():
-    global _MAP_CPP_PROBED, _INTERP_BATCH_OP, _PREPARE_MAP_CB_OP, _MATCH_MAP_OP, _MATCH_MAP_LOCAL_OP
+    global _MAP_CPP_PROBED, _INTERP_BATCH_OP, _PREPARE_MAP_CB_OP, _MATCH_MAP_OP, _MATCH_MAP_LOCAL_OP, _TOKENIZE_PREPACKED_OP
     if not _MAP_CPP_PROBED:
         _MAP_CPP_PROBED = True
         try:
@@ -35,9 +37,10 @@ def _get_map_cpp_ops():
             _PREPARE_MAP_CB_OP = getattr(torch.ops.pufferlib, "prepare_map_codebook_cpu", None)
             _MATCH_MAP_OP = getattr(torch.ops.pufferlib, "match_map_tokens_cpu", None)
             _MATCH_MAP_LOCAL_OP = getattr(torch.ops.pufferlib, "match_map_tokens_local_cpu", None)
+            _TOKENIZE_PREPACKED_OP = getattr(torch.ops.pufferlib, "interp_roads_prepacked_pt0_cpu", None)
         except (ImportError, AttributeError):
             pass
-    return _INTERP_BATCH_OP, _PREPARE_MAP_CB_OP, _MATCH_MAP_OP, _MATCH_MAP_LOCAL_OP
+    return _INTERP_BATCH_OP, _PREPARE_MAP_CB_OP, _MATCH_MAP_OP, _MATCH_MAP_LOCAL_OP, _TOKENIZE_PREPACKED_OP
 
 
 def load_map_codebook(path: str | None = None) -> dict:
@@ -67,7 +70,7 @@ def load_map_codebook(path: str | None = None) -> dict:
 
     sample_flat_f64_t = torch.from_numpy(sample_flat_f64)
     sample_sq_f64_t = torch.from_numpy(sample_sq_f64)
-    _, prep_cb_op, _, _ = _get_map_cpp_ops()
+    _, prep_cb_op, _, _, _ = _get_map_cpp_ops()
     map_cb_handle = -1
     if prep_cb_op is not None and sample_flat_f64.shape[0] > 0:
         map_cb_handle = int(prep_cb_op(sample_flat_f64_t, sample_sq_f64_t))
@@ -198,25 +201,110 @@ def tokenize_roads_prepacked(
     road_types: torch.Tensor,
     pl_types: torch.Tensor,
     map_codebook: dict,
+    center_pos: torch.Tensor | None = None,
+    include_edge_index: bool = True,
 ) -> dict:
     """Tokenize pre-concatenated road polylines directly in C++ (zero Python dict/concat overhead)."""
     polygon_idx = int(road_types.shape[0])
     if polygon_idx == 0:
-        return _empty_pt_token()
+        res = _empty_pt_token()
+        if center_pos is not None:
+            res["pt_token"]["position"][:, :2] -= center_pos
+            res["map_save"]["traj_pos"] -= center_pos.unsqueeze(0)
+        if not include_edge_index:
+            res["pt_token"]["polygon_idx"] = res["token2pl_edge_index"][1]
+        return res
 
-    interp_op, _, _, _ = _get_map_cpp_ops()
+    interp_op, _, _, match_map_local_op, interp_pt0_op = _get_map_cpp_ops()
+    if interp_pt0_op is not None and match_map_local_op is not None:
+        sample_flat_f64_t = map_codebook.get("_sample_flat_f64_t")
+        sample_sq_f64_t = map_codebook.get("_sample_sq_f64_t")
+        map_cb_handle = int(map_codebook.get("_map_cb_handle", -1))
+        if sample_flat_f64_t is None or sample_sq_f64_t is None:
+            sample_flat_f64 = np.ascontiguousarray(map_codebook["sample_pt"].numpy().reshape(-1, 6), dtype=np.float64)
+            sample_sq_f64 = np.ascontiguousarray((sample_flat_f64 * sample_flat_f64).sum(axis=1))
+            sample_flat_f64_t = torch.from_numpy(sample_flat_f64)
+            sample_sq_f64_t = torch.from_numpy(sample_sq_f64)
+        cp = center_pos if center_pos is not None else _ZERO_CENTER_F32
+        (
+            position,
+            traj_theta,
+            raw_xy,
+            all_types,
+            all_pl_types,
+            traj_pos,
+            all_pl_indices,
+            pt_pred_mask,
+            pt_target_mask,
+        ) = interp_pt0_op(px_cat, py_cat, offsets, road_types, pl_types, cp, 0.5, 5.0)
+        M = int(traj_theta.shape[0])
+        if M == 0:
+            res = _empty_pt_token()
+            if center_pos is not None:
+                res["pt_token"]["position"][:, :2] -= center_pos
+                res["map_save"]["traj_pos"] -= center_pos.unsqueeze(0)
+            if not include_edge_index:
+                res["pt_token"]["polygon_idx"] = res["token2pl_edge_index"][1]
+            return res
+        # Vectorized NumPy SVML cos/sin (0 OpenMP overhead, 100% bit-exact with R11)
+        ori_np = traj_theta.numpy()
+        cos_t = torch.from_numpy(np.cos(ori_np))
+        sin_t = torch.from_numpy(np.sin(ori_np))
+        token_idx = match_map_local_op(
+            raw_xy, cos_t, sin_t, sample_flat_f64_t, sample_sq_f64_t, map_cb_handle
+        )
+        pt_token = {
+            "position": position,
+            "orientation": traj_theta,
+            "token_idx": token_idx,
+            "type": all_types,
+            "pl_type": all_pl_types,
+            "side": torch.zeros(M, dtype=torch.long),
+            "num_nodes": M,
+            "pt_valid_mask": torch.ones(M, dtype=torch.bool),
+            "pt_pred_mask": pt_pred_mask,
+            "pt_target_mask": pt_target_mask,
+        }
+        if not include_edge_index:
+            pt_token["traj_pos"] = traj_pos
+            pt_token["polygon_idx"] = all_pl_indices
+            return {"pt_token": pt_token}
+        return {
+            "pt_token": pt_token,
+            "map_save": {
+                "traj_pos": traj_pos,
+                "traj_theta": traj_theta,
+            },
+            "token2pl_edge_index": torch.stack([torch.arange(M), all_pl_indices], dim=0),
+            "map_polygon": {
+                "type": torch.zeros(polygon_idx, dtype=torch.long),
+                "num_nodes": polygon_idx,
+            },
+        }
+
     chunks_t, counts_t = interp_op(px_cat, py_cat, offsets, 0.5, 5.0)
     if chunks_t.shape[0] == 0:
-        return _empty_pt_token()
+        res = _empty_pt_token()
+        if center_pos is not None:
+            res["pt_token"]["position"][:, :2] -= center_pos
+            res["map_save"]["traj_pos"] -= center_pos.unsqueeze(0)
+        return res
 
     chunks_np = chunks_t.numpy()
     counts_np = counts_t.numpy()
     all_types = torch.from_numpy(np.repeat(road_types.numpy(), counts_np))
     all_pl_types = torch.from_numpy(np.repeat(pl_types.numpy(), counts_np))
     all_pl_indices = torch.from_numpy(np.repeat(np.arange(polygon_idx, dtype=np.int64), counts_np))
-    return _finalize_tokenized_roads(
+    res = _finalize_tokenized_roads(
         chunks_np, all_types, all_pl_types, all_pl_indices, polygon_idx, map_codebook, True, chunks_t=chunks_t
     )
+    if center_pos is not None:
+        res["pt_token"]["position"][:, :2] -= center_pos
+        res["map_save"]["traj_pos"] -= center_pos.unsqueeze(0)
+    if not include_edge_index:
+        res["pt_token"]["traj_pos"] = res["map_save"]["traj_pos"]
+        res["pt_token"]["polygon_idx"] = res["token2pl_edge_index"][1]
+    return res
 
 
 def _finalize_tokenized_roads(
@@ -250,7 +338,7 @@ def _finalize_tokenized_roads(
 
     # Exact float64 distance minimization sum_{p=0..2} ||sample_pt - traj_pos_local||^2
     if use_cpp:
-        _, _, match_map_op, match_map_local_op = _get_map_cpp_ops()
+        _, _, match_map_op, match_map_local_op, _ = _get_map_cpp_ops()
         if match_map_local_op is not None and chunks_np.dtype == np.float32:
             ch_t = chunks_t if chunks_t is not None else torch.from_numpy(np.ascontiguousarray(chunks_np))
             token_idx = match_map_local_op(
