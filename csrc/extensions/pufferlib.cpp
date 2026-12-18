@@ -2144,7 +2144,7 @@ static std::shared_ptr<const MotionKdTree> get_or_build_motion_kd(
                 ndf.bmax[d] = bbx_f32_up(bmax[d]);
             }
             tree->nodes8f[nid] = ndf;
-            if (hi - lo <= LEAF8_MAX || best_span == 0.0) {
+            if (hi - lo <= LEAF8_MAX) {
                 const int32_t leaf_id = static_cast<int32_t>(tree->leaf8_orig.size() / 16);
                 const size_t old_t = tree->leaf8_tiles_f32.size();
                 tree->leaf8_tiles_f32.resize(old_t + 8 * 16, kPadCoordF);
@@ -2364,7 +2364,7 @@ __attribute__((target("avx512f,avx2,fma"))) static float motion_scan_pass1_rect_
             const __m512 d_approx = _mm512_add_ps(
                 _mm512_fmadd_ps(s0, _mm512_rsqrt14_ps(s0), _mm512_mul_ps(s1, _mm512_rsqrt14_ps(s1))),
                 _mm512_fmadd_ps(s2, _mm512_rsqrt14_ps(s2), _mm512_mul_ps(s3, _mm512_rsqrt14_ps(s3))));
-            _mm512_store_ps(d_buf + ti * 16, d_approx);
+            _mm512_storeu_ps(d_buf + ti * 16, d_approx);
             vmin = _mm512_min_ps(vmin, d_approx);
         }
         return _mm512_reduce_min_ps(vmin);
@@ -2390,7 +2390,7 @@ __attribute__((target("avx512f,avx2,fma"))) static float motion_scan_pass1_rect_
         const __m512 d_approx = _mm512_add_ps(
             _mm512_fmadd_ps(s0, _mm512_rsqrt14_ps(s0), _mm512_mul_ps(s1, _mm512_rsqrt14_ps(s1))),
             _mm512_fmadd_ps(s2, _mm512_rsqrt14_ps(s2), _mm512_mul_ps(s3, _mm512_rsqrt14_ps(s3))));
-        _mm512_store_ps(d_buf + ti * 16, d_approx);
+        _mm512_storeu_ps(d_buf + ti * 16, d_approx);
         vmin = _mm512_min_ps(vmin, d_approx);
     }
     return _mm512_reduce_min_ps(vmin);
@@ -3378,25 +3378,27 @@ BBX_NO_FMA void match_tokens_multi_type_step_update_cpu(
             cc == cosc_prev[n] && sc == sinc_prev[n]) {
             const int64_t prev_slot = slot - 1;
             const int64_t k = tidx_ptr[prev_slot];
-            tidx_ptr[slot] = k;
-            tpos_ptr[slot * 2 + 0] = tpos_ptr[prev_slot * 2 + 0];
-            tpos_ptr[slot * 2 + 1] = tpos_ptr[prev_slot * 2 + 1];
-            thead_ptr[slot] = thead_ptr[prev_slot];
-            if (vp_ptr[n]) {
-                const double px = static_cast<double>(ppos_ptr[n * 2 + 0]);
-                const double py = static_cast<double>(ppos_ptr[n * 2 + 1]);
-                const double ct = static_cast<double>(cos_ptr[n]);
-                const double st = static_cast<double>(sin_ptr[n]);
-                const double* ck = tree.cb_raw.data() + k * 8;
-                const double mw_x0 = ck[0] * ct - ck[1] * st + px, mw_y0 = ck[0] * st + ck[1] * ct + py;
-                const double mw_x1 = ck[2] * ct - ck[3] * st + px, mw_y1 = ck[2] * st + ck[3] * ct + py;
-                const double mw_x2 = ck[4] * ct - ck[5] * st + px, mw_y2 = ck[4] * st + ck[5] * ct + py;
-                const double mw_x3 = ck[6] * ct - ck[7] * st + px, mw_y3 = ck[6] * st + ck[7] * ct + py;
-                ppos_ptr[n * 2 + 0] = static_cast<float>(((mw_x0 + mw_x1) + (mw_x2 + mw_x3)) / 4.0);
-                ppos_ptr[n * 2 + 1] = static_cast<float>(((mw_y0 + mw_y1) + (mw_y2 + mw_y3)) / 4.0);
-                phead_ptr[n] = static_cast<float>(std::atan2(mw_y0 - mw_y3, mw_x0 - mw_x3));
+            if (k >= 0 && k < tree.K) {
+                tidx_ptr[slot] = k;
+                tpos_ptr[slot * 2 + 0] = tpos_ptr[prev_slot * 2 + 0];
+                tpos_ptr[slot * 2 + 1] = tpos_ptr[prev_slot * 2 + 1];
+                thead_ptr[slot] = thead_ptr[prev_slot];
+                if (vp_ptr[n]) {
+                    const double px = static_cast<double>(ppos_ptr[n * 2 + 0]);
+                    const double py = static_cast<double>(ppos_ptr[n * 2 + 1]);
+                    const double ct = static_cast<double>(cos_ptr[n]);
+                    const double st = static_cast<double>(sin_ptr[n]);
+                    const double* ck = tree.cb_raw.data() + k * 8;
+                    const double mw_x0 = ck[0] * ct - ck[1] * st + px, mw_y0 = ck[0] * st + ck[1] * ct + py;
+                    const double mw_x1 = ck[2] * ct - ck[3] * st + px, mw_y1 = ck[2] * st + ck[3] * ct + py;
+                    const double mw_x2 = ck[4] * ct - ck[5] * st + px, mw_y2 = ck[4] * st + ck[5] * ct + py;
+                    const double mw_x3 = ck[6] * ct - ck[7] * st + px, mw_y3 = ck[6] * st + ck[7] * ct + py;
+                    ppos_ptr[n * 2 + 0] = static_cast<float>(((mw_x0 + mw_x1) + (mw_x2 + mw_x3)) / 4.0);
+                    ppos_ptr[n * 2 + 1] = static_cast<float>(((mw_y0 + mw_y1) + (mw_y2 + mw_y3)) / 4.0);
+                    phead_ptr[n] = static_cast<float>(std::atan2(mw_y0 - mw_y3, mw_x0 - mw_x3));
+                }
+                continue;
             }
-            continue;
         }
 
         const float hl_c = hl * cc;

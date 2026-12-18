@@ -535,3 +535,371 @@ def test_r12_smart_cuda_ops_parity_and_validation():
             mask_win.cpu(), pos_a, head_a, pos_q, head_q, hvq, pos_pl, orient_pl, ptr_a, ptr_p,
             2, 7, 60.0, 300, 50.0, 0,
         )
+
+    # M2: fourier_embed_eval_cuda arbitrary padding (> 32 cols) + secondary-tensor CUDA & D>0 validation
+    f_args = list(fe.pack_eval_cuda_args())
+    w0_orig = f_args[1]
+    w0_big_pad = torch.nn.functional.pad(w0_orig, (0, 0, 0, 40)).contiguous()
+    with torch.no_grad():
+        y_big_pad = torch.ops.pufferlib.fourier_embed_eval_cuda(c[:256], f_args[0], w0_big_pad, *f_args[2:])
+    assert float((y_big_pad - y_ref[:256]).abs().max().item()) < 5e-5
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.fourier_embed_eval_cuda(c[:8], f_args[0], w0_orig, f_args[2].cpu(), *f_args[3:])
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.fourier_embed_eval_cuda(
+            torch.empty((8, 0), device=dev),
+            torch.empty((0, 64), device=dev),
+            torch.empty((0, 129, 128), device=dev),
+            torch.empty((0, 128), device=dev),
+            torch.empty((0, 128), device=dev),
+            torch.empty((0, 128), device=dev),
+            1e-5,
+            torch.empty((0, 128, 128), device=dev),
+            *f_args[7:],
+        )
+
+
+def test_r12_adversarial_b1_b2_b4_motion_kd_edge_cases():
+    """Regression tests for BUG-B1 (K > 4096 heap_buf unaligned store), BUG-B2 (>16 identical tokens),
+    and BUG-B4 (2D step-repeat fast path OOB/uninitialized prev token index)."""
+    prep = torch.ops.pufferlib.prepare_motion_codebook_cpu
+    match_step = torch.ops.pufferlib.match_tokens_multi_type_step_update_cpu
+
+    # BUG-B1: K = 4112 (> 4096 stack_buf threshold) for BOTH rectangular (ped/cyc) and non-rectangular codebooks
+    rng = np.random.default_rng(123)
+    K_big = 4112
+    angles = rng.uniform(-np.pi, np.pi, size=K_big)
+    cx = rng.uniform(-10.0, 10.0, size=K_big)
+    cy = rng.uniform(-10.0, 10.0, size=K_big)
+    hl, hw = 0.4, 0.4
+    cos_a, sin_a = np.cos(angles), np.sin(angles)
+    rect_cb = np.empty((K_big, 4, 2), dtype=np.float64)
+    rect_cb[:, 0, 0] = cx + hl * cos_a - hw * sin_a
+    rect_cb[:, 0, 1] = cy + hl * sin_a + hw * cos_a
+    rect_cb[:, 1, 0] = cx + hl * cos_a + hw * sin_a
+    rect_cb[:, 1, 1] = cy + hl * sin_a - hw * cos_a
+    rect_cb[:, 2, 0] = cx - hl * cos_a + hw * sin_a
+    rect_cb[:, 2, 1] = cy - hl * sin_a - hw * cos_a
+    rect_cb[:, 3, 0] = cx - hl * cos_a - hw * sin_a
+    rect_cb[:, 3, 1] = cy - hl * sin_a + hw * cos_a
+    nonrect_cb = rect_cb.copy()
+    nonrect_cb[:, 0, 0] += rng.uniform(-0.3, 0.3, size=K_big)
+
+    def _prep(cb_t: torch.Tensor) -> int:
+        cb_sum = cb_t.sum(dim=1).contiguous()
+        return prep(cb_t, cb_sum)
+
+    h_rect = _prep(torch.from_numpy(rect_cb))
+    h_nonrect = _prep(torch.from_numpy(nonrect_cb))
+
+    # BUG-B2: > 16 identical motion tokens (must not overflow fixed 16-slot leaf tiles)
+    cb_zero = torch.zeros((32, 4, 2), dtype=torch.float64)
+    h_zero = _prep(cb_zero)
+
+    # Exercise all 3 handles (type 0=nonrect K=4112, type 1=rect K=4112, type 2=32 identical zeros)
+    N, S = 6, 3
+    cur_x = torch.tensor(
+        [[0.0, 0.0, 1.0, 1.0, 0.5, 0.5],
+         [0.0, 0.0, 1.0, 1.0, 0.5, 0.5],
+         [2.0, -1.0, 3.0, 2.5, -0.5, 0.0]],
+        dtype=torch.float32,
+    )
+    cur_y = torch.zeros((S, N), dtype=torch.float32)
+    cos_cur = torch.ones((S, N), dtype=torch.float32)
+    sin_cur = torch.zeros((S, N), dtype=torch.float32)
+    prev_pos = torch.zeros((N, 2), dtype=torch.float32)
+    prev_head = torch.zeros((N,), dtype=torch.float32)
+    cos_f32 = torch.ones((N,), dtype=torch.float32)
+    sin_f32 = torch.zeros((N,), dtype=torch.float32)
+    # 2D valid_prev (S, N): step 0 is False (!vp_prev), step 1 is True (triggers ck lookup if repeat fast path ran!)
+    vp_2d = torch.zeros((S, N), dtype=torch.bool)
+    vp_2d[1, :] = True
+    agent_types = torch.tensor([0, 0, 1, 1, 2, 2], dtype=torch.int64)
+
+    # BUG-B4: Seed token_indices[:, 0] with OOB values (99999999 and -1) and run step_idx=1 with
+    # identical (cx, cy, cc, sc) and !vp_prev[0] so step-repeat fast path must reject OOB k cleanly!
+    tidx = torch.full((N, S), 99999999, dtype=torch.int64)
+    tidx[1, 0] = -1
+    tidx[3, 0] = -1
+    tidx[5, 0] = 99999999
+    tpos = torch.zeros((N, S, 2), dtype=torch.float32)
+    thead = torch.zeros((N, S), dtype=torch.float32)
+
+    match_step(
+        cur_x, cur_y, cos_cur, sin_cur, prev_pos, prev_head, cos_f32, sin_f32,
+        vp_2d, agent_types, h_nonrect, h_rect, h_zero, tidx, tpos, thead, 1,
+    )
+    assert bool((tidx[:, 1] >= 0).all())
+    assert bool((tidx[:4, 1] < K_big).all())
+    assert bool((tidx[4:, 1] < 32).all())
+
+    # Also verify exact brute-force match at step_idx=0 for K=4112 rect & nonrect
+    tidx0 = torch.zeros((N, S), dtype=torch.int64)
+    tpos0 = torch.zeros((N, S, 2), dtype=torch.float32)
+    thead0 = torch.zeros((N, S), dtype=torch.float32)
+    prev_pos0 = torch.zeros((N, 2), dtype=torch.float32)
+    prev_head0 = torch.zeros((N,), dtype=torch.float32)
+    match_step(
+        cur_x, cur_y, cos_cur, sin_cur, prev_pos0, prev_head0, cos_f32, sin_f32,
+        vp_2d, agent_types, h_nonrect, h_rect, h_zero, tidx0, tpos0, thead0, 0,
+    )
+    for n, cb_ref in ((0, nonrect_cb), (2, rect_cb)):
+        cx_n = float(cur_x[0, n].item())
+        q = np.array([[cx_n + 2.4, 1.0], [cx_n + 2.4, -1.0], [cx_n - 2.4, -1.0], [cx_n - 2.4, 1.0]], dtype=np.float64)
+        dists = np.linalg.norm(cb_ref - q[None, :, :], axis=-1).sum(axis=-1)
+        expected_k = int(np.argmin(dists))
+        assert int(tidx0[n, 0].item()) == expected_k
+
+
+def test_r12_adversarial_b3_b5_drive_binding_validation(tmp_path: Path):
+    """Regression tests for BUG-B3 (0D/1D valid_out in vec_rollout_c_native) and
+    BUG-B5 (undersized/invalid buffers in vec_init_from_assets)."""
+    from pufferlib.ocean.drive import binding
+    from pufferlib.ocean.drive.drive import Drive
+
+    split_dir = tmp_path / "validation"
+    split_dir.mkdir()
+    _write_synthetic_map(split_dir / "map_000000.bin", unique_map_id=0)
+
+    # BUG-B3: 0D and 1D valid_out must raise ValueError cleanly (no SIGSEGV)
+    env = Drive(
+        num_maps=1,
+        num_agents=16,
+        split="validation",
+        data_root=str(tmp_path),
+        control_mode="control_wosac",
+        init_mode="create_all_valid",
+        init_steps=10,
+        episode_length=91,
+        action_type="continuous",
+        goal_behavior=3,
+        max_controlled_agents=-1,
+        use_all_maps=True,
+        num_workers=1,
+    )
+    try:
+        env.reset()
+        na = env.num_agents
+        sim_x = np.empty((na, 2, 81), dtype=np.float32)
+        sim_y = np.empty((na, 2, 81), dtype=np.float32)
+        sim_z = np.empty((na, 2, 81), dtype=np.float32)
+        sim_h = np.empty((na, 2, 81), dtype=np.float32)
+        sim_id = np.empty((na, 2, 81), dtype=np.int32)
+        for bad_valid in (np.array(True, dtype=bool), np.ones((na,), dtype=bool), np.ones((na, 2), dtype=bool)):
+            with pytest.raises(ValueError):
+                binding.vec_rollout_c_native(
+                    env.c_envs, 81, 2, 1, 15.0, 1.0, 1.5, 1.0, 2.0, 0,
+                    sim_x, sim_y, sim_z, sim_h, sim_id, 1, bad_valid,
+                )
+    finally:
+        env.close()
+
+    # Missing required kwarg on shared_with_assets must raise TypeError cleanly (never SystemError)
+    with pytest.raises(TypeError):
+        binding.shared_with_assets(
+            num_agents=16, num_maps=1, split="validation", data_root=str(tmp_path),
+            use_all_maps=True, map_id=-1, control_mode=env.control_mode, init_mode=0, init_steps=10,
+            goal_behavior=3, max_controlled_agents=-1, num_workers=1,
+        )
+
+    # BUG-B5: vec_init_from_assets must reject undersized obs/act/term/trunc/rc/rc_raw buffers cleanly
+    offsets, map_ids, _, assets = binding.shared_with_assets(
+        num_agents=16, num_maps=1, split="validation", data_root=str(tmp_path),
+        use_all_maps=True, map_id=-1, control_mode=env.control_mode, init_mode=env.init_mode, init_steps=10,
+        goal_behavior=3, goal_target_distance=10.0, goal_lane_change_prob=0.01,
+        max_controlled_agents=-1, num_workers=1,
+    )
+    n_ag = int(offsets[-1])
+    assert n_ag > 1
+    good_obs = np.zeros((n_ag, 1151), dtype=np.float32)
+    good_act = np.zeros((n_ag, 2), dtype=np.float32)
+    good_rew = np.zeros((n_ag,), dtype=np.float32)
+    good_term = np.zeros((n_ag,), dtype=bool)
+    good_trunc = np.zeros((n_ag,), dtype=bool)
+    good_rc = np.zeros((n_ag, 11), dtype=np.float32)
+    good_rc_raw = np.zeros((n_ag, 11), dtype=np.float32)
+
+    bad_cases = [
+        # Undersized obs with larger rew (exact repro from adversarial audit)
+        (np.zeros((1, 1151), dtype=np.float32), good_act, good_rew, good_term, good_trunc, good_rc, good_rc_raw),
+        # Undersized act
+        (good_obs, np.zeros((1, 2), dtype=np.float32), good_rew, good_term, good_trunc, good_rc, good_rc_raw),
+        # Undersized term
+        (good_obs, good_act, good_rew, np.zeros((1,), dtype=bool), good_trunc, good_rc, good_rc_raw),
+        # Undersized rc
+        (good_obs, good_act, good_rew, good_term, good_trunc, np.zeros((1, 11), dtype=np.float32), good_rc_raw),
+        # Wrong rc 2nd dim
+        (good_obs, good_act, good_rew, good_term, good_trunc, np.zeros((n_ag, 5), dtype=np.float32), good_rc_raw),
+        # Wrong obs dtype
+        (np.zeros((n_ag, 1151), dtype=np.float64), good_act, good_rew, good_term, good_trunc, good_rc, good_rc_raw),
+    ]
+    ro_obs = good_obs.copy()
+    ro_obs.setflags(write=False)
+    bad_cases.append((ro_obs, good_act, good_rew, good_term, good_trunc, good_rc, good_rc_raw))
+
+    init_kwargs = dict(
+        action_type=1, human_agent_idx=0,
+        reward_vehicle_collision=-0.1, reward_offroad_collision=-0.1, reward_speed_limit=-0.1,
+        reward_lane_alignment=0.0, reward_lane_distance=0.0, reward_velocity=0.0,
+        reward_comfort=0.0, reward_l_align=0.0, reward_l_align_vel=0.5,
+        reward_l_center=0.0, reward_l_center_bias=0.0, reward_reverse=0.0,
+        reward_jerk_legacy=0.0, reward_conditioning=False, reward_timestep=0.0,
+        reward_goal=1.0, reward_goal_post_respawn=0.5,
+        goal_radius=2.0, goal_speed=20.0, goal_behavior=3,
+        goal_target_distance=10.0, goal_lane_change_prob=0.01,
+        collision_behavior=0, offroad_behavior=0, dt=0.1, episode_length=91,
+        termination_mode=0, max_controlled_agents=-1, idm_others=0,
+        ini_file=env.ini_file, init_steps=10, init_mode=env.init_mode,
+        control_mode=env.control_mode, data_root=str(tmp_path), split="validation",
+        include_global_state=0, placeholder_agents=0, max_obs_partners=env.max_obs_partners,
+    )
+    for obs_b, act_b, rew_b, term_b, trunc_b, rc_b, rc_raw_b in bad_cases:
+        with pytest.raises(ValueError):
+            binding.vec_init_from_assets(
+                obs_b, act_b, rew_b, term_b, trunc_b, rc_b, rc_raw_b,
+                offsets, map_ids, assets, 1, 1,
+                **init_kwargs,
+            )
+
+
+def test_r12_adversarial_b6_empty_roads_pt_token_keys(monkeypatch):
+    """Regression test for BUG-B6: empty-road tokenize_roads_prepacked(include_edge_index=False)
+    must expose identical pt_token keys (including traj_pos and polygon_idx) across all branches."""
+    from pufferlib.prediction import map_tokenizer as mt
+
+    cb = mt.load_map_codebook()
+    center = torch.tensor([1.0, 2.0], dtype=torch.float32)
+
+    # Non-empty baseline reference key set
+    px_ne = torch.linspace(0.0, 20.0, 25, dtype=torch.float32)
+    py_ne = torch.zeros(25, dtype=torch.float32)
+    off_ne = torch.tensor([0, 25], dtype=torch.int64)
+    rt_ne = torch.tensor([1], dtype=torch.int64)
+    plt_ne = torch.tensor([0], dtype=torch.int64)
+    res_ne = mt.tokenize_roads_prepacked(px_ne, py_ne, off_ne, rt_ne, plt_ne, cb, center_pos=center, include_edge_index=False)
+    expected_keys = set(res_ne["pt_token"].keys())
+    assert "traj_pos" in expected_keys and "polygon_idx" in expected_keys
+
+    # 1) polygon_idx == 0
+    empty_f = torch.empty(0, dtype=torch.float32)
+    empty_i = torch.empty(0, dtype=torch.int64)
+    res_e0 = mt.tokenize_roads_prepacked(
+        empty_f, empty_f, torch.zeros(1, dtype=torch.int64), empty_i, empty_i, cb, center_pos=center, include_edge_index=False
+    )
+    assert set(res_e0["pt_token"].keys()) == expected_keys
+    assert res_e0["pt_token"]["traj_pos"].shape == (1, 3, 2)
+
+    # 2) Degenerate 1-point road -> M == 0 in C++ interp_pt0_op path
+    res_m0 = mt.tokenize_roads_prepacked(
+        torch.tensor([5.0], dtype=torch.float32),
+        torch.tensor([6.0], dtype=torch.float32),
+        torch.tensor([0, 1], dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int64),
+        torch.tensor([0], dtype=torch.int64),
+        cb, center_pos=center, include_edge_index=False,
+    )
+    assert set(res_m0["pt_token"].keys()) == expected_keys
+
+    # 3) Fallback branch (interp_pt0_op=None) with chunks_t.shape[0] == 0
+    orig_get_ops = mt._get_map_cpp_ops
+    ops = orig_get_ops()
+    monkeypatch.setattr(mt, "_get_map_cpp_ops", lambda: (ops[0], ops[1], ops[2], ops[3], None))
+    res_fb0 = mt.tokenize_roads_prepacked(
+        torch.tensor([5.0], dtype=torch.float32),
+        torch.tensor([6.0], dtype=torch.float32),
+        torch.tensor([0, 1], dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int64),
+        torch.tensor([0], dtype=torch.int64),
+        cb, center_pos=center, include_edge_index=False,
+    )
+    assert set(res_fb0["pt_token"].keys()) == expected_keys
+
+
+def test_r12_m1_m4_evaluator_chunking_and_override_guards(tmp_path: Path, monkeypatch):
+    """Regression tests for M1 (chunked eval_maps_batch + prompt KeyboardInterrupt) and
+    M4 (env_reward_overrides goal_behavior=5 bypass & creward_ego/creward_traffic forwarding)."""
+    import functools
+
+    from pufferlib.evaluation.config import EvaluatorConfig
+    from pufferlib.evaluation.evaluator import Evaluator
+    from pufferlib.ocean.drive import binding
+    from pufferlib.planning.registry import create_ego_planner, create_traffic_controller
+
+    split_dir = tmp_path / "validation"
+    split_dir.mkdir()
+    for i in range(4):
+        _write_synthetic_map(split_dir / f"map_{i:06d}.bin", unique_map_id=i)
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(tmp_path))
+
+    rcfg = {"eval": {"episode_length": 20}, "planner": {"type": "idm"}, "traffic": {"type": "idm"}}
+    ego_f = functools.partial(create_ego_planner, rcfg)
+    other_f = functools.partial(create_traffic_controller, rcfg)
+
+    # M4a: goal_behavior=5 or stochastic reward_conditioning via env_reward_overrides bypasses pure-C thread pool
+    cfg_gb5 = EvaluatorConfig(
+        split="validation", num_maps=2, map_pool_size=4, episode_length=20,
+        goal_behavior=3, num_workers=1, output_dir=str(tmp_path / "o_gb5"), viz=False,
+        env_reward_overrides={"goal_behavior": 5, "num_maps": 4},
+    )
+    ev_gb5 = Evaluator(cfg_gb5, ego_planner_factory=ego_f, other_planner_factory=other_f)
+    assert not ev_gb5._can_use_c_thread_pool()
+
+    cfg_st_rc = EvaluatorConfig(
+        split="validation", num_maps=2, map_pool_size=4, episode_length=20,
+        goal_behavior=3, num_workers=1, output_dir=str(tmp_path / "o_rc"), viz=False,
+        env_reward_overrides={"reward_conditioning": True, "creward_deterministic": False, "num_maps": 4},
+    )
+    ev_st_rc = Evaluator(cfg_st_rc, ego_planner_factory=ego_f, other_planner_factory=other_f)
+    assert not ev_st_rc._can_use_c_thread_pool()
+
+    # M4b: creward_ego / creward_traffic injected via env_reward_overrides must be forwarded to eval_maps_batch
+    seen_kwargs: list[dict] = []
+    seen_chunks: list[list[int]] = []
+    real_batch = binding.eval_maps_batch
+
+    def _spy_batch(map_ids_chunk, *args, **kwargs):
+        seen_chunks.append(list(map_ids_chunk))
+        seen_kwargs.append(dict(kwargs))
+        return real_batch(map_ids_chunk, *args, **kwargs)
+
+    monkeypatch.setattr(binding, "eval_maps_batch", _spy_batch)
+    cfg_cr = EvaluatorConfig(
+        split="validation", num_maps=2, map_pool_size=4, episode_length=20,
+        goal_behavior=3, num_workers=1, output_dir=str(tmp_path / "o_cr"), viz=False,
+        env_reward_overrides={
+            "reward_conditioning": True,
+            "creward_deterministic": True,
+            "creward_ego": {"delta_goal": 2.5},
+            "creward_traffic": [{"alpha_collision": 1.25}],
+            "num_maps": 4,
+        },
+    )
+    ev_cr = Evaluator(cfg_cr, ego_planner_factory=ego_f, other_planner_factory=other_f)
+    assert ev_cr._can_use_c_thread_pool()
+    ev_cr.run([0, 1])
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0]["creward_ego_delta_goal"] == 2.5
+    assert seen_kwargs[0]["creward_traffic_0_alpha_collision"] == 1.25
+
+    # M1: Chunking invokes eval_maps_batch in bounded chunks and propagates KeyboardInterrupt promptly
+    seen_chunks.clear()
+    call_count = 0
+
+    def _interrupt_after_first(map_ids_chunk, *args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        seen_chunks.append(list(map_ids_chunk))
+        if call_count == 1:
+            return [None] * len(map_ids_chunk)
+        raise KeyboardInterrupt("simulated SIGINT between chunks")
+
+    monkeypatch.setattr(binding, "eval_maps_batch", _interrupt_after_first)
+    cfg_m1 = EvaluatorConfig(
+        split="validation", num_maps=150, map_pool_size=150, episode_length=20,
+        goal_behavior=3, num_workers=1, output_dir=str(tmp_path / "o_m1"), viz=False,
+    )
+    ev_m1 = Evaluator(cfg_m1, ego_planner_factory=ego_f, other_planner_factory=other_f)
+    with pytest.raises(KeyboardInterrupt):
+        ev_m1.run(list(range(150)))
+    assert call_count == 2
+    assert len(seen_chunks[0]) == 64 and len(seen_chunks[1]) == 64

@@ -1340,8 +1340,7 @@ __global__ void fourier_feat_2d_kernel(
     if (threadIdx.x == 0) {
         dst[raw_idx] = c;
     }
-    const int pad_idx = raw_idx + 1 + static_cast<int>(threadIdx.x);
-    if (pad_idx < feat_stride) {
+    for (int pad_idx = raw_idx + 1 + static_cast<int>(threadIdx.x); pad_idx < feat_stride; pad_idx += static_cast<int>(blockDim.x)) {
         dst[pad_idx] = 0.0f;
     }
 }
@@ -1539,14 +1538,26 @@ torch::Tensor fourier_embed_eval_cuda(
     torch::Tensor out_w,
     torch::Tensor out_b
 ) {
-    TORCH_CHECK(c_in.is_cuda(), "fourier_embed_eval_cuda requires CUDA tensor");
+    TORCH_CHECK(
+        c_in.is_cuda() && freq_2pi.is_cuda() && w0.is_cuda() && b0.is_cuda() &&
+        ln_w.is_cuda() && ln_b.is_cuda() && w1.is_cuda() && b1_sum.is_cuda() &&
+        out_ln_w.is_cuda() && out_ln_b.is_cuda() && out_w.is_cuda() && out_b.is_cuda(),
+        "fourier_embed_eval_cuda requires all tensors on CUDA"
+    );
     TORCH_CHECK(c_in.dim() == 2 && freq_2pi.dim() == 2 && c_in.size(1) == freq_2pi.size(0), "c_in must be (N, D)");
     c10::cuda::CUDAGuard device_guard(c_in.device());
 
     int64_t N = c_in.size(0);
     int64_t D = freq_2pi.size(0);
     int64_t F = freq_2pi.size(1);
+    TORCH_CHECK(out_w.dim() == 2, "out_w must be 2D (H, H)");
     int64_t H = out_w.size(0);
+    TORCH_CHECK(D > 0 && F > 0 && H > 0, "fourier_embed_eval_cuda requires D > 0, F > 0, H > 0");
+    TORCH_CHECK(out_w.size(1) == H && out_b.numel() == H && b1_sum.numel() == H &&
+                out_ln_w.numel() == H && out_ln_b.numel() == H,
+                "output/LN weight shapes must match H");
+    TORCH_CHECK(b0.numel() == D * H && ln_w.numel() == D * H && ln_b.numel() == D * H,
+                "b0/ln_w/ln_b numel must equal D * H");
     const int64_t feat_dim = 2 * F + 1;
     TORCH_CHECK(w0.dim() == 3 && w0.size(0) == D && w0.size(1) >= feat_dim && w0.size(2) == H,
                 "w0 must be (D, >=2*F+1, H)");

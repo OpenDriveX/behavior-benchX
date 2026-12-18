@@ -84,12 +84,12 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args);
     {"vec_set_skip_observations", vec_set_skip_observations, METH_VARARGS, "Set skip_observations flag (0 or 1) on all sub-envs"}, \
     {"vec_eval_episode_c_native", vec_eval_episode_c_native, METH_VARARGS, "Run full pure-C IDM/CV evaluation episode without Python step loop or GIL"}, \
     {"vec_eval_episode_pdm", vec_eval_episode_pdm, METH_VARARGS, "Run full PDM evaluation episode in C without Python step loop, 15x clones, or GIL"}, \
-    {"eval_maps_batch", (PyCFunction)eval_maps_batch, METH_VARARGS | METH_KEYWORDS, "Run full multi-map pure-C IDM/CV/PDM evaluation batch in parallel C threads without GIL or obs buffers"}, \
+    {"eval_maps_batch", (PyCFunction)(void (*)(void))eval_maps_batch, METH_VARARGS | METH_KEYWORDS, "Run full multi-map pure-C IDM/CV/PDM evaluation batch in parallel C threads without GIL or obs buffers"}, \
     {"vec_get_active_agent_speeds", vec_get_active_agent_speeds, METH_VARARGS, "Fill active agent speeds for a sub-env into a float32 buffer"}, \
     {"vec_get_road_lanes", vec_get_road_lanes, METH_VARARGS, "Return minimal ROAD_LANE polyline list for collision classification"}, \
     {"vec_rollout_c_native", vec_rollout_c_native, METH_VARARGS, "Fast C-level multi-rollout stepping for IDM / constant-velocity planners (algo_exact)"}, \
-    {"shared_with_assets", (PyCFunction)shared_with_assets, METH_VARARGS | METH_KEYWORDS, "Scan maps and return retained MapAsset capsule alongside (agent_offsets, map_ids, num_envs)"}, \
-    {"vec_init_from_assets", (PyCFunction)vec_init_from_assets, METH_VARARGS | METH_KEYWORDS, "Batch-initialize VecEnv from preloaded MapAssets with parallel C threads"}, \
+    {"shared_with_assets", (PyCFunction)(void (*)(void))shared_with_assets, METH_VARARGS | METH_KEYWORDS, "Scan maps and return retained MapAsset capsule alongside (agent_offsets, map_ids, num_envs)"}, \
+    {"vec_init_from_assets", (PyCFunction)(void (*)(void))vec_init_from_assets, METH_VARARGS | METH_KEYWORDS, "Batch-initialize VecEnv from preloaded MapAssets with parallel C threads"}, \
     {"crc32c_bytes", crc32c_bytes, METH_VARARGS, "Compute Castagnoli CRC32C checksum of a contiguous bytes-like buffer"}, \
     {"parse_scenario_connectivity_bytes", parse_scenario_connectivity_bytes, METH_VARARGS, "Parse Waymo Scenario protobuf bytes and return (scenario_id, connectivity)"}, \
     {"extract_tfrecord_connectivity_file", extract_tfrecord_connectivity_file, METH_VARARGS, "Read an uncompressed WOMD TFRecord file with CRC32C verification and extract lane connectivity"}, \
@@ -618,6 +618,11 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
     float goal_lane_change_prob = (float)unpack(kwargs, "goal_lane_change_prob");
     int use_all_maps = unpack(kwargs, "use_all_maps");
     int specific_map_id = unpack(kwargs, "map_id");  // Default: -1
+    if (PyErr_Occurred()) {
+        free(split);
+        free(data_root);
+        return NULL;
+    }
     int num_workers = 1;
     if (kwargs) {
         PyObject *nw_obj = PyDict_GetItemString(kwargs, "num_workers");
@@ -1292,13 +1297,36 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
         PyErr_SetString(PyExc_ValueError, "obs/act/rew/term/trunc must be C-contiguous");
         return NULL;
     }
+    if (!PyArray_ISWRITEABLE(obs_arr) || !PyArray_ISWRITEABLE(act_arr) ||
+        !PyArray_ISWRITEABLE(rew_arr) || !PyArray_ISWRITEABLE(term_arr) ||
+        !PyArray_ISWRITEABLE(trunc_arr)) {
+        PyErr_SetString(PyExc_ValueError, "obs/act/rew/term/trunc must be writeable");
+        return NULL;
+    }
     if (PyArray_NDIM(obs_arr) < 1 || PyArray_NDIM(act_arr) < 1 ||
         PyArray_NDIM(rew_arr) != 1 || PyArray_NDIM(term_arr) != 1 || PyArray_NDIM(trunc_arr) != 1) {
         PyErr_SetString(PyExc_ValueError, "Invalid array ndim for vec_init_from_assets");
         return NULL;
     }
+    if (PyArray_TYPE(obs_arr) != NPY_FLOAT32) {
+        PyErr_SetString(PyExc_ValueError, "observations must have dtype float32");
+        return NULL;
+    }
     if (PyArray_ITEMSIZE(act_arr) == sizeof(double)) {
         PyErr_SetString(PyExc_ValueError, "Action tensor passed as float64 (pass np.float32 buffer)");
+        return NULL;
+    }
+    if (PyArray_TYPE(act_arr) != NPY_FLOAT32 && PyArray_TYPE(act_arr) != NPY_INT32) {
+        PyErr_SetString(PyExc_ValueError, "actions must have dtype float32 or int32");
+        return NULL;
+    }
+    if (PyArray_TYPE(rew_arr) != NPY_FLOAT32) {
+        PyErr_SetString(PyExc_ValueError, "rewards must have dtype float32");
+        return NULL;
+    }
+    if ((PyArray_TYPE(term_arr) != NPY_BOOL && PyArray_TYPE(term_arr) != NPY_UINT8) ||
+        (PyArray_TYPE(trunc_arr) != NPY_BOOL && PyArray_TYPE(trunc_arr) != NPY_UINT8)) {
+        PyErr_SetString(PyExc_ValueError, "terminals/truncations must have dtype bool or uint8");
         return NULL;
     }
 
@@ -1307,16 +1335,20 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
     if (rc_o != Py_None) {
         if (!PyArray_Check(rc_o)) { PyErr_SetString(PyExc_TypeError, "reward_components must be a NumPy array"); return NULL; }
         rc_arr = (PyArrayObject *)rc_o;
-        if (!PyArray_ISCONTIGUOUS(rc_arr) || PyArray_TYPE(rc_arr) != NPY_FLOAT32) {
-            PyErr_SetString(PyExc_ValueError, "reward_components must be contiguous float32");
+        if (!PyArray_ISCONTIGUOUS(rc_arr) || !PyArray_ISWRITEABLE(rc_arr) ||
+            PyArray_TYPE(rc_arr) != NPY_FLOAT32 || PyArray_NDIM(rc_arr) != 2 ||
+            PyArray_DIM(rc_arr, 1) != REWARD_COMPONENT_COUNT) {
+            PyErr_SetString(PyExc_ValueError, "reward_components must be contiguous writeable 2D float32 (N, REWARD_COMPONENT_COUNT)");
             return NULL;
         }
     }
     if (rc_raw_o != Py_None) {
         if (!PyArray_Check(rc_raw_o)) { PyErr_SetString(PyExc_TypeError, "reward_components_raw must be a NumPy array"); return NULL; }
         rc_raw_arr = (PyArrayObject *)rc_raw_o;
-        if (!PyArray_ISCONTIGUOUS(rc_raw_arr) || PyArray_TYPE(rc_raw_arr) != NPY_FLOAT32) {
-            PyErr_SetString(PyExc_ValueError, "reward_components_raw must be contiguous float32");
+        if (!PyArray_ISCONTIGUOUS(rc_raw_arr) || !PyArray_ISWRITEABLE(rc_raw_arr) ||
+            PyArray_TYPE(rc_raw_arr) != NPY_FLOAT32 || PyArray_NDIM(rc_raw_arr) != 2 ||
+            PyArray_DIM(rc_raw_arr, 1) != REWARD_COMPONENT_COUNT) {
+            PyErr_SetString(PyExc_ValueError, "reward_components_raw must be contiguous writeable 2D float32 (N, REWARD_COMPONENT_COUNT)");
             return NULL;
         }
     }
@@ -1382,6 +1414,12 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
     npy_intp rc_stride0 = rc_arr ? PyArray_STRIDE(rc_arr, 0) : 0;
     npy_intp rc_raw_stride0 = rc_raw_arr ? PyArray_STRIDE(rc_raw_arr, 0) : 0;
     npy_intp max_rows = PyArray_DIM(rew_arr, 0);
+    if (PyArray_DIM(obs_arr, 0) < max_rows) max_rows = PyArray_DIM(obs_arr, 0);
+    if (PyArray_DIM(act_arr, 0) < max_rows) max_rows = PyArray_DIM(act_arr, 0);
+    if (PyArray_DIM(term_arr, 0) < max_rows) max_rows = PyArray_DIM(term_arr, 0);
+    if (PyArray_DIM(trunc_arr, 0) < max_rows) max_rows = PyArray_DIM(trunc_arr, 0);
+    if (rc_arr && PyArray_DIM(rc_arr, 0) < max_rows) max_rows = PyArray_DIM(rc_arr, 0);
+    if (rc_raw_arr && PyArray_DIM(rc_raw_arr, 0) < max_rows) max_rows = PyArray_DIM(rc_raw_arr, 0);
 
     PyObject **off_items = PySequence_Fast_ITEMS(offsets_seq);
     PyObject **mid_items = PySequence_Fast_ITEMS(map_ids_seq);
@@ -5452,10 +5490,13 @@ static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args) {
                 return NULL;
             }
             PyArrayObject *v_arr = (PyArrayObject *)v_obj;
-            npy_intp vdim1 = PyArray_DIM(v_arr, 1);
             if (!PyArray_ISCONTIGUOUS(v_arr) || !PyArray_ISWRITEABLE(v_arr) ||
-                PyArray_NDIM(v_arr) != 3 || PyArray_TYPE(v_arr) != NPY_BOOL ||
-                PyArray_DIM(v_arr, 0) != PyArray_DIM(x_arr, 0) ||
+                PyArray_NDIM(v_arr) != 3 || PyArray_TYPE(v_arr) != NPY_BOOL) {
+                PyErr_SetString(PyExc_ValueError, "valid_out must be contiguous writeable 3D bool array matching x_out shape (or R=1)");
+                return NULL;
+            }
+            npy_intp vdim1 = PyArray_DIM(v_arr, 1);
+            if (PyArray_DIM(v_arr, 0) != PyArray_DIM(x_arr, 0) ||
                 (vdim1 != PyArray_DIM(x_arr, 1) && vdim1 != 1) ||
                 PyArray_DIM(v_arr, 2) != PyArray_DIM(x_arr, 2)) {
                 PyErr_SetString(PyExc_ValueError, "valid_out must be contiguous writeable 3D bool array matching x_out shape (or R=1)");

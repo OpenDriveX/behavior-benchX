@@ -402,9 +402,13 @@ class Evaluator:
 
     def _can_use_c_thread_pool(self) -> bool:
         """Return True when maps can run concurrently in GIL-free C threads with 0 spawn overhead."""
-        if self.config.goal_behavior == 5:
+        overrides = self.config.env_reward_overrides or {}
+        eff_goal_behavior = int(overrides.get("goal_behavior", self.config.goal_behavior))
+        if eff_goal_behavior == 5:
             return False
-        if self.config.reward_conditioning and not self.config.creward_deterministic:
+        eff_rc = bool(overrides.get("reward_conditioning", self.config.reward_conditioning))
+        eff_creward_det = bool(overrides.get("creward_deterministic", self.config.creward_deterministic))
+        if eff_rc and not eff_creward_det:
             return False
         return self._extract_pure_c_config() is not None
 
@@ -603,8 +607,10 @@ class Evaluator:
                 c_kwargs[rk] = float(val)
 
         if c_kwargs["creward_deterministic"]:
-            creward_ego = dict(self.config.creward_ego or {})
-            creward_traffic = Drive._normalize_creward_traffic(self.config.creward_traffic)
+            creward_ego = dict(overrides.get("creward_ego", self.config.creward_ego) or {})
+            creward_traffic = Drive._normalize_creward_traffic(
+                overrides.get("creward_traffic", self.config.creward_traffic)
+            )
             for field in Drive._CREWARD_FIELDS:
                 c_kwargs[f"creward_ego_{field}"] = float(creward_ego.get(field, 0.0))
             profiles = creward_traffic or [{}]
@@ -676,134 +682,142 @@ class Evaluator:
                 pool_size,
                 len(map_ids),
             )
-        raw_results = binding.eval_maps_batch(
-            map_ids,
-            ego_reqs,
-            int(pool_size),
-            planner_mode,
-            p_tv,
-            p_mg,
-            p_ht,
-            p_am,
-            p_dm,
-            traffic_mode,
-            t_tv,
-            t_mg,
-            t_ht,
-            t_am,
-            t_dm,
-            int(self.config.episode_length),
-            should_end_on_done,
-            report_interval,
-            pdm_vels,
-            pdm_offs,
-            pdm_other_mode,
-            pdm_horizon,
-            pdm_target_speed_norm,
-            pdm_ep_len,
-            **c_kwargs,
-        )
-
+        # Process in work-balanced chunks so SIGINT / KeyboardInterrupt cancels promptly
+        # between chunks without hurting full-batch C-thread throughput.
+        chunk_size = max(int(pool_size) * 4, 64)
         component_names = Drive.REWARD_COMPONENT_NAMES
         _keys = ["x", "y", "vx", "vy", "heading", "length", "width"]
-        for map_idx, item in enumerate(raw_results):
-            if item is None:
-                log.warning("  Skipped map %d (ID=%d)", map_idx, map_ids[map_idx])
-                continue
-            (
-                actual_map_id,
-                _ego_action_idx,
-                map_time_s,
-                ep_res,
-                comp_totals,
-                comp_totals_raw,
-                log_tuple,
-                road_lanes,
-            ) = item
-            (
-                total_reward,
-                num_steps,
-                final_goal_distance,
-                ego_speed_sum,
-                ego_speed_steps,
-                planning_time_ms,
-                _has_vec_log,
-                col_payload,
-            ) = ep_res
+        for chunk_start in range(0, len(map_ids), chunk_size):
+            chunk_end = min(chunk_start + chunk_size, len(map_ids))
+            chunk_map_ids = map_ids[chunk_start:chunk_end]
+            chunk_ego_reqs = ego_reqs[chunk_start:chunk_end]
+            raw_results = binding.eval_maps_batch(
+                chunk_map_ids,
+                chunk_ego_reqs,
+                int(pool_size),
+                planner_mode,
+                p_tv,
+                p_mg,
+                p_ht,
+                p_am,
+                p_dm,
+                traffic_mode,
+                t_tv,
+                t_mg,
+                t_ht,
+                t_am,
+                t_dm,
+                int(self.config.episode_length),
+                should_end_on_done,
+                report_interval,
+                pdm_vels,
+                pdm_offs,
+                pdm_other_mode,
+                pdm_horizon,
+                pdm_target_speed_norm,
+                pdm_ep_len,
+                **c_kwargs,
+            )
 
-            metrics = MapMetrics(map_id=int(actual_map_id))
-            metrics.total_reward = float(total_reward)
-            metrics.num_steps = int(num_steps)
-            metrics.final_goal_distance = float(final_goal_distance)
-            metrics.planning_time_ms = float(planning_time_ms)
-            metrics.total_time_s = float(map_time_s)
-
-            at_fault_steps = 0
-            if col_payload is not None and len(col_payload) == 9:
-                col_step, other_idx, col_x, col_y, col_ox, col_oy, er, orr, hist_list = col_payload
-                ego_col = {
-                    "x": float(col_x), "y": float(col_y),
-                    "vx": float(er[2]), "vy": float(er[3]),
-                    "heading": float(er[4]), "length": float(er[5]),
-                    "width": float(er[6]), "type": int(er[7]),
-                }
-                other_col = {
-                    "x": float(col_ox), "y": float(col_oy),
-                    "vx": float(orr[2]), "vy": float(orr[3]),
-                    "heading": float(orr[4]), "length": float(orr[5]),
-                    "width": float(orr[6]), "type": int(orr[7]),
-                }
-                ctype = classify_collision(ego_col, other_col)
-                fault = is_at_fault(
-                    ctype, ego_col, other_col,
-                    entities=road_lanes if road_lanes is not None else [],
-                    ego_position_history=hist_list,
-                )
-                if fault:
-                    at_fault_steps += 1
-                all_collision_snapshots.append({
-                    "map_id": int(actual_map_id),
-                    "step": int(col_step),
-                    "ego": {k: ego_col.get(k, 0) for k in _keys},
-                    "other": {k: other_col.get(k, 0) for k in _keys},
-                    "collision_type": ctype.name if hasattr(ctype, "name") else str(ctype),
-                    "at_fault": fault,
-                    "ego_position_history": hist_list,
-                })
-
-            if log_tuple is not None:
+            for local_idx, item in enumerate(raw_results):
+                map_idx = chunk_start + local_idx
+                if item is None:
+                    log.warning("  Skipped map %d (ID=%d)", map_idx, map_ids[map_idx])
+                    continue
                 (
-                    completion_rate,
-                    collision_rate,
-                    offroad_rate,
-                    episode_return,
-                    score,
-                    lane_alignment_rate,
-                    lane_distance_count,
-                    comfort_violations,
-                    lane_aligned_steps,
-                    lane_distance_avg,
-                ) = log_tuple
-                metrics.goal_reached = completion_rate > 0 if completion_rate != -1 else False
-                metrics.collision_rate = float(collision_rate)
-                metrics.offroad_rate = float(offroad_rate)
-                metrics.episode_return = float(episode_return)
-                metrics.score = float(score)
-                metrics.lane_alignment_rate = float(lane_alignment_rate)
-                steps_alive = max(float(lane_distance_count), 1.0)
-                metrics.score_comfort = max(0.0, 1.0 - min(float(comfort_violations) / (3.0 * steps_alive), 1.0))
-                metrics.score_l_align = max(0.0, min(float(lane_aligned_steps) / steps_alive, 1.0))
-                metrics.score_l_center = max(0.0, 1.0 - min(float(lane_distance_avg) / 2.0, 1.0))
+                    actual_map_id,
+                    _ego_action_idx,
+                    map_time_s,
+                    ep_res,
+                    comp_totals,
+                    comp_totals_raw,
+                    log_tuple,
+                    road_lanes,
+                ) = item
+                (
+                    total_reward,
+                    num_steps,
+                    final_goal_distance,
+                    ego_speed_sum,
+                    ego_speed_steps,
+                    planning_time_ms,
+                    _has_vec_log,
+                    col_payload,
+                ) = ep_res
 
-            metrics.at_fault_collision_rate = 1.0 if at_fault_steps > 0 else 0.0
-            metrics.mean_speed_mps = float(ego_speed_sum) / max(int(ego_speed_steps), 1)
-            metrics.reward_components = {
-                name: float(comp_totals[i]) for i, name in enumerate(component_names)
-            }
-            metrics.reward_components_raw = {
-                name: float(comp_totals_raw[i]) for i, name in enumerate(component_names)
-            }
-            self.all_metrics.append(metrics)
+                metrics = MapMetrics(map_id=int(actual_map_id))
+                metrics.total_reward = float(total_reward)
+                metrics.num_steps = int(num_steps)
+                metrics.final_goal_distance = float(final_goal_distance)
+                metrics.planning_time_ms = float(planning_time_ms)
+                metrics.total_time_s = float(map_time_s)
+
+                at_fault_steps = 0
+                if col_payload is not None and len(col_payload) == 9:
+                    col_step, other_idx, col_x, col_y, col_ox, col_oy, er, orr, hist_list = col_payload
+                    ego_col = {
+                        "x": float(col_x), "y": float(col_y),
+                        "vx": float(er[2]), "vy": float(er[3]),
+                        "heading": float(er[4]), "length": float(er[5]),
+                        "width": float(er[6]), "type": int(er[7]),
+                    }
+                    other_col = {
+                        "x": float(col_ox), "y": float(col_oy),
+                        "vx": float(orr[2]), "vy": float(orr[3]),
+                        "heading": float(orr[4]), "length": float(orr[5]),
+                        "width": float(orr[6]), "type": int(orr[7]),
+                    }
+                    ctype = classify_collision(ego_col, other_col)
+                    fault = is_at_fault(
+                        ctype, ego_col, other_col,
+                        entities=road_lanes if road_lanes is not None else [],
+                        ego_position_history=hist_list,
+                    )
+                    if fault:
+                        at_fault_steps += 1
+                    all_collision_snapshots.append({
+                        "map_id": int(actual_map_id),
+                        "step": int(col_step),
+                        "ego": {k: ego_col.get(k, 0) for k in _keys},
+                        "other": {k: other_col.get(k, 0) for k in _keys},
+                        "collision_type": ctype.name if hasattr(ctype, "name") else str(ctype),
+                        "at_fault": fault,
+                        "ego_position_history": hist_list,
+                    })
+
+                if log_tuple is not None:
+                    (
+                        completion_rate,
+                        collision_rate,
+                        offroad_rate,
+                        episode_return,
+                        score,
+                        lane_alignment_rate,
+                        lane_distance_count,
+                        comfort_violations,
+                        lane_aligned_steps,
+                        lane_distance_avg,
+                    ) = log_tuple
+                    metrics.goal_reached = completion_rate > 0 if completion_rate != -1 else False
+                    metrics.collision_rate = float(collision_rate)
+                    metrics.offroad_rate = float(offroad_rate)
+                    metrics.episode_return = float(episode_return)
+                    metrics.score = float(score)
+                    metrics.lane_alignment_rate = float(lane_alignment_rate)
+                    steps_alive = max(float(lane_distance_count), 1.0)
+                    metrics.score_comfort = max(0.0, 1.0 - min(float(comfort_violations) / (3.0 * steps_alive), 1.0))
+                    metrics.score_l_align = max(0.0, min(float(lane_aligned_steps) / steps_alive, 1.0))
+                    metrics.score_l_center = max(0.0, 1.0 - min(float(lane_distance_avg) / 2.0, 1.0))
+
+                metrics.at_fault_collision_rate = 1.0 if at_fault_steps > 0 else 0.0
+                metrics.mean_speed_mps = float(ego_speed_sum) / max(int(ego_speed_steps), 1)
+                metrics.reward_components = {
+                    name: float(comp_totals[i]) for i, name in enumerate(component_names)
+                }
+                metrics.reward_components_raw = {
+                    name: float(comp_totals_raw[i]) for i, name in enumerate(component_names)
+                }
+                self.all_metrics.append(metrics)
 
         self._print_dashboard(force=True)
 

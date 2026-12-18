@@ -212,7 +212,9 @@ def tokenize_roads_prepacked(
             res["pt_token"]["position"][:, :2] -= center_pos
             res["map_save"]["traj_pos"] -= center_pos.unsqueeze(0)
         if not include_edge_index:
+            res["pt_token"]["traj_pos"] = res["map_save"]["traj_pos"]
             res["pt_token"]["polygon_idx"] = res["token2pl_edge_index"][1]
+            return {"pt_token": res["pt_token"]}
         return res
 
     interp_op, _, _, match_map_local_op, interp_pt0_op = _get_map_cpp_ops()
@@ -244,7 +246,9 @@ def tokenize_roads_prepacked(
                 res["pt_token"]["position"][:, :2] -= center_pos
                 res["map_save"]["traj_pos"] -= center_pos.unsqueeze(0)
             if not include_edge_index:
+                res["pt_token"]["traj_pos"] = res["map_save"]["traj_pos"]
                 res["pt_token"]["polygon_idx"] = res["token2pl_edge_index"][1]
+                return {"pt_token": res["pt_token"]}
             return res
         # Vectorized NumPy SVML cos/sin (0 OpenMP overhead, 100% bit-exact with R11)
         ori_np = traj_theta.numpy()
@@ -288,6 +292,10 @@ def tokenize_roads_prepacked(
         if center_pos is not None:
             res["pt_token"]["position"][:, :2] -= center_pos
             res["map_save"]["traj_pos"] -= center_pos.unsqueeze(0)
+        if not include_edge_index:
+            res["pt_token"]["traj_pos"] = res["map_save"]["traj_pos"]
+            res["pt_token"]["polygon_idx"] = res["token2pl_edge_index"][1]
+            return {"pt_token": res["pt_token"]}
         return res
 
     chunks_np = chunks_t.numpy()
@@ -304,6 +312,7 @@ def tokenize_roads_prepacked(
     if not include_edge_index:
         res["pt_token"]["traj_pos"] = res["map_save"]["traj_pos"]
         res["pt_token"]["polygon_idx"] = res["token2pl_edge_index"][1]
+        return {"pt_token": res["pt_token"]}
     return res
 
 
