@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "behavior-benchX"
 version = "0.1.0"
-description = "BehaviorBenchX: modernized and high-performance autonomous driving benchmark (drop-in pufferlib compatible)"
+description = "Fast, drop-in fork of BehaviorBench and PufferDrive for autonomous driving."
 requires-python = ">=3.11"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = "AGPL-3.0-only"
