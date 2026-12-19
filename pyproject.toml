@@ -49,7 +49,7 @@ dev = [
     "cibuildwheel>=2.22",
 ]
 nuplan = [
-    "nuplan-devkitx>=0.1.0",
+    "nuplan-devkitX>=0.1.0",
     "hydra-core>=1.3",
     "omegaconf>=2.3,<2.4",
     "geopandas>=1.0",
