@@ -1045,31 +1045,59 @@ class BatchSMARTController:
                     ready_indices.append(i)
                     data_list.append(data)
 
-        # Phase 2: Chunked batched inference
+        # Phase 2: Chunked batched inference (with OOM-safe chunk halving on CUDA)
         if data_list:
             all_pred_traj = []
             all_pred_head = []
             chunk_size = self.inference_chunk_size
+            is_cuda = isinstance(self.device, torch.device) and self.device.type == "cuda"
+            if not is_cuda and isinstance(self.device, str):
+                is_cuda = self.device.strip().lower().startswith("cuda")
 
-            for chunk_start in range(0, len(data_list), chunk_size):
-                chunk = data_list[chunk_start:chunk_start + chunk_size]
-                if len(chunk) == 1:
-                    batch_data = chunk[0].to(self.device)
-                else:
-                    batch_data = Batch.from_data_list(chunk).to(self.device)
+            chunk_start = 0
+            while chunk_start < len(data_list):
+                chunk_end = min(chunk_start + chunk_size, len(data_list))
+                chunk = data_list[chunk_start:chunk_end]
+                batch_data = None
+                result = None
+                try:
+                    if len(chunk) == 1:
+                        batch_data = chunk[0].to(self.device)
+                    else:
+                        batch_data = Batch.from_data_list(chunk).to(self.device)
 
-                with torch.no_grad():
-                    repredict = self.planners[0].config.repredict_interval
-                    result = self.model.inference(
-                        batch_data,
-                        greedy=self.greedy,
-                        temperature=self.temperature,
-                        max_steps=repredict,
+                    with torch.no_grad():
+                        repredict = self.planners[0].config.repredict_interval
+                        result = self.model.inference(
+                            batch_data,
+                            greedy=self.greedy,
+                            temperature=self.temperature,
+                            max_steps=repredict,
+                        )
+
+                    all_pred_traj.append(result["pred_traj"].cpu().numpy())
+                    all_pred_head.append(result["pred_head"].cpu().numpy())
+                except torch.OutOfMemoryError:
+                    batch_data = None
+                    result = None
+                    if is_cuda and torch.cuda.is_initialized():
+                        torch.cuda.empty_cache()
+                    if not is_cuda or chunk_size <= 1:
+                        raise
+                    next_chunk = max(1, chunk_size // 2)
+                    if next_chunk >= 8:
+                        next_chunk = (next_chunk // 8) * 8
+                    log.warning(
+                        "BatchSMARTController CUDA OOM at chunk_size=%d; retrying with chunk_size=%d",
+                        chunk_size,
+                        next_chunk,
                     )
-
-                all_pred_traj.append(result["pred_traj"].cpu().numpy())
-                all_pred_head.append(result["pred_head"].cpu().numpy())
-                del batch_data, result
+                    chunk_size = next_chunk
+                    self.inference_chunk_size = next_chunk
+                    continue
+                batch_data = None
+                result = None
+                chunk_start = chunk_end
 
             pred_traj = np.concatenate(all_pred_traj) if len(all_pred_traj) > 1 else all_pred_traj[0]
             pred_head = np.concatenate(all_pred_head) if len(all_pred_head) > 1 else all_pred_head[0]

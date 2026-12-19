@@ -189,9 +189,11 @@ def main():
                  "emit_jerk_ego_obs=1; classic-trained planners wrapped in ClassicObsView",
                  eval_dynamics)
 
-    from pufferlib.hardware import recommend_eval_config
+    from pufferlib.hardware import apply_omp_num_threads, recommend_eval_config
 
     raw_num_workers = eval_cfg.get("num_workers", "auto")
+    eval_viz = bool(eval_cfg.get("viz", False))
+    eval_planner_viz = bool(eval_cfg.get("planner_viz", False))
     traffic_type_val = traffic_cfg.get("type", "idm")
     traffic_type_cfg = traffic_cfg.get(traffic_type_val, {})
     eval_hw_plan = recommend_eval_config(
@@ -201,22 +203,25 @@ def main():
         traffic_device=traffic_type_cfg.get("device", "auto") if isinstance(traffic_type_cfg, dict) else "auto",
         num_workers=raw_num_workers,
         num_maps=len(map_ids),
+        viz=(eval_viz or eval_planner_viz),
+        compute_uncertainty=compute_uncertainty,
     )
+    apply_omp_num_threads(eval_hw_plan.omp_num_threads)
 
     evaluator_config = EvaluatorConfig(
         episode_length=int(eval_cfg.get("episode_length", 91)),
         action_type=str(eval_cfg.get("action_type", "continuous")),
         output_dir=output_dir,
         split=split,
-        viz=bool(eval_cfg.get("viz", False)),
-        planner_viz=bool(eval_cfg.get("planner_viz", False)),
+        viz=eval_viz,
+        planner_viz=eval_planner_viz,
         goal_behavior=int(eval_cfg.get("goal_behavior", 3)),
         goal_lane_change_prob=float(eval_cfg.get("goal_lane_change_prob", 0.0)),
         goal_target_distance=float(eval_cfg.get("goal_target_distance", 20.0)),
         termination_mode=int(eval_cfg.get("termination_mode", 1)),
         collision_behavior=int(eval_cfg.get("collision_behavior", 2)),
         offroad_behavior=int(eval_cfg.get("offroad_behavior", 2)),
-        num_workers=raw_num_workers,
+        num_workers=eval_hw_plan.num_workers,
         compute_uncertainty=compute_uncertainty,
         ensemble_weight_paths=ensemble_paths,
         dynamics_model=eval_dynamics,

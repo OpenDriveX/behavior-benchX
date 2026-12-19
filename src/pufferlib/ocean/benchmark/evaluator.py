@@ -311,11 +311,13 @@ class WOSACEvaluator:
 
     def _resolve_metric_workers(self, num_unique_scenarios: int, num_rollouts: int, num_workers=None) -> int:
         req = self._raw_num_workers if num_workers is None else num_workers
+        in_process = str(self.device).strip().lower() == "cpu" and _get_wosac_batch_cpu_ops() is not None
         return resolve_wosac_metric_workers(
             req,
             metrics_device=self.device,
             num_maps=num_unique_scenarios,
             num_rollouts=num_rollouts,
+            in_process=in_process,
         )
 
     def compute_metrics(

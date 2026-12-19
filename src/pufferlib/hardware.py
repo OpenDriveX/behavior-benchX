@@ -6,29 +6,34 @@
 Probes host CPU affinity, physical cores (deduplicating SMT/HT siblings),
 Linux cgroup v2/v1 CPU & memory limits, available RAM, and visible GPUs
 (strictly non-allocating: respects ``CUDA_VISIBLE_DEVICES`` and never
-eagerly initializes a CUDA context or allocates VRAM during probing).
+eagerly initializes a CUDA context or imports ``torch`` during probing).
 
 Policy ("CPU vs GPU — pick whichever is faster per workload"):
 - Drive C simulation & rule-based ``Evaluator`` (IDM, PDM, constant_velocity):
-  multi-core CPU with conservative ~75% physical core ceiling, RAM-capped,
-  ``OMP_NUM_THREADS=1`` per worker.
+  multi-core CPU with conservative ~75% physical core ceiling, empirically
+  calibrated workload upper caps (24 for IDM/CV, 48 for compute-heavy PDM),
+  in-process C-thread vs multiprocess RAM accounting, and ``OMP_NUM_THREADS``
+  control via ``apply_omp_num_threads()``.
 - WOSAC 32-rollout realism metric computation: multi-core CPU via native C++
-  BVH/AVX2/OpenMP kernels (faster than GPU, zero VRAM), sharded by complete
+  BVH/AVX2/std::thread kernels (faster than GPU, zero VRAM), capped at 24
+  threads to avoid cross-socket NUMA contention, sharded by complete
   ``unique_map_id`` (``scenario_id``) groups.
 - Neural inference (SMART, PPO, WorldModel, Conditioned*, Hybrid) & training:
-  prefer GPU (``cuda``) when available with conservative VRAM-scaled batch
-  sizes, falling back gracefully to ``cpu`` when no GPU is present.
+  prefer GPU (``cuda``) when available with empirically calibrated VRAM-scaled
+  multiple-of-8 batch sizes (SMART capped at 128), falling back gracefully to
+  ``cpu`` when no GPU is present.
 - Manual overrides ALWAYS win over ``"auto"`` defaults.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import math
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,15 +48,44 @@ DEFAULT_CPU_UTILIZATION = 0.75
 DEFAULT_RAM_UTILIZATION = 0.75
 DEFAULT_VRAM_UTILIZATION = 0.70
 
-# Per-worker RAM budgets (bytes)
+# Per-process RAM budgets for multiprocess ("spawn") fallback workers (bytes)
 RAM_PER_WORKER_DRIVE_EVAL = 768 * _MIB
 RAM_PER_WORKER_WOSAC = 1024 * _MIB
 RAM_PER_WORKER_NEURAL_CPU = 2048 * _MIB
 RAM_PER_WORKER_VECTOR_ENV = 512 * _MIB
 
-# Neural inference batch-size scaling budgets & conservative caps
+# In-process multi-threaded C/C++ RAM budgets (bytes, children=0).
+# Calibrated from 64-core full-2,000-map RSS/PSS sweeps:
+# - Pure-C Drive Evaluator: ~1.74-1.80 GiB base + 1.55-2.47 MiB/thread
+# - Fast-C++ WOSAC 32-rollout: ~6.50 GiB base (2k maps) + ~0.80 MiB/thread
+# Using 16 MiB/thread safely covers thread stack + allocator arena without
+# falsely starving in-process threads on low-RAM laptops or containers.
+RAM_BASE_DRIVE_EVAL_THREADED = 1024 * _MIB
+RAM_PER_THREAD_DRIVE_EVAL = 16 * _MIB
+RAM_BASE_WOSAC_THREADED = 1536 * _MIB
+RAM_PER_THREAD_WOSAC = 16 * _MIB
+
+# Empirically calibrated CPU worker upper caps (64-idle-core 2,000-map sweeps):
+# - WOSAC 32-rollout peaks at w=24 (1.923s) and hits a 2.9-3.4x NUMA cliff at w=48-64 (5.57-6.54s).
+# - IDM pure-C peaks at w=24 (0.871s) and slows +30-33% at w=56-64 (1.13-1.16s).
+# - PDM pure-C scales strongly through w=48 (3.264s; opt 2.974s @ w=56) and regresses at w=64 (3.105s).
+MAX_WORKERS_DRIVE_EVAL = 24
+MAX_WORKERS_DRIVE_EVAL_PDM = 48
+MAX_WORKERS_WOSAC = 24
+MAX_WORKERS_NEURAL_CPU = 24
+MAX_WORKERS_VECTOR_ENV = 48
+MAX_OMP_THREADS = 16
+
+# Neural inference batch-size scaling budgets & conservative caps.
+# SMART GPU calibrated from exclusive 24 GiB RTX 4090 2,000-map sweep (bs=8..320):
+# - Active peak_alloc: ~645 MiB + ~55.2 MiB/scenario
+# - Caching-allocator peak_reserved fragmentation: ~1.49-3.21x active on variable-length graphs
+# - Global throughput peak at bs=128 (5.261s, alloc=7.64 GiB, reserved=11.37 GiB);
+#   bs=160/192/256 are slower (5.304-5.389s) and bs=320 OOMs on 24 GiB.
+# - At 0.70 VRAM utilization, 115 MiB/sc provisions ~164 MiB/sc (~3.0x active),
+#   picking bs=128 (>=22 GiB free), bs=48 (11-11.5 GiB), bs=32 (7-8 GiB), bs=24 (6.5 GiB).
 SMART_GPU_BASE_MIB = 1024.0
-SMART_GPU_PER_SCENARIO_MIB = 320.0
+SMART_GPU_PER_SCENARIO_MIB = 115.0
 SMART_GPU_MIN_BATCH = 1
 SMART_GPU_MAX_BATCH = 128
 SMART_CPU_MIN_BATCH = 1
@@ -63,6 +97,25 @@ PPO_GPU_MIN_BATCH = 256
 PPO_GPU_MAX_BATCH = 131072
 PPO_CPU_MIN_BATCH = 256
 PPO_CPU_MAX_BATCH = 8192
+
+_THREAD_ENV_KEYS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+_WOSAC_CPU_OP_NAMES = ("wosac_distance_to_nearest_object_cpu",)
+_WOSAC_BATCH_CPU_OP_NAMES = (
+    "wosac_check_identical_rollouts_cpu",
+    "wosac_kinematic_features_mt_cpu",
+    "wosac_interaction_batch_cpu",
+    "wosac_map_batch_cpu",
+    "wosac_displacement_error_mt_cpu",
+    "wosac_histogram_ll_timeseries_mt_cpu",
+)
+_C_EXT_OP_PROBE_CACHE: dict[tuple[str, int, int, tuple[str, ...]], bool] = {}
 
 _NEURAL_PLANNER_TYPES = frozenset(
     {
@@ -843,16 +896,97 @@ def probe_hardware(
 # ---------------------------------------------------------------------------
 
 
-def _has_wosac_cpu_ops() -> bool:
-    """Return True if native C++ WOSAC CPU ops are available without touching CUDA."""
+def _probe_c_extension_ops(op_names: tuple[str, ...]) -> bool:
+    """Check whether native ``pufferlib._C`` exposes ``op_names`` without importing ``torch``.
+
+    If both ``torch`` and ``pufferlib._C`` are already loaded in ``sys.modules``,
+    queries ``torch.ops.pufferlib`` directly. Otherwise locates the compiled
+    ``pufferlib._C`` binary via ``importlib.util.find_spec`` and checks for the
+    registered operator names on disk (cached by file stat) with zero ``torch``
+    import and zero CUDA initialization.
+    """
+    if "pufferlib._C" in sys.modules:
+        c_mod = sys.modules["pufferlib._C"]
+        if c_mod is None:
+            return False
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            ops_ns = getattr(getattr(torch_mod, "ops", None), "pufferlib", None)
+            if ops_ns is not None:
+                return all(getattr(ops_ns, name, None) is not None for name in op_names)
+
     try:
-        import torch
-
-        import pufferlib._C  # noqa: F401
-
-        return getattr(torch.ops.pufferlib, "wosac_distance_to_nearest_object_cpu", None) is not None
+        spec = importlib.util.find_spec("pufferlib._C")
     except Exception:
         return False
+    if spec is None or not spec.origin:
+        return False
+
+    origin = spec.origin
+    try:
+        st = os.stat(origin)
+    except OSError:
+        return False
+
+    cache_key = (origin, st.st_size, st.st_mtime_ns, op_names)
+    cached = _C_EXT_OP_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        with open(origin, "rb") as f:
+            blob = f.read()
+        found = all(name.encode("ascii") in blob for name in op_names)
+    except OSError:
+        found = False
+    _C_EXT_OP_PROBE_CACHE[cache_key] = found
+    return found
+
+
+def _has_wosac_cpu_ops() -> bool:
+    """Return True if native C++ WOSAC CPU ops are available without importing ``torch``."""
+    return _probe_c_extension_ops(_WOSAC_CPU_OP_NAMES)
+
+
+def _has_wosac_batch_cpu_ops() -> bool:
+    """Return True if in-process multi-threaded C++ WOSAC batch ops exist (zero ``torch`` import)."""
+    return _probe_c_extension_ops(_WOSAC_BATCH_CPU_OP_NAMES)
+
+
+def apply_omp_num_threads(
+    omp_num_threads: int,
+    *,
+    env: MutableMapping[str, str] | None = None,
+    apply_torch: bool = True,
+) -> dict[str, str]:
+    """Apply resolved OpenMP/BLAS thread ceiling without overriding explicit user env vars.
+
+    Uses ``setdefault`` so any pre-existing ``OMP_NUM_THREADS`` or BLAS thread
+    variable ALWAYS wins. Never imports ``torch``; if ``torch`` is already loaded
+    in ``sys.modules`` and ``OMP_NUM_THREADS`` was not pre-set by the user, also
+    calls ``torch.set_num_threads(n)`` so PyTorch's intra-op thread pool matches.
+
+    Returns a dict of environment keys that were newly populated.
+    """
+    n = max(1, int(omp_num_threads))
+    target_env = os.environ if env is None else env
+    user_set_omp = bool(target_env.get("OMP_NUM_THREADS", "").strip())
+
+    applied: dict[str, str] = {}
+    val = str(n)
+    for key in _THREAD_ENV_KEYS:
+        if not target_env.get(key, "").strip():
+            target_env[key] = val
+            applied[key] = val
+
+    if apply_torch and not user_set_omp and env is None:
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            try:
+                torch_mod.set_num_threads(n)
+            except Exception:
+                pass
+    return applied
 
 
 def _parse_cuda_device_index(device: str) -> int:
@@ -866,19 +1000,66 @@ def _parse_cuda_device_index(device: str) -> int:
     return 0
 
 
+def _align_gpu_batch_size(raw: int, *, min_batch: int, max_batch: int) -> int:
+    """Align GPU batch size to a clean multiple of 8 (step 8 in [8, 32), step 16 in [32, max])."""
+    clamped = max(min_batch, min(max_batch, int(raw)))
+    if clamped < 8:
+        return clamped
+    step = 8 if clamped < 32 else 16
+    aligned = (clamped // step) * step
+    return max(min_batch, aligned)
+
+
+def _align_cpu_smart_batch_size(
+    raw: int,
+    *,
+    min_batch: int = SMART_CPU_MIN_BATCH,
+    max_batch: int = SMART_CPU_MAX_BATCH,
+) -> int:
+    """Align CPU SMART batch size to clean powers of 2 / multiples of 8 (1, 2, 4, 8, 16)."""
+    clamped = max(min_batch, min(max_batch, int(raw)))
+    if clamped >= 8:
+        return max(min_batch, (clamped // 8) * 8)
+    pow2 = 1
+    while pow2 * 2 <= clamped:
+        pow2 *= 2
+    return max(min_batch, pow2)
+
+
+def _single_worker_omp_threads(profile: HardwareProfile) -> int:
+    """Compute conservative OpenMP thread count when running with a single outer worker."""
+    core_cap = max(1, int(math.floor(profile.effective_physical_cores * DEFAULT_CPU_UTILIZATION)))
+    return max(1, min(core_cap, MAX_OMP_THREADS))
+
+
 def conservative_cpu_workers(
     hw: HardwareProfile | None = None,
     *,
     num_items: int | None = None,
     ram_per_worker_bytes: int = RAM_PER_WORKER_DRIVE_EVAL,
+    ram_base_bytes: int = 0,
     utilization: float = DEFAULT_CPU_UTILIZATION,
     max_workers: int | None = None,
 ) -> int:
-    """Compute conservative CPU worker count (~75% physical cores, RAM & item capped)."""
+    """Compute conservative CPU worker count (~75% physical cores, RAM & item capped).
+
+    When ``ram_base_bytes > 0`` (in-process multi-threaded C/C++ workloads),
+    models memory as ``ram_base_bytes + (workers - 1) * ram_per_worker_bytes``.
+    When ``ram_base_bytes == 0`` (multiprocess ``spawn`` pools), models memory as
+    ``workers * ram_per_worker_bytes``.
+    """
     profile = probe_hardware() if hw is None else hw
     core_cap = max(1, int(math.floor(profile.effective_physical_cores * utilization)))
     usable_ram = int(profile.effective_ram_available_bytes * DEFAULT_RAM_UTILIZATION)
-    ram_cap = max(1, usable_ram // max(1, int(ram_per_worker_bytes)))
+    per_worker = max(1, int(ram_per_worker_bytes))
+    base_bytes = max(0, int(ram_base_bytes))
+    if base_bytes > 0:
+        if usable_ram <= base_bytes:
+            ram_cap = 1
+        else:
+            ram_cap = 1 + (usable_ram - base_bytes) // per_worker
+    else:
+        ram_cap = max(1, usable_ram // per_worker)
     workers = min(core_cap, ram_cap)
     if max_workers is not None:
         workers = min(workers, max(1, int(max_workers)))
@@ -896,8 +1077,8 @@ def resolve_device(
 ) -> str:
     """Resolve ``device`` for a workload. Explicit manual values ALWAYS win.
 
-    - ``"drive_eval"``: always ``"cpu"``.
-    - ``"wosac_metrics"``: ``"cpu"`` when native C++ BVH/AVX2/OpenMP kernels are
+    - ``"drive_eval"``, ``"drive_eval_pdm"``: always ``"cpu"``.
+    - ``"wosac_metrics"``: ``"cpu"`` when native C++ BVH/AVX2/std::thread kernels are
       available (faster than GPU, 0 VRAM), otherwise ``"cuda"`` if GPU present.
     - ``"smart_inference"``, ``"ppo_inference"``, ``"neural_inference"``, ``"training"``:
       ``"cuda"`` when a visible GPU is present, else ``"cpu"`` fallback.
@@ -908,7 +1089,7 @@ def resolve_device(
             return s
 
     wl = str(workload).strip().lower()
-    if wl == "drive_eval":
+    if wl in ("drive_eval", "drive_eval_pdm"):
         return "cpu"
 
     if wl == "wosac_metrics":
@@ -922,15 +1103,47 @@ def resolve_device(
     return "cuda" if profile.has_gpu else "cpu"
 
 
-def _ram_per_worker_for_workload(workload: str) -> int:
+def _ram_budget_for_workload(workload: str, *, in_process: bool | None = None) -> tuple[int, int]:
+    """Return ``(ram_base_bytes, ram_per_worker_bytes)`` for ``workload``.
+
+    Distinguishes in-process C/C++ threaded fast paths (``children=0``, small
+    per-thread marginal RAM) from multiprocess ``spawn`` pools (full per-process
+    RAM duplication).
+    """
     wl = workload.strip().lower()
     if wl == "wosac_metrics":
-        return RAM_PER_WORKER_WOSAC
+        use_threaded = _has_wosac_batch_cpu_ops() if in_process is None else bool(in_process)
+        if use_threaded:
+            return RAM_BASE_WOSAC_THREADED, RAM_PER_THREAD_WOSAC
+        return 0, RAM_PER_WORKER_WOSAC
     if wl in ("neural_eval_cpu", "smart_inference", "ppo_inference", "neural_inference"):
-        return RAM_PER_WORKER_NEURAL_CPU
+        return 0, RAM_PER_WORKER_NEURAL_CPU
     if wl == "vector_env":
-        return RAM_PER_WORKER_VECTOR_ENV
-    return RAM_PER_WORKER_DRIVE_EVAL
+        return 0, RAM_PER_WORKER_VECTOR_ENV
+    if wl in ("drive_eval", "drive_eval_pdm"):
+        use_threaded = True if in_process is None else bool(in_process)
+        if use_threaded:
+            return RAM_BASE_DRIVE_EVAL_THREADED, RAM_PER_THREAD_DRIVE_EVAL
+        return 0, RAM_PER_WORKER_DRIVE_EVAL
+    if in_process:
+        return RAM_BASE_DRIVE_EVAL_THREADED, RAM_PER_THREAD_DRIVE_EVAL
+    return 0, RAM_PER_WORKER_DRIVE_EVAL
+
+
+def _default_max_workers_for_workload(workload: str) -> int | None:
+    """Return empirically calibrated upper worker cap for ``workload``."""
+    wl = workload.strip().lower()
+    if wl == "wosac_metrics":
+        return MAX_WORKERS_WOSAC
+    if wl == "drive_eval_pdm":
+        return MAX_WORKERS_DRIVE_EVAL_PDM
+    if wl == "drive_eval":
+        return MAX_WORKERS_DRIVE_EVAL
+    if wl in ("neural_eval_cpu", "smart_inference", "ppo_inference", "neural_inference"):
+        return MAX_WORKERS_NEURAL_CPU
+    if wl == "vector_env":
+        return MAX_WORKERS_VECTOR_ENV
+    return MAX_WORKERS_DRIVE_EVAL
 
 
 def resolve_num_workers(
@@ -941,6 +1154,7 @@ def resolve_num_workers(
     num_items: int | None = None,
     hw: HardwareProfile | None = None,
     max_workers: int | None = None,
+    in_process: bool | None = None,
 ) -> int:
     """Resolve worker count for a workload. Explicit positive integers ALWAYS win."""
     if not is_auto(num_workers):
@@ -958,11 +1172,14 @@ def resolve_num_workers(
         # Avoid spawning multiple CUDA contexts on a single GPU
         return 1
 
+    ram_base, ram_per_w = _ram_budget_for_workload(workload, in_process=in_process)
+    eff_max = _default_max_workers_for_workload(workload) if max_workers is None else max_workers
     return conservative_cpu_workers(
         hw,
         num_items=num_items,
-        ram_per_worker_bytes=_ram_per_worker_for_workload(workload),
-        max_workers=max_workers,
+        ram_per_worker_bytes=ram_per_w,
+        ram_base_bytes=ram_base,
+        max_workers=eff_max,
     )
 
 
@@ -992,6 +1209,7 @@ def resolve_vector_num_workers(
         hw,
         num_items=n_envs,
         ram_per_worker_bytes=RAM_PER_WORKER_VECTOR_ENV,
+        max_workers=MAX_WORKERS_VECTOR_ENV,
     )
     for candidate in range(min(cap, n_envs), 0, -1):
         if n_envs % candidate == 0:
@@ -1010,8 +1228,10 @@ def resolve_batch_size(
     """Resolve conservative inference batch/chunk size from free GPU VRAM or host RAM.
 
     Explicit positive integers ALWAYS win.
-    - ``"smart_inference"``: scenarios per forward pass (VRAM-scaled with 30% headroom).
-    - ``"ppo_inference"``: agents per forward pass (VRAM-scaled with 30% headroom).
+    - ``"smart_inference"``: scenarios per forward pass (VRAM-scaled with 30% headroom
+      and fragmentation margin, multiple-of-8 aligned on GPU, capped at 128).
+    - ``"ppo_inference"``: agents per forward pass (VRAM-scaled with 30% headroom,
+      256/1024 aligned).
     """
     if not is_auto(batch_size):
         if isinstance(batch_size, bool):
@@ -1037,7 +1257,7 @@ def resolve_batch_size(
             else:
                 usable_mib = max(0.0, (gpu.free_vram_bytes / _MIB) * DEFAULT_VRAM_UTILIZATION - SMART_GPU_BASE_MIB)
                 raw = int(usable_mib // SMART_GPU_PER_SCENARIO_MIB)
-                res = max(SMART_GPU_MIN_BATCH, min(SMART_GPU_MAX_BATCH, raw))
+                res = _align_gpu_batch_size(raw, min_batch=SMART_GPU_MIN_BATCH, max_batch=SMART_GPU_MAX_BATCH)
         elif wl == "ppo_inference":
             if gpu is None:
                 res = 4096
@@ -1053,7 +1273,7 @@ def resolve_batch_size(
         avail_mib = profile.effective_ram_available_bytes / _MIB
         if wl == "smart_inference":
             raw = int((avail_mib * 0.25) // 512.0)
-            res = max(SMART_CPU_MIN_BATCH, min(SMART_CPU_MAX_BATCH, raw))
+            res = _align_cpu_smart_batch_size(raw, min_batch=SMART_CPU_MIN_BATCH, max_batch=SMART_CPU_MAX_BATCH)
         elif wl == "ppo_inference":
             raw = int((avail_mib * 0.25) / 0.50)
             aligned = (raw // 256) * 256
@@ -1075,11 +1295,16 @@ def recommend_eval_config(
     num_workers: int | str | None = "auto",
     num_maps: int | None = None,
     hw: HardwareProfile | None = None,
+    in_process: bool | None = None,
+    viz: bool = False,
+    compute_uncertainty: bool = False,
 ) -> WorkloadConfig:
     """Compute hardware-adaptive config for closed-loop ``Evaluator`` runs."""
     profile = probe_hardware() if hw is None else hw
-    ego_neural = is_neural_planner(planner_type)
-    traffic_neural = is_neural_planner(traffic_type)
+    pt = str(planner_type).strip().lower()
+    tt = str(traffic_type).strip().lower()
+    ego_neural = is_neural_planner(pt)
+    traffic_neural = is_neural_planner(tt)
 
     ego_dev = (
         resolve_device(planner_device, workload="neural_inference", hw=profile)
@@ -1099,9 +1324,25 @@ def recommend_eval_config(
     elif ego_neural or traffic_neural:
         wl = "neural_eval_cpu"
         eff_device = "cpu"
+    elif pt == "pdm" or tt == "pdm":
+        wl = "drive_eval_pdm"
+        eff_device = "cpu"
     else:
         wl = "drive_eval"
         eff_device = "cpu"
+
+    if in_process is None:
+        eff_in_process = (
+            not uses_cuda
+            and not ego_neural
+            and not traffic_neural
+            and not viz
+            and not compute_uncertainty
+            and pt in ("idm", "constant_velocity", "pdm")
+            and tt in ("idm", "constant_velocity")
+        )
+    else:
+        eff_in_process = bool(in_process)
 
     workers = resolve_num_workers(
         num_workers,
@@ -1109,11 +1350,12 @@ def recommend_eval_config(
         device=eff_device if uses_cuda else "cpu",
         num_items=num_maps,
         hw=profile,
+        in_process=eff_in_process,
     )
-    omp_threads = 1 if workers > 1 else conservative_cpu_workers(profile)
+    omp_threads = 1 if workers > 1 else _single_worker_omp_threads(profile)
     reason = (
-        f"workload={wl} device={eff_device} workers={workers} "
-        f"(eff_phys_cores={profile.effective_physical_cores}, "
+        f"workload={wl} device={eff_device} workers={workers} omp_threads={omp_threads} "
+        f"(in_process={eff_in_process}, eff_phys_cores={profile.effective_physical_cores}, "
         f"avail_ram={profile.effective_ram_available_gib:.1f}GiB, "
         f"gpus={profile.gpu_count})"
     )
@@ -1135,17 +1377,20 @@ def resolve_wosac_metric_workers(
     num_maps: int | None = None,
     num_rollouts: int | None = None,
     hw: HardwareProfile | None = None,
+    in_process: bool | None = None,
 ) -> int:
     """Resolve effective WOSAC metric worker count shared by planning and ``WOSACEvaluator``.
 
     Validates explicit overrides first, forces 1 worker on CUDA devices,
     respects explicit positive overrides on CPU (clamped to ``num_maps`` when known),
-    and under ``"auto"`` amortizes process-pool startup by keeping 1 worker when
+    and under ``"auto"`` amortizes pool/thread startup by keeping 1 worker when
     ``num_maps < 4`` or ``num_maps * num_rollouts < 32``.
     """
     explicit_n: int | None = None
     if not is_auto(num_workers):
-        explicit_n = resolve_num_workers(num_workers, workload="wosac_metrics", device="cpu", hw=hw)
+        explicit_n = resolve_num_workers(
+            num_workers, workload="wosac_metrics", device="cpu", hw=hw, in_process=in_process
+        )
 
     if str(metrics_device).strip().lower().startswith("cuda"):
         return 1
@@ -1166,6 +1411,7 @@ def resolve_wosac_metric_workers(
             device="cpu",
             num_items=n_maps,
             hw=hw,
+            in_process=in_process,
         )
         return max(1, min(target, n_maps))
 
@@ -1178,6 +1424,7 @@ def resolve_wosac_metric_workers(
         device="cpu",
         num_items=None,
         hw=hw,
+        in_process=in_process,
     )
 
 
@@ -1221,14 +1468,23 @@ def recommend_realism_config(
             else resolve_batch_size(batch_size, workload="cpu", device="cpu", hw=profile)
         )
 
+    in_process_wosac = (
+        str(resolved_metrics_dev).strip().lower() == "cpu"
+        and (
+            _has_wosac_batch_cpu_ops()
+            if c_wosac_cpu_available is None
+            else bool(c_wosac_cpu_available)
+        )
+    )
     resolved_workers = resolve_wosac_metric_workers(
         num_workers,
         metrics_device=resolved_metrics_dev,
         num_maps=num_maps,
         num_rollouts=num_rollouts,
         hw=profile,
+        in_process=in_process_wosac,
     )
-    omp_threads = 1 if resolved_workers > 1 else conservative_cpu_workers(profile)
+    omp_threads = 1 if resolved_workers > 1 else _single_worker_omp_threads(profile)
     return RealismHardwarePlan(
         planner_type=pt,
         metrics_device=resolved_metrics_dev,
@@ -1248,6 +1504,7 @@ __all__ = [
     "is_auto",
     "is_neural_planner",
     "probe_hardware",
+    "apply_omp_num_threads",
     "conservative_cpu_workers",
     "resolve_device",
     "resolve_num_workers",

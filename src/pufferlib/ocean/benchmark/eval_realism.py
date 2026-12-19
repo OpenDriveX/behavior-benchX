@@ -1074,23 +1074,45 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
         all_pred_traj = [None] * len(data_list)
         all_pred_head = [None] * len(data_list)
 
-        for chunk_start in range(0, len(data_list), CHUNK_SIZE):
-            chunk_end = min(chunk_start + CHUNK_SIZE, len(data_list))
+        chunk_size = CHUNK_SIZE
+        chunk_start = 0
+        while chunk_start < len(data_list):
+            chunk_end = min(chunk_start + chunk_size, len(data_list))
             chunk = [data_list[i] for i in range(chunk_start, chunk_end)]
 
-            if len(chunk) == 1:
-                batch_data = chunk[0].to(model_device)
-            else:
-                batch_data = Batch.from_data_list(chunk).to(model_device)
+            batch_data = None
+            result = None
+            try:
+                if len(chunk) == 1:
+                    batch_data = chunk[0].to(model_device)
+                else:
+                    batch_data = Batch.from_data_list(chunk).to(model_device)
 
-            with torch.no_grad():
-                result = smart_model.inference(
-                    batch_data,
-                    greedy=(greedy or rollout_idx == 0),
-                    temperature=temperature,
+                with torch.no_grad():
+                    result = smart_model.inference(
+                        batch_data,
+                        greedy=(greedy or rollout_idx == 0),
+                        temperature=temperature,
+                    )
+                pred_traj = result["pred_traj"].cpu().numpy()
+                pred_head = result["pred_head"].cpu().numpy()
+            except torch.OutOfMemoryError:
+                del batch_data, result
+                if model_device.type == "cuda" and torch.cuda.is_initialized():
+                    torch.cuda.empty_cache()
+                if model_device.type != "cuda" or chunk_size <= 1:
+                    raise
+                next_chunk = max(1, chunk_size // 2)
+                if next_chunk >= 8:
+                    next_chunk = (next_chunk // 8) * 8
+                log.warning(
+                    "SMART open-loop CUDA OOM at chunk_size=%d; retrying with chunk_size=%d",
+                    chunk_size,
+                    next_chunk,
                 )
-            pred_traj = result["pred_traj"].cpu().numpy()
-            pred_head = result["pred_head"].cpu().numpy()
+                chunk_size = next_chunk
+                CHUNK_SIZE = next_chunk
+                continue
 
             del batch_data, result
             if model_device.type == "cuda" and torch.cuda.is_initialized():
@@ -1108,6 +1130,7 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
                     all_pred_traj[chunk_start + j] = pred_traj[offset:offset + count]
                     all_pred_head[chunk_start + j] = pred_head[offset:offset + count]
                     offset += count
+            chunk_start = chunk_end
 
         # Map predictions back to env agents
         for map_i in range(env.num_envs):
@@ -1582,7 +1605,7 @@ def main():
     map_ids = _parse_map_ids(config.get("map_ids"), split)
     num_target_maps = len(map_ids)
 
-    from pufferlib.hardware import recommend_realism_config
+    from pufferlib.hardware import apply_omp_num_threads, recommend_realism_config
 
     hw_plan = recommend_realism_config(
         planner_type=planner_type,
@@ -1593,6 +1616,7 @@ def main():
         num_maps=num_target_maps,
         num_rollouts=num_rollouts,
     )
+    apply_omp_num_threads(hw_plan.omp_num_threads)
     device = hw_plan.metrics_device
     resolved_type_cfg = dict(type_cfg) if isinstance(type_cfg, dict) else {}
     resolved_type_cfg["device"] = hw_plan.planner_device
@@ -1639,9 +1663,10 @@ def main():
     log.info("Rollouts:    %d", num_rollouts)
     log.info("Init steps:  %d  |  Sim steps: %d", init_steps, sim_steps)
     log.info(
-        "Hardware:    metrics=%s (workers=%d) | planner=%s%s",
+        "Hardware:    metrics=%s (workers=%d, omp_threads=%d) | planner=%s%s",
         hw_plan.metrics_device,
         hw_plan.num_workers,
+        hw_plan.omp_num_threads,
         hw_plan.planner_device,
         f" (batch_size={hw_plan.batch_size})" if hw_plan.batch_size is not None else "",
     )
@@ -1655,12 +1680,12 @@ def main():
 
     action_config = ActionConfig()
 
-    # Build WOSACEvaluator config
+    # Build WOSACEvaluator config using the resolved hardware plan consistently
     wosac_config = {
         "eval": {
             "wosac_init_steps": init_steps,
             "wosac_num_rollouts": num_rollouts,
-            "num_workers": raw_num_workers,
+            "num_workers": hw_plan.num_workers,
         },
         "train": {"device": device},
     }

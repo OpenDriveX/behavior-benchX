@@ -459,8 +459,8 @@ def test_r12_data_weight_mutation_and_lazy_import_hygiene():
         o1 = layer(x, r, edges).clone()
     assert float((o1 - o0).abs().max().item()) > 1e-3
 
-    # Fresh subprocess: probe_hardware / recommend_eval_config must not import torch;
-    # recommend_realism_config must not initialize CUDA; manual overrides must win.
+    # Fresh subprocess: probe_hardware / recommend_eval_config / recommend_realism_config
+    # must NEVER import torch or initialize CUDA; manual overrides must win.
     code = (
         "import sys\n"
         "from pufferlib.hardware import probe_hardware, recommend_eval_config, recommend_realism_config\n"
@@ -469,6 +469,7 @@ def test_r12_data_weight_mutation_and_lazy_import_hygiene():
         "assert 'torch' not in sys.modules, 'probe_hardware/recommend_eval_config imported torch!'\n"
         "assert cfg.num_workers == 3\n"
         "plan = recommend_realism_config(planner_type='smart', num_workers=2, batch_size=7, planner_device='cpu')\n"
+        "assert 'torch' not in sys.modules, 'recommend_realism_config imported torch!'\n"
         "import torch\n"
         "assert not torch.cuda.is_initialized(), 'recommend_realism_config initialized CUDA!'\n"
         "assert plan.num_workers == 2 and plan.batch_size == 7 and plan.planner_device == 'cpu'\n"

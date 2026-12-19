@@ -253,9 +253,10 @@ class Evaluator:
         if num_maps <= 1:
             return 1
 
+        can_c_threads = self._can_use_c_thread_pool()
         req = getattr(self.config, "num_workers", "auto")
         if not is_auto(req):
-            target = resolve_num_workers(req, workload="drive_eval")
+            target = resolve_num_workers(req, workload="drive_eval", in_process=can_c_threads)
         else:
             planner_type = None
             traffic_type = None
@@ -284,10 +285,18 @@ class Evaluator:
                     traffic_device=traffic_device,
                     num_workers="auto",
                     num_maps=num_maps,
+                    in_process=can_c_threads,
+                    viz=(self.config.viz or self.config.planner_viz),
+                    compute_uncertainty=self.config.compute_uncertainty,
                 )
                 target = plan.num_workers
             else:
-                target = resolve_num_workers("auto", workload="drive_eval", num_items=num_maps)
+                target = resolve_num_workers(
+                    "auto",
+                    workload="drive_eval",
+                    num_items=num_maps,
+                    in_process=can_c_threads,
+                )
 
         pool_size = max(1, min(target, num_maps))
         if pool_size <= 1:

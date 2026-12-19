@@ -18,11 +18,17 @@ import pandas as pd
 import pytest
 
 from pufferlib.hardware import (
+    MAX_OMP_THREADS,
+    MAX_WORKERS_DRIVE_EVAL,
+    MAX_WORKERS_DRIVE_EVAL_PDM,
+    MAX_WORKERS_WOSAC,
+    SMART_GPU_MAX_BATCH,
     GpuInfo,
     HardwareProfile,
     _filter_visible_gpus,
     _parse_cpu_list,
     _parse_cuda_visible_devices,
+    apply_omp_num_threads,
     conservative_cpu_workers,
     is_auto,
     is_neural_planner,
@@ -388,13 +394,29 @@ def test_cuda_visible_devices_and_non_allocating_gpu_probe():
 
 
 def test_probe_never_imports_torch_or_initializes_cuda_in_subprocess():
-    """Verify probe_hardware() in a clean subprocess never imports torch or touches CUDA."""
+    """Verify ALL hardware probe/recommendation APIs (including wosac_metrics) never import torch."""
     code = (
         "import sys, pufferlib.hardware as hw\n"
         "p = hw.probe_hardware()\n"
         "assert 'torch' not in sys.modules, 'probe_hardware eagerly imported torch'\n"
         "assert p.gpu_count == 0\n"
         "assert p.effective_physical_cores >= 1\n"
+        "dev_wosac = hw.resolve_device('auto', workload='wosac_metrics', hw=p)\n"
+        "assert dev_wosac == 'cpu'\n"
+        "assert 'torch' not in sys.modules, 'resolve_device(wosac_metrics) imported torch'\n"
+        "assert 'pufferlib._C' not in sys.modules, 'resolve_device(wosac_metrics) imported pufferlib._C'\n"
+        "w_wosac = hw.resolve_wosac_metric_workers('auto', metrics_device=dev_wosac, num_maps=2000, num_rollouts=32, hw=p)\n"
+        "assert 1 <= w_wosac <= hw.MAX_WORKERS_WOSAC\n"
+        "assert 'torch' not in sys.modules, 'resolve_wosac_metric_workers imported torch'\n"
+        "ev = hw.recommend_eval_config(planner_type='pdm', traffic_type='idm', num_maps=2000, hw=p)\n"
+        "assert ev.device == 'cpu' and 1 <= ev.num_workers <= hw.MAX_WORKERS_DRIVE_EVAL_PDM\n"
+        "assert 'torch' not in sys.modules, 'recommend_eval_config imported torch'\n"
+        "rl = hw.recommend_realism_config(planner_type='smart', num_maps=2000, num_rollouts=32, hw=p)\n"
+        "assert rl.metrics_device == 'cpu' and 1 <= rl.num_workers <= hw.MAX_WORKERS_WOSAC\n"
+        "assert 'torch' not in sys.modules, 'recommend_realism_config imported torch'\n"
+        "assert 'pufferlib._C' not in sys.modules, 'recommend_realism_config imported pufferlib._C'\n"
+        "hw.apply_omp_num_threads(ev.omp_num_threads, env={})\n"
+        "assert 'torch' not in sys.modules, 'apply_omp_num_threads imported torch'\n"
         "import torch\n"
         "assert not torch.cuda.is_initialized(), 'CUDA was initialized during CPU-only probe'\n"
     )
@@ -463,16 +485,18 @@ def test_gpu_vram_tier_batch_size_scaling_and_cpu_fallback():
         assert resolve_device("auto", workload="wosac_metrics", hw=prof, c_wosac_cpu_available=False) == "cuda"
     assert resolve_device("auto", workload="wosac_metrics", hw=cpu_laptop, c_wosac_cpu_available=False) == "cpu"
 
-    # SMART GPU batch sizes: strictly monotonic and conservatively capped
+    # SMART GPU batch sizes: empirically calibrated to RTX 4090 sweep (peak at bs=128), multiple-of-8 aligned
     s_cpu = resolve_batch_size("auto", workload="smart_inference", hw=cpu_laptop)
     s_8 = resolve_batch_size("auto", workload="smart_inference", hw=gpu_8g)
     s_16 = resolve_batch_size("auto", workload="smart_inference", hw=gpu_16g)
     s_24 = resolve_batch_size("auto", workload="smart_inference", hw=gpu_24g)
     s_80 = resolve_batch_size("auto", workload="smart_inference", hw=gpu_80g)
-    assert 1 <= s_cpu <= 16
-    assert 1 <= s_8 < s_16 < s_24 < s_80 <= 128
-    assert s_24 == 50  # Matches RTX 4090 24 GiB tuned ceiling
-    assert s_80 == 128  # Conservative ceiling on 80 GiB GPU
+    assert s_cpu in (1, 2, 4, 8, 16)
+    assert 1 <= s_8 < s_16 < s_24 <= s_80 <= SMART_GPU_MAX_BATCH
+    assert s_8 == 32 and s_8 % 8 == 0
+    assert s_16 == 80 and s_16 % 8 == 0
+    assert s_24 == 128  # Matches empirical RTX 4090 24 GiB global throughput peak
+    assert s_80 == 128  # Capped at global throughput peak (bs=160/192/256 are slower)
 
     # PPO GPU batch sizes: strictly monotonic and conservatively capped
     p_cpu = resolve_batch_size("auto", workload="ppo_inference", hw=cpu_laptop)
@@ -480,8 +504,156 @@ def test_gpu_vram_tier_batch_size_scaling_and_cpu_fallback():
     p_16 = resolve_batch_size("auto", workload="ppo_inference", hw=gpu_16g)
     p_24 = resolve_batch_size("auto", workload="ppo_inference", hw=gpu_24g)
     p_80 = resolve_batch_size("auto", workload="ppo_inference", hw=gpu_80g)
-    assert 256 <= p_cpu <= 8192
+    assert 256 <= p_cpu <= 8192 and p_cpu % 8 == 0
     assert 256 <= p_8 < p_16 < p_24 < p_80 <= 131072
+    for pb in (p_8, p_16, p_24, p_80):
+        assert pb % 8 == 0
+
+
+def test_dense_vram_multiple_of_8_and_cpu_smart_alignment():
+    """Verify dense 2..80 GiB VRAM sweep emits strict multiples of 8 (>=8) and clean CPU SMART sizes."""
+    prev_smart = 0
+    prev_ppo = 0
+    for quarter_gib in range(8, 321):  # 2.00 GiB .. 80.00 GiB in 0.25 GiB increments
+        free_gib = quarter_gib * 0.25
+        prof = _make_profile(
+            logical_cpus=32,
+            physical_cores=16,
+            ram_total_gib=128,
+            ram_avail_gib=96,
+            gpu_vram_gibs=((max(80.0, free_gib), free_gib),),
+        )
+        s_bs = resolve_batch_size("auto", workload="smart_inference", hw=prof)
+        p_bs = resolve_batch_size("auto", workload="ppo_inference", hw=prof)
+        assert 1 <= s_bs <= SMART_GPU_MAX_BATCH
+        assert s_bs >= prev_smart, f"Non-monotonic SMART batch_size at {free_gib} GiB: {s_bs} < {prev_smart}"
+        if s_bs >= 8:
+            assert s_bs % 8 == 0, f"SMART GPU batch_size={s_bs} at {free_gib} GiB is not a multiple of 8"
+        assert 256 <= p_bs <= 131072
+        assert p_bs >= prev_ppo, f"Non-monotonic PPO batch_size at {free_gib} GiB: {p_bs} < {prev_ppo}"
+        assert p_bs % 8 == 0, f"PPO GPU batch_size={p_bs} at {free_gib} GiB is not a multiple of 8"
+        prev_smart = s_bs
+        prev_ppo = p_bs
+
+    # CPU SMART batch_size across 1..128 GiB available RAM: clean powers of 2 / multiples of 8 (never 13)
+    prev_cpu_smart = 0
+    for ram_gib in (1, 2, 4, 6.5, 8, 12, 16, 20, 26, 32, 64, 128):
+        prof = _make_profile(logical_cpus=16, physical_cores=16, ram_total_gib=ram_gib, ram_avail_gib=ram_gib)
+        c_bs = resolve_batch_size("auto", workload="smart_inference", hw=prof)
+        assert c_bs in (1, 2, 4, 8, 16), f"Unexpected CPU SMART batch_size={c_bs} at {ram_gib} GiB RAM"
+        assert c_bs >= prev_cpu_smart
+        prev_cpu_smart = c_bs
+
+
+def test_ten_tier_calibrated_machine_matrix_and_ram_models():
+    """Verify empirically calibrated outputs across the full 10-tier hardware matrix + RAM models."""
+    matrix = [
+        # (name, profile, idm_w, pdm_w, wosac_w, smart_bs, ppo_bs, single_omp)
+        (
+            "Laptop 8c/16G/8G",
+            _make_profile(logical_cpus=16, physical_cores=8, ram_total_gib=16, ram_avail_gib=12, gpu_vram_gibs=((8, 7),)),
+            6, 6, 6, 32, 17408, 6,
+        ),
+        (
+            "Desktop 16c/32G/12G",
+            _make_profile(logical_cpus=32, physical_cores=16, ram_total_gib=32, ram_avail_gib=26, gpu_vram_gibs=((12, 11),)),
+            12, 12, 12, 48, 28672, 12,
+        ),
+        (
+            "WS 16c/64G/24G",
+            _make_profile(logical_cpus=32, physical_cores=16, ram_total_gib=64, ram_avail_gib=56, gpu_vram_gibs=((24, 23),)),
+            12, 12, 12, 128, 63488, 12,
+        ),
+        (
+            "Server 36c/256G/24G",
+            _make_profile(logical_cpus=72, physical_cores=36, ram_total_gib=256, ram_avail_gib=220, gpu_vram_gibs=((24, 23),)),
+            24, 27, 24, 128, 63488, 16,
+        ),
+        (
+            "Server 72c/512G/80G",
+            _make_profile(logical_cpus=144, physical_cores=72, ram_total_gib=512, ram_avail_gib=450, gpu_vram_gibs=((80, 78),)),
+            24, 48, 24, 128, 131072, 16,
+        ),
+        (
+            "Server 128c/1T/80G",
+            _make_profile(logical_cpus=256, physical_cores=128, ram_total_gib=1024, ram_avail_gib=900, gpu_vram_gibs=((80, 78),)),
+            24, 48, 24, 128, 131072, 16,
+        ),
+        (
+            "CPU-only 16c/32G",
+            _make_profile(logical_cpus=32, physical_cores=16, ram_total_gib=32, ram_avail_gib=26, gpu_vram_gibs=()),
+            12, 12, 12, 8, 8192, 12,
+        ),
+        (
+            "Docker 4c/8G/8G",
+            _make_profile(
+                logical_cpus=16,
+                physical_cores=16,
+                ram_total_gib=64,
+                ram_avail_gib=48,
+                cgroup_cpu_quota=4.0,
+                cgroup_ram_limit_gib=8.0,
+                cgroup_ram_current_gib=1.5,
+                gpu_vram_gibs=((8, 7),),
+            ),
+            3, 3, 3, 32, 17408, 3,
+        ),
+        (
+            "Shared 36c/256G/11.5G free",
+            _make_profile(logical_cpus=72, physical_cores=36, ram_total_gib=256, ram_avail_gib=220, gpu_vram_gibs=((24, 11.5),)),
+            24, 27, 24, 48, 30720, 16,
+        ),
+        (
+            "Multi-GPU 8c/64G/2x24G",
+            _make_profile(logical_cpus=16, physical_cores=8, ram_total_gib=64, ram_avail_gib=56, gpu_vram_gibs=((24, 23), (24, 23))),
+            6, 6, 6, 128, 63488, 6,
+        ),
+    ]
+    for name, prof, exp_idm, exp_pdm, exp_wosac, exp_smart, exp_ppo, exp_omp1 in matrix:
+        ev_idm = recommend_eval_config(planner_type="idm", traffic_type="idm", num_maps=2000, hw=prof)
+        ev_pdm = recommend_eval_config(planner_type="pdm", traffic_type="idm", num_maps=2000, hw=prof)
+        rl_smart = recommend_realism_config(
+            planner_type="smart", num_maps=2000, num_rollouts=32, hw=prof, c_wosac_cpu_available=True
+        )
+        rl_ppo = recommend_realism_config(
+            planner_type="ppo", num_maps=2000, num_rollouts=32, hw=prof, c_wosac_cpu_available=True
+        )
+        ev_single = recommend_eval_config(planner_type="idm", traffic_type="idm", num_workers=1, num_maps=2000, hw=prof)
+
+        assert ev_idm.num_workers == exp_idm, f"{name}: idm_w={ev_idm.num_workers} != {exp_idm}"
+        assert ev_pdm.num_workers == exp_pdm, f"{name}: pdm_w={ev_pdm.num_workers} != {exp_pdm}"
+        assert rl_smart.num_workers == exp_wosac, f"{name}: wosac_w={rl_smart.num_workers} != {exp_wosac}"
+        assert rl_smart.batch_size == exp_smart, f"{name}: smart_bs={rl_smart.batch_size} != {exp_smart}"
+        assert rl_ppo.batch_size == exp_ppo, f"{name}: ppo_bs={rl_ppo.batch_size} != {exp_ppo}"
+        assert ev_single.omp_num_threads == exp_omp1, f"{name}: omp(w=1)={ev_single.omp_num_threads} != {exp_omp1}"
+        assert ev_idm.omp_num_threads == 1 and rl_smart.omp_num_threads == 1
+
+    # Tight 8 GiB laptop with 6.5 GiB free VRAM selects bs=24 (safe under 6.46 GiB reserved)
+    tight_8g = _make_profile(logical_cpus=16, physical_cores=8, ram_total_gib=16, ram_avail_gib=12, gpu_vram_gibs=((8, 6.5),))
+    assert resolve_batch_size("auto", workload="smart_inference", hw=tight_8g) == 24
+
+    # In-process C/C++ threaded RAM model vs multiprocess spawn fallback on low-RAM 8c/3G-avail box
+    low_ram_8c = _make_profile(logical_cpus=8, physical_cores=8, ram_total_gib=4, ram_avail_gib=3)
+    # In-process C/C++ threads add only ~1-3 MiB/thread (16 MiB budgeted): NOT falsely starved!
+    assert resolve_num_workers("auto", workload="drive_eval", hw=low_ram_8c, in_process=True) == 6
+    assert resolve_num_workers("auto", workload="wosac_metrics", hw=low_ram_8c, in_process=True) == 6
+    assert recommend_eval_config(planner_type="idm", traffic_type="idm", num_maps=100, hw=low_ram_8c).num_workers == 6
+    assert recommend_realism_config(
+        planner_type="idm", num_maps=100, num_rollouts=32, hw=low_ram_8c, c_wosac_cpu_available=True
+    ).num_workers == 6
+    # Multiprocess spawn fallback (viz=True or in_process=False) enforces full per-process RAM caps
+    assert resolve_num_workers("auto", workload="drive_eval", hw=low_ram_8c, in_process=False) == 3
+    assert resolve_num_workers("auto", workload="wosac_metrics", hw=low_ram_8c, in_process=False) == 2
+    assert recommend_eval_config(planner_type="idm", traffic_type="idm", num_maps=100, hw=low_ram_8c, viz=True).num_workers == 3
+    assert recommend_realism_config(
+        planner_type="idm", metrics_device="cpu", num_maps=100, num_rollouts=32, hw=low_ram_8c, c_wosac_cpu_available=False
+    ).num_workers == 2
+
+    # Ultra-tight 1 GiB avail cgroup stays safely at 1 worker under both models
+    tiny_1g = _make_profile(logical_cpus=8, physical_cores=8, ram_total_gib=2, ram_avail_gib=1)
+    assert resolve_num_workers("auto", workload="drive_eval", hw=tiny_1g, in_process=True) == 1
+    assert resolve_num_workers("auto", workload="wosac_metrics", hw=tiny_1g, in_process=True) == 1
+    assert resolve_num_workers("auto", workload="drive_eval", hw=tiny_1g, in_process=False) == 1
 
 
 def test_workload_policies_small_laptop_vs_64core_server_and_manual_overrides():
@@ -491,21 +663,24 @@ def test_workload_policies_small_laptop_vs_64core_server_and_manual_overrides():
         logical_cpus=128, physical_cores=64, ram_total_gib=512, ram_avail_gib=256, gpu_vram_gibs=((80, 76),)
     )
 
-    # Rule-based Drive Evaluator: CPU multi-core at ~75% physical cores, capped by num_maps
+    # Rule-based Drive Evaluator: calibrated per-workload caps (IDM=24, PDM=48), capped by num_maps
     ev_laptop = recommend_eval_config(planner_type="pdm", traffic_type="idm", num_maps=100, hw=laptop)
     assert ev_laptop.device == "cpu" and ev_laptop.num_workers == 3 and ev_laptop.omp_num_threads == 1
 
     ev_srv = recommend_eval_config(planner_type="idm", traffic_type="idm", num_maps=1000, hw=server64_gpu)
-    assert ev_srv.device == "cpu" and ev_srv.num_workers == 48 and ev_srv.omp_num_threads == 1
+    assert ev_srv.device == "cpu" and ev_srv.num_workers == MAX_WORKERS_DRIVE_EVAL and ev_srv.omp_num_threads == 1
+
+    ev_srv_pdm = recommend_eval_config(planner_type="pdm", traffic_type="idm", num_maps=1000, hw=server64_gpu)
+    assert ev_srv_pdm.device == "cpu" and ev_srv_pdm.num_workers == MAX_WORKERS_DRIVE_EVAL_PDM and ev_srv_pdm.omp_num_threads == 1
 
     ev_srv_few = recommend_eval_config(planner_type="pdm", traffic_type="constant_velocity", num_maps=6, hw=server64_gpu)
     assert ev_srv_few.num_workers == 6
 
-    # Neural Evaluator on GPU server: uses cuda and keeps num_workers=1 (no multi-process CUDA OOM)
+    # Neural Evaluator on GPU server: uses cuda and keeps num_workers=1 (omp_num_threads capped at MAX_OMP_THREADS)
     ev_neural = recommend_eval_config(planner_type="ppo", traffic_type="idm", num_maps=100, hw=server64_gpu)
-    assert ev_neural.device == "cuda" and ev_neural.num_workers == 1
+    assert ev_neural.device == "cuda" and ev_neural.num_workers == 1 and ev_neural.omp_num_threads == MAX_OMP_THREADS
 
-    # WOSAC realism hybrid split: SMART on GPU + WOSAC metrics on multi-core CPU
+    # WOSAC realism hybrid split: SMART on GPU + WOSAC metrics on multi-core CPU (capped at 24 to avoid NUMA cliff)
     wosac_smart = recommend_realism_config(
         planner_type="smart",
         num_maps=2000,
@@ -514,16 +689,20 @@ def test_workload_policies_small_laptop_vs_64core_server_and_manual_overrides():
     )
     assert wosac_smart.planner_device == "cuda"
     assert wosac_smart.metrics_device == "cpu"
-    assert wosac_smart.num_workers == 48
+    assert wosac_smart.num_workers == MAX_WORKERS_WOSAC
     assert wosac_smart.batch_size == 128
 
-    # Manual overrides ALWAYS win
+    # Manual overrides ALWAYS win (including values above empirical caps and non-multiples of 8)
     assert resolve_device("cpu", workload="smart_inference", hw=server64_gpu) == "cpu"
     assert resolve_device("cuda", workload="wosac_metrics", hw=server64_gpu, c_wosac_cpu_available=True) == "cuda"
     assert resolve_device("cuda:1", workload="ppo_inference", hw=server64_gpu) == "cuda:1"
     assert resolve_num_workers(1, workload="drive_eval", hw=server64_gpu) == 1
     assert resolve_num_workers(8, workload="drive_eval", hw=laptop) == 8
+    assert resolve_num_workers(48, workload="drive_eval", hw=server64_gpu) == 48
+    assert resolve_num_workers(64, workload="wosac_metrics", hw=server64_gpu) == 64
     assert resolve_batch_size(50, workload="smart_inference", hw=laptop) == 50
+    assert resolve_batch_size(13, workload="smart_inference", hw=server64_gpu) == 13
+    assert resolve_batch_size(192, workload="smart_inference", hw=server64_gpu) == 192
     assert resolve_batch_size(4, workload="smart_inference", hw=server64_gpu) == 4
     assert resolve_vector_num_workers(4, num_envs=8, hw=laptop) == 4
 
@@ -543,12 +722,12 @@ def test_workload_policies_small_laptop_vs_64core_server_and_manual_overrides():
     assert wosac_manual_cuda.num_workers == 1
     assert wosac_manual_cuda.batch_size == 7
 
-    # Explicit positive CPU worker override is respected
+    # Explicit positive CPU worker override is respected (even above default cap 24)
     wosac_manual_cpu = recommend_realism_config(
         planner_type="smart",
         metrics_device="cpu",
         planner_device="cpu",
-        num_workers=4,
+        num_workers=40,
         batch_size=7,
         num_maps=2000,
         hw=server64_gpu,
@@ -556,7 +735,7 @@ def test_workload_policies_small_laptop_vs_64core_server_and_manual_overrides():
     )
     assert wosac_manual_cpu.metrics_device == "cpu"
     assert wosac_manual_cpu.planner_device == "cpu"
-    assert wosac_manual_cpu.num_workers == 4
+    assert wosac_manual_cpu.num_workers == 40
     assert wosac_manual_cpu.batch_size == 7
 
     ev_manual = recommend_eval_config(
@@ -1389,3 +1568,193 @@ def test_vector_make_auto_workers_and_batch_size_divisible(tmp_path: Path):
     assert "leaked semaphore" not in res.stderr
     assert "resource_tracker" not in res.stderr
     assert after_sems - before_sems == set(), f"Leaked semaphores: {after_sems - before_sems}"
+
+
+def test_apply_omp_num_threads_precedence_and_torch_wiring(monkeypatch):
+    """Verify apply_omp_num_threads populates unset keys and NEVER overrides explicit OMP_NUM_THREADS."""
+    import torch
+
+    # 1. Dict-scoped check: unset keys populated; explicit keys preserved verbatim
+    env_empty: dict[str, str] = {}
+    applied = apply_omp_num_threads(6, env=env_empty)
+    assert env_empty["OMP_NUM_THREADS"] == "6"
+    assert env_empty["OPENBLAS_NUM_THREADS"] == "6"
+    assert env_empty["MKL_NUM_THREADS"] == "6"
+    assert applied == env_empty
+
+    env_manual = {"OMP_NUM_THREADS": "5", "MKL_NUM_THREADS": "3"}
+    applied2 = apply_omp_num_threads(1, env=env_manual)
+    assert env_manual["OMP_NUM_THREADS"] == "5"
+    assert env_manual["MKL_NUM_THREADS"] == "3"
+    assert env_manual["OPENBLAS_NUM_THREADS"] == "1"
+    assert "OMP_NUM_THREADS" not in applied2
+    assert "MKL_NUM_THREADS" not in applied2
+
+    # 2. Live os.environ + torch.set_num_threads behavior
+    prev_threads = torch.get_num_threads()
+    try:
+        for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            monkeypatch.delenv(k, raising=False)
+        apply_omp_num_threads(1)
+        assert os.environ["OMP_NUM_THREADS"] == "1"
+        assert torch.get_num_threads() == 1
+
+        # Explicit OMP_NUM_THREADS env var must NOT be overwritten and must NOT overwrite torch threads
+        torch.set_num_threads(2)
+        monkeypatch.setenv("OMP_NUM_THREADS", "9")
+        apply_omp_num_threads(1)
+        assert os.environ["OMP_NUM_THREADS"] == "9"
+        assert torch.get_num_threads() == 2
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_batch_smart_controller_cuda_oom_chunk_halving(monkeypatch):
+    """Verify BatchSMARTController halves chunk_size on CUDA OutOfMemoryError and recovers cleanly."""
+    import torch
+
+    from pufferlib.planning.smart import BatchSMARTController
+
+    class _DummyData(dict):
+        def to(self, _dev):
+            return self
+
+    class _DummyPlanner:
+        def __init__(self, idx: int):
+            self.idx = idx
+            self.config = type("_Cfg", (), {"repredict_interval": 5})()
+            self.injected = None
+
+        def prepare_step(self, _step, prefetched_state=None):
+            return True
+
+        def _build_hetero_data(self):
+            return _DummyData(agent={"num_nodes": 1})
+
+        def inject_predictions(self, traj, head, step):
+            self.injected = (traj, head, step)
+
+        def _positions_to_actions(self, agent_indices, _step, _pos, _h, _spd):
+            return np.zeros((len(agent_indices), 2), dtype=np.float32)
+
+    class _DummyBatch:
+        @staticmethod
+        def from_data_list(chunk):
+            return _DummyData(agent={"num_nodes": len(chunk)})
+
+    seen_sizes: list[int] = []
+
+    class _FlakyModel:
+        def inference(self, batch_data, greedy=False, temperature=1.0, max_steps=5):
+            n = int(batch_data["agent"]["num_nodes"])
+            seen_sizes.append(n)
+            if n > 4:
+                raise torch.OutOfMemoryError("simulated CUDA OOM")
+            return {
+                "pred_traj": torch.full((n, 5, 2), float(n), dtype=torch.float32),
+                "pred_head": torch.zeros((n, 5), dtype=torch.float32),
+            }
+
+    class _DummyEnv:
+        num_agents = 16
+        agent_offsets = list(range(17))
+        c_envs = None
+
+    import pufferlib.ocean.drive.binding as drive_binding
+    import pufferlib.planning.smart as smart_mod
+
+    monkeypatch.setattr(smart_mod, "Batch", _DummyBatch)
+    monkeypatch.setattr(drive_binding, "vec_get_global_agent_state", lambda *args: None)
+
+    planners = [_DummyPlanner(i) for i in range(16)]
+    ctrl = BatchSMARTController(planners, _FlakyModel(), torch.device("cuda:0"), inference_chunk_size=16)
+    assert ctrl.inference_chunk_size == 16
+
+    actions = ctrl.step(0, _DummyEnv(), obs=None)
+    assert actions.shape == (16, 2)
+    # 16 OOM -> 8 OOM -> 4 succeeds for all 4 chunks of 4!
+    assert seen_sizes == [16, 8, 4, 4, 4, 4]
+    assert ctrl.inference_chunk_size == 4
+    assert all(p.injected is not None for p in planners)
+
+    # At chunk_size=1, OOM must propagate rather than looping
+    class _AlwaysOOM:
+        def inference(self, *_args, **_kwargs):
+            raise torch.OutOfMemoryError("fatal OOM")
+
+    ctrl_fatal = BatchSMARTController([_DummyPlanner(0)], _AlwaysOOM(), torch.device("cuda:0"), inference_chunk_size=1)
+    with pytest.raises(torch.OutOfMemoryError):
+        ctrl_fatal.step(0, type("_E1", (), {"num_agents": 1, "agent_offsets": [0, 1], "c_envs": None})(), obs=None)
+
+
+def test_eval_main_wires_eval_hw_plan_and_omp_num_threads(tmp_path: Path, monkeypatch):
+    """Verify eval.py passes resolved eval_hw_plan.num_workers to EvaluatorConfig and applies omp_num_threads."""
+    import pufferlib.hardware as hw_mod
+    import pufferlib.ocean.benchmark.eval as eval_mod
+
+    split_dir = tmp_path / "pufferinter"
+    split_dir.mkdir(parents=True)
+    for mid in range(4):
+        _write_synthetic_drive_map(split_dir / f"map_{mid:06d}.bin", unique_map_id=mid, t_len=15)
+
+    captured_cfg = {}
+    captured_omp: list[int] = []
+
+    class _SpyEvaluator:
+        def __init__(self, cfg, _ego_f, _traffic_f):
+            captured_cfg["num_workers"] = cfg.num_workers
+
+        def run(self, map_ids):
+            return {"maps": len(map_ids)}
+
+    fake_profile = _make_profile(logical_cpus=144, physical_cores=72, ram_total_gib=512, ram_avail_gib=450)
+    real_recommend = hw_mod.recommend_eval_config
+    real_apply_omp = hw_mod.apply_omp_num_threads
+
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(eval_mod, "Evaluator", _SpyEvaluator)
+    monkeypatch.setattr(eval_mod.logging, "FileHandler", lambda *_a, **_kw: eval_mod.logging.NullHandler())
+    monkeypatch.setattr(
+        hw_mod,
+        "recommend_eval_config",
+        lambda **kw: real_recommend(**kw, hw=fake_profile),
+    )
+
+    def _spy_apply_omp(n, **kw):
+        captured_omp.append(int(n))
+        return real_apply_omp(n, env={}, apply_torch=False)
+
+    monkeypatch.setattr(hw_mod, "apply_omp_num_threads", _spy_apply_omp)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval.py",
+            "--planner.type",
+            "idm",
+            "--traffic.type",
+            "idm",
+            "--eval.split",
+            "pufferinter",
+            "--map-ids",
+            "0-3",
+            "--output-dir",
+            str(tmp_path / "out"),
+        ],
+    )
+    summary = eval_mod.main()
+    assert summary == {"maps": 4}
+    # eval.py MUST forward the resolved integer eval_hw_plan.num_workers (not raw "auto")
+    assert captured_cfg["num_workers"] == 4
+    assert captured_omp == [1]
+
+
+def test_wosac_c_ops_probe_handles_missing_extension_without_torch(monkeypatch):
+    """Verify _has_wosac_cpu_ops / _has_wosac_batch_cpu_ops return False when _C is unavailable."""
+    import pufferlib.hardware as hw_mod
+
+    monkeypatch.setitem(sys.modules, "pufferlib._C", None)
+    assert hw_mod._has_wosac_cpu_ops() is False
+    assert hw_mod._has_wosac_batch_cpu_ops() is False
+    gpu_prof = _make_profile(logical_cpus=8, physical_cores=8, ram_total_gib=32, ram_avail_gib=24, gpu_vram_gibs=((24, 23),))
+    assert resolve_device("auto", workload="wosac_metrics", hw=gpu_prof) == "cuda"
