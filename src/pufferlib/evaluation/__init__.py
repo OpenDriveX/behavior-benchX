@@ -3,9 +3,10 @@
 
 """Evaluation module for map evaluation."""
 
-from .config import EvaluatorConfig, ActionConfig
+from .config import ActionConfig, EvaluatorConfig
+from .evaluator import Evaluator, can_use_c_thread_pool
 from .metrics import MapMetrics, MetricsWriter
-from .evaluator import Evaluator
+
 
 __all__ = [
     "EvaluatorConfig",
@@ -13,4 +14,5 @@ __all__ = [
     "MapMetrics",
     "MetricsWriter",
     "Evaluator",
+    "can_use_c_thread_pool",
 ]

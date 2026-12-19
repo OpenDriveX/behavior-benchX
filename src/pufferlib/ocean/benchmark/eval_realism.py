@@ -1079,11 +1079,12 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
         while chunk_start < len(data_list):
             chunk_end = min(chunk_start + chunk_size, len(data_list))
             chunk = [data_list[i] for i in range(chunk_start, chunk_end)]
+            actual_chunk = len(chunk)
 
             batch_data = None
             result = None
             try:
-                if len(chunk) == 1:
+                if actual_chunk == 1:
                     batch_data = chunk[0].to(model_device)
                 else:
                     batch_data = Batch.from_data_list(chunk).to(model_device)
@@ -1097,17 +1098,19 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
                 pred_traj = result["pred_traj"].cpu().numpy()
                 pred_head = result["pred_head"].cpu().numpy()
             except torch.OutOfMemoryError:
-                del batch_data, result
+                batch_data = None
+                result = None
                 if model_device.type == "cuda" and torch.cuda.is_initialized():
                     torch.cuda.empty_cache()
-                if model_device.type != "cuda" or chunk_size <= 1:
+                if model_device.type != "cuda" or actual_chunk <= 1:
                     raise
-                next_chunk = max(1, chunk_size // 2)
+                next_chunk = max(1, actual_chunk // 2)
                 if next_chunk >= 8:
                     next_chunk = (next_chunk // 8) * 8
                 log.warning(
-                    "SMART open-loop CUDA OOM at chunk_size=%d; retrying with chunk_size=%d",
+                    "SMART open-loop CUDA OOM at chunk_size=%d (actual_chunk=%d); retrying with chunk_size=%d",
                     chunk_size,
+                    actual_chunk,
                     next_chunk,
                 )
                 chunk_size = next_chunk

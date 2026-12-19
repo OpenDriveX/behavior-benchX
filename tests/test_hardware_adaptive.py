@@ -1687,6 +1687,264 @@ def test_batch_smart_controller_cuda_oom_chunk_halving(monkeypatch):
         ctrl_fatal.step(0, type("_E1", (), {"num_agents": 1, "agent_offsets": [0, 1], "c_envs": None})(), obs=None)
 
 
+def test_batch_smart_controller_oom_uses_actual_chunk_and_stages_outputs(monkeypatch):
+    """Verify BatchSMARTController halves from len(chunk) (zero redundant OOM retries) and stages outputs atomically."""
+    import torch
+
+    import pufferlib.ocean.drive.binding as drive_binding
+    import pufferlib.planning.smart as smart_mod
+    from pufferlib.planning.smart import BatchSMARTController
+
+    class _DummyData(dict):
+        def to(self, _dev):
+            return self
+
+    class _DummyPlanner:
+        def __init__(self, idx: int):
+            self.idx = idx
+            self.config = type("_Cfg", (), {"repredict_interval": 5})()
+            self.injected = None
+
+        def prepare_step(self, _step, prefetched_state=None):
+            return True
+
+        def _build_hetero_data(self):
+            return _DummyData(agent={"num_nodes": 1})
+
+        def inject_predictions(self, traj, head, step):
+            self.injected = (traj, head, step)
+
+        def _positions_to_actions(self, agent_indices, _step, _pos, _h, _spd):
+            return np.zeros((len(agent_indices), 2), dtype=np.float32)
+
+    class _DummyBatch:
+        @staticmethod
+        def from_data_list(chunk):
+            return _DummyData(agent={"num_nodes": len(chunk)})
+
+    monkeypatch.setattr(smart_mod, "Batch", _DummyBatch)
+    monkeypatch.setattr(drive_binding, "vec_get_global_agent_state", lambda *args: None)
+
+    # Case 1: N=4, inference_chunk_size=128, fails when n > 2 -> calls [4, 2, 2], NOT 6 redundant OOMs!
+    seen_n4: list[int] = []
+
+    class _ModelFailOver2:
+        def inference(self, batch_data, greedy=False, temperature=1.0, max_steps=5):
+            n = int(batch_data["agent"]["num_nodes"])
+            seen_n4.append(n)
+            if n > 2:
+                raise torch.OutOfMemoryError("simulated OOM for n > 2")
+            return {
+                "pred_traj": torch.full((n, 5, 2), float(n), dtype=torch.float32),
+                "pred_head": torch.zeros((n, 5), dtype=torch.float32),
+            }
+
+    planners4 = [_DummyPlanner(i) for i in range(4)]
+    ctrl4 = BatchSMARTController(planners4, _ModelFailOver2(), torch.device("cuda:0"), inference_chunk_size=128)
+    env4 = type("_E4", (), {"num_agents": 4, "agent_offsets": [0, 1, 2, 3, 4], "c_envs": None})()
+    actions4 = ctrl4.step(0, env4, obs=None)
+    assert actions4.shape == (4, 2)
+    assert seen_n4 == [4, 2, 2]
+    assert ctrl4.inference_chunk_size == 2
+    assert all(p.injected is not None for p in planners4)
+
+    # Case 2: N=1, inference_chunk_size=128, always OOMs -> 1 call then immediate raise, chunk_size NOT crushed to 1!
+    seen_n1: list[int] = []
+
+    class _ModelAlwaysOOM:
+        def inference(self, batch_data, greedy=False, temperature=1.0, max_steps=5):
+            seen_n1.append(int(batch_data["agent"]["num_nodes"]))
+            raise torch.OutOfMemoryError("single-element OOM")
+
+    ctrl1 = BatchSMARTController([_DummyPlanner(0)], _ModelAlwaysOOM(), torch.device("cuda:0"), inference_chunk_size=128)
+    env1 = type("_E1", (), {"num_agents": 1, "agent_offsets": [0, 1], "c_envs": None})()
+    with pytest.raises(torch.OutOfMemoryError):
+        ctrl1.step(0, env1, obs=None)
+    assert seen_n1 == [1]
+    assert ctrl1.inference_chunk_size == 128
+
+    # Case 3: Tail 1-element chunk OOM (N=5, chunk_size=4) -> 1 call on tail then immediate raise, chunk_size preserved!
+    seen_tail: list[int] = []
+
+    class _ModelTailOOM:
+        def inference(self, batch_data, greedy=False, temperature=1.0, max_steps=5):
+            n = int(batch_data["agent"]["num_nodes"])
+            seen_tail.append(n)
+            if n == 1:
+                raise torch.OutOfMemoryError("tail 1-element OOM")
+            return {
+                "pred_traj": torch.zeros((n, 5, 2), dtype=torch.float32),
+                "pred_head": torch.zeros((n, 5), dtype=torch.float32),
+            }
+
+    planners5 = [_DummyPlanner(i) for i in range(5)]
+    ctrl5 = BatchSMARTController(planners5, _ModelTailOOM(), torch.device("cuda:0"), inference_chunk_size=4)
+    env5 = type("_E5", (), {"num_agents": 5, "agent_offsets": [0, 1, 2, 3, 4, 5], "c_envs": None})()
+    with pytest.raises(torch.OutOfMemoryError):
+        ctrl5.step(0, env5, obs=None)
+    assert seen_tail == [4, 1]
+    assert ctrl5.inference_chunk_size == 4
+
+    # Case 4: OOM during pred_head.cpu().numpy() on chunk=2 must NOT desync all_pred_traj vs all_pred_head on retry
+    class _FailHeadOnce:
+        def __init__(self, n: int):
+            self._n = n
+
+        def cpu(self):
+            if self._n > 1:
+                raise torch.OutOfMemoryError("OOM transferring pred_head")
+            return torch.full((self._n, 5), 7.0, dtype=torch.float32)
+
+    class _ModelHeadFailOn2:
+        def inference(self, batch_data, greedy=False, temperature=1.0, max_steps=5):
+            n = int(batch_data["agent"]["num_nodes"])
+            return {
+                "pred_traj": torch.full((n, 5, 2), 3.0, dtype=torch.float32),
+                "pred_head": _FailHeadOnce(n),
+            }
+
+    planners2 = [_DummyPlanner(0), _DummyPlanner(1)]
+    ctrl2 = BatchSMARTController(planners2, _ModelHeadFailOn2(), torch.device("cuda:0"), inference_chunk_size=16)
+    env2 = type("_E2", (), {"num_agents": 2, "agent_offsets": [0, 1, 2], "c_envs": None})()
+    ctrl2.step(0, env2, obs=None)
+    assert ctrl2.inference_chunk_size == 1
+    for p in planners2:
+        assert p.injected is not None
+        assert p.injected[0].shape == (1, 5, 2)
+        assert p.injected[1].shape == (1, 5)
+
+
+def test_eval_realism_open_loop_cuda_oom_chunk_halving(monkeypatch):
+    """Verify eval_realism._evaluate_open_loop halves from actual len(chunk) and propagates immediately at len=1."""
+    import torch
+
+    import pufferlib.ocean.benchmark.eval_realism as realism_mod
+    import pufferlib.prediction.dataset as ds_mod
+    import pufferlib.prediction.smart.graph_data as gd_mod
+
+    class _DummyData(dict):
+        def to(self, _dev):
+            return self
+
+    class _DummyBatch:
+        @staticmethod
+        def from_data_list(chunk):
+            return _DummyData(agent={"num_nodes": len(chunk)})
+
+    class _FakeDataset:
+        def __init__(self, *, max_files: int, **_kw):
+            self._n = max_files
+
+        def __len__(self):
+            return self._n
+
+        def __getitem__(self, idx):
+            return _DummyData(
+                agent={
+                    "num_nodes": 1,
+                    "position": torch.zeros((1, 11, 2), dtype=torch.float32),
+                }
+            )
+
+    def _fake_read_binary_scenario(_path):
+        return {
+            "sdc_track_index": 0,
+            "objects": [{"type": 1, "traj_x": [0.0] * 20, "traj_y": [0.0] * 20}],
+        }
+
+    def _make_dummy_env(n_maps: int, sim_steps: int = 16):
+        class _DummyEnv:
+            data_root = "/dev/null"
+            split = "testing"
+            num_envs = n_maps
+            num_agents = n_maps
+            agent_offsets = list(range(n_maps + 1))
+            map_ids = list(range(n_maps))
+
+            def reset(self):
+                return None, {}
+
+            def get_ground_truth_trajectories(self):
+                return {
+                    "x": np.zeros((n_maps, 1, sim_steps), dtype=np.float32),
+                    "y": np.zeros((n_maps, 1, sim_steps), dtype=np.float32),
+                    "z": np.zeros((n_maps, 1, sim_steps), dtype=np.float32),
+                    "heading": np.zeros((n_maps, 1, sim_steps), dtype=np.float32),
+                    "id": np.arange(n_maps, dtype=np.int32)[:, None],
+                }
+
+            def get_global_agent_state(self):
+                return {}
+
+            def get_road_edge_polylines(self):
+                return []
+
+        return _DummyEnv()
+
+    monkeypatch.setattr(ds_mod, "WaymoBinaryDataset", _FakeDataset)
+    monkeypatch.setattr(ds_mod, "read_binary_scenario", _fake_read_binary_scenario)
+    monkeypatch.setattr(gd_mod, "Batch", _DummyBatch)
+
+    fake_cuda_param = type("_FakeParam", (), {"device": torch.device("cuda", 0)})()
+
+    # Case 1: N=4, batch_size=128, OOMs for n > 2, 2 rollouts -> [4, 2, 2] then [2, 2] (NOT 6 OOMs!)
+    seen_open: list[int] = []
+
+    class _FlakyOpenLoopModel:
+        def parameters(self):
+            return iter([fake_cuda_param])
+
+        def inference(self, batch_data, greedy=False, temperature=1.0):
+            n = int(batch_data["agent"]["num_nodes"])
+            seen_open.append(n)
+            if n > 2:
+                raise torch.OutOfMemoryError("simulated open-loop CUDA OOM")
+            return {
+                "pred_traj": torch.full((n, 80, 2), 5.0, dtype=torch.float32),
+                "pred_head": torch.full((n, 80), 0.25, dtype=torch.float32),
+            }
+
+    _, sim, _, _, _ = realism_mod._evaluate_open_loop(
+        _make_dummy_env(4),
+        "smart",
+        {"batch_size": 128, "greedy": True, "temperature": 1.0},
+        None,
+        num_rollouts=2,
+        sim_steps=16,
+        episode_length=16,
+        smart_model=_FlakyOpenLoopModel(),
+        smart_codebooks=None,
+    )
+    assert seen_open == [4, 2, 2, 2, 2]
+    assert np.allclose(sim["x"][:, :, 11:], 5.0)
+    assert np.allclose(sim["heading"][:, :, 11:], 0.25)
+
+    # Case 2: N=1, batch_size=128, always OOMs -> 1 call then immediate raise (NOT 8 OOMs!)
+    seen_open_n1: list[int] = []
+
+    class _AlwaysOOMOpenLoopModel:
+        def parameters(self):
+            return iter([fake_cuda_param])
+
+        def inference(self, batch_data, greedy=False, temperature=1.0):
+            seen_open_n1.append(int(batch_data["agent"]["num_nodes"]))
+            raise torch.OutOfMemoryError("fatal 1-element open-loop OOM")
+
+    with pytest.raises(torch.OutOfMemoryError):
+        realism_mod._evaluate_open_loop(
+            _make_dummy_env(1),
+            "smart",
+            {"batch_size": 128, "greedy": True, "temperature": 1.0},
+            None,
+            num_rollouts=1,
+            sim_steps=16,
+            episode_length=16,
+            smart_model=_AlwaysOOMOpenLoopModel(),
+            smart_codebooks=None,
+        )
+    assert seen_open_n1 == [1]
+
+
 def test_eval_main_wires_eval_hw_plan_and_omp_num_threads(tmp_path: Path, monkeypatch):
     """Verify eval.py passes resolved eval_hw_plan.num_workers to EvaluatorConfig and applies omp_num_threads."""
     import pufferlib.hardware as hw_mod
@@ -1747,6 +2005,134 @@ def test_eval_main_wires_eval_hw_plan_and_omp_num_threads(tmp_path: Path, monkey
     # eval.py MUST forward the resolved integer eval_hw_plan.num_workers (not raw "auto")
     assert captured_cfg["num_workers"] == 4
     assert captured_omp == [1]
+
+
+def test_eval_main_agrees_with_evaluator_multiprocess_ram_cap_on_tight_ram(tmp_path: Path, monkeypatch):
+    """Verify eval.py applies the 768 MiB/worker multiprocess RAM cap whenever C thread pool is disabled."""
+    import pufferlib.hardware as hw_mod
+    import pufferlib.ocean.benchmark.eval as eval_mod
+    from pufferlib.evaluation import Evaluator, EvaluatorConfig, can_use_c_thread_pool
+    from pufferlib.planning.registry import create_ego_planner, create_traffic_controller
+
+    split_dir = tmp_path / "pufferinter"
+    split_dir.mkdir(parents=True)
+    for mid in range(12):
+        _write_synthetic_drive_map(split_dir / f"map_{mid:06d}.bin", unique_map_id=mid, t_len=15)
+
+    # Tight RAM host: 16 physical cores (CPU ceiling = 12), 3.0 GiB avail RAM (usable = 2.25 GiB):
+    # - in_process=True (16 MiB/thread + 1 GiB base): RAM allows 80 threads -> CPU-limited to 12 workers
+    # - in_process=False (768 MiB/worker = 0.75 GiB): RAM-limited to floor(2.25 / 0.75) = 3 workers!
+    tight_ram_profile = _make_profile(logical_cpus=32, physical_cores=16, ram_total_gib=4.0, ram_avail_gib=3.0)
+    real_recommend = hw_mod.recommend_eval_config
+    real_apply_omp = hw_mod.apply_omp_num_threads
+
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(eval_mod.logging, "FileHandler", lambda *_a, **_kw: eval_mod.logging.NullHandler())
+    monkeypatch.setattr(
+        hw_mod,
+        "apply_omp_num_threads",
+        lambda n, **_kw: real_apply_omp(n, env={}, apply_torch=False),
+    )
+
+    def _run_eval_cli(extra_args: list[str], tag: str) -> tuple[int, bool | None]:
+        captured: dict[str, object] = {}
+
+        class _SpyEvaluator:
+            def __init__(self, cfg, ego_f, traffic_f):
+                # Also verify Evaluator._can_use_c_thread_pool() matches eval.py's in_process decision!
+                real_ev = Evaluator(cfg, ego_f, traffic_f)
+                captured["num_workers"] = cfg.num_workers
+                captured["evaluator_can_c_threads"] = real_ev._can_use_c_thread_pool()
+
+            def run(self, map_ids):
+                return {"maps": len(map_ids)}
+
+        def _spy_recommend(**kw):
+            captured["in_process_arg"] = kw.get("in_process")
+            return real_recommend(**kw, hw=tight_ram_profile)
+
+        monkeypatch.setattr(eval_mod, "Evaluator", _SpyEvaluator)
+        monkeypatch.setattr(hw_mod, "recommend_eval_config", _spy_recommend)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "eval.py",
+                "--eval.split",
+                "pufferinter",
+                "--map-ids",
+                "0-11",
+                "--output-dir",
+                str(tmp_path / f"out_{tag}"),
+                *extra_args,
+            ],
+        )
+        eval_mod.main()
+        assert captured["in_process_arg"] == captured["evaluator_can_c_threads"]
+        return int(captured["num_workers"]), captured["in_process_arg"]  # type: ignore[return-value]
+
+    # 1. Baseline pure-C IDM vs IDM (goal_behavior=3, reward_conditioning=False) -> in-process threaded -> 12 workers
+    w_base, inp_base = _run_eval_cli(["--planner.type", "idm", "--traffic.type", "idm"], "base")
+    assert inp_base is True
+    assert w_base == 12
+
+    # 2. goal_behavior=5 disables C thread pool -> multiprocess 768 MiB/w cap -> 3 workers (NOT 12!)
+    w_gb5, inp_gb5 = _run_eval_cli(
+        ["--planner.type", "idm", "--traffic.type", "idm", "--eval.goal-behavior", "5"], "gb5"
+    )
+    assert inp_gb5 is False
+    assert w_gb5 == 3
+
+    # 3. Non-deterministic reward_conditioning disables C thread pool -> multiprocess 768 MiB/w cap -> 3 workers!
+    w_rc, inp_rc = _run_eval_cli(
+        ["--planner.type", "idm", "--traffic.type", "idm", "--eval.reward-conditioning", "True"], "rc"
+    )
+    assert inp_rc is False
+    assert w_rc == 3
+
+    # 4. PDM with unsupported proposal_other disables C thread pool -> multiprocess 768 MiB/w cap -> 3 workers!
+    w_pdm, inp_pdm = _run_eval_cli(
+        ["--planner.type", "pdm", "--planner.pdm.proposal-other", "smart", "--traffic.type", "idm"], "pdm_prop"
+    )
+    assert inp_pdm is False
+    assert w_pdm == 3
+
+    # 5. Direct helper parity check with Evaluator._can_use_c_thread_pool()
+    for gb, rc, det, prop_other, want in (
+        (3, False, False, "constant_velocity", True),
+        (5, False, False, "constant_velocity", False),
+        (3, True, False, "constant_velocity", False),
+        (3, True, True, "constant_velocity", True),
+        (3, False, False, "idm", True),
+        (3, False, False, "smart", False),
+    ):
+        cfg_dict = {
+            "planner": {"type": "pdm", "pdm": {"proposal_other": prop_other}},
+            "traffic": {"type": "idm", "idm": {}},
+            "eval": {"episode_length": 91},
+        }
+        ecfg = EvaluatorConfig(
+            goal_behavior=gb,
+            reward_conditioning=rc,
+            creward_deterministic=det,
+            episode_length=91,
+        )
+        ev = Evaluator(
+            ecfg,
+            functools.partial(create_ego_planner, cfg_dict),
+            functools.partial(create_traffic_controller, cfg_dict),
+        )
+        helper_val = can_use_c_thread_pool(
+            planner_type="pdm",
+            traffic_type="idm",
+            planner_cfg={"proposal_other": prop_other},
+            goal_behavior=gb,
+            reward_conditioning=rc,
+            creward_deterministic=det,
+            episode_length=91,
+        )
+        assert helper_val is want
+        assert ev._can_use_c_thread_pool() is want
 
 
 def test_wosac_c_ops_probe_handles_missing_extension_without_torch(monkeypatch):

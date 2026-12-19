@@ -1058,10 +1058,11 @@ class BatchSMARTController:
             while chunk_start < len(data_list):
                 chunk_end = min(chunk_start + chunk_size, len(data_list))
                 chunk = data_list[chunk_start:chunk_end]
+                actual_chunk = len(chunk)
                 batch_data = None
                 result = None
                 try:
-                    if len(chunk) == 1:
+                    if actual_chunk == 1:
                         batch_data = chunk[0].to(self.device)
                     else:
                         batch_data = Batch.from_data_list(chunk).to(self.device)
@@ -1075,21 +1076,24 @@ class BatchSMARTController:
                             max_steps=repredict,
                         )
 
-                    all_pred_traj.append(result["pred_traj"].cpu().numpy())
-                    all_pred_head.append(result["pred_head"].cpu().numpy())
+                    pt = result["pred_traj"].cpu().numpy()
+                    ph = result["pred_head"].cpu().numpy()
+                    all_pred_traj.append(pt)
+                    all_pred_head.append(ph)
                 except torch.OutOfMemoryError:
                     batch_data = None
                     result = None
                     if is_cuda and torch.cuda.is_initialized():
                         torch.cuda.empty_cache()
-                    if not is_cuda or chunk_size <= 1:
+                    if not is_cuda or actual_chunk <= 1:
                         raise
-                    next_chunk = max(1, chunk_size // 2)
+                    next_chunk = max(1, actual_chunk // 2)
                     if next_chunk >= 8:
                         next_chunk = (next_chunk // 8) * 8
                     log.warning(
-                        "BatchSMARTController CUDA OOM at chunk_size=%d; retrying with chunk_size=%d",
+                        "BatchSMARTController CUDA OOM at chunk_size=%d (actual_chunk=%d); retrying with chunk_size=%d",
                         chunk_size,
+                        actual_chunk,
                         next_chunk,
                     )
                     chunk_size = next_chunk

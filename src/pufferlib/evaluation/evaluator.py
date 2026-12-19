@@ -211,6 +211,53 @@ class _RunningScalarStats:
         }
 
 
+def can_use_c_thread_pool(
+    *,
+    planner_type: str | None,
+    traffic_type: str | None,
+    planner_cfg: dict[str, Any] | None = None,
+    viz: bool = False,
+    planner_viz: bool = False,
+    compute_uncertainty: bool = False,
+    episode_length: int = 91,
+    goal_behavior: int = 3,
+    reward_conditioning: bool = False,
+    creward_deterministic: bool = False,
+    env_reward_overrides: dict[str, Any] | None = None,
+) -> bool:
+    """Return True iff closed-loop Evaluator can run maps in the GIL-free in-process C thread pool.
+
+    Shared by ``eval.py`` (for hardware RAM budgeting before creating ``EvaluatorConfig``)
+    and ``Evaluator._can_use_c_thread_pool()`` so both agree 100% on in-process threaded
+    (16 MiB/thread) vs multiprocess spawn (768 MiB/worker) budgeting.
+    """
+    overrides = env_reward_overrides or {}
+    eff_goal_behavior = int(overrides.get("goal_behavior", goal_behavior))
+    if eff_goal_behavior == 5:
+        return False
+    eff_rc = bool(overrides.get("reward_conditioning", reward_conditioning))
+    eff_creward_det = bool(overrides.get("creward_deterministic", creward_deterministic))
+    if eff_rc and not eff_creward_det:
+        return False
+    if viz or planner_viz or compute_uncertainty:
+        return False
+    resample_freq = int(overrides.get("resample_frequency", 910))
+    if resample_freq > 0 and int(episode_length) >= resample_freq:
+        return False
+    if not (hasattr(binding, "vec_eval_episode_c_native") and hasattr(binding, "vec_eval_episode_pdm")):
+        return False
+    if planner_type not in ("idm", "constant_velocity", "pdm"):
+        return False
+    if traffic_type not in ("idm", "constant_velocity"):
+        return False
+    if planner_type == "pdm":
+        p_sub = planner_cfg if isinstance(planner_cfg, dict) else {}
+        proposal_other = str(p_sub.get("proposal_other", "constant_velocity"))
+        if proposal_other not in ("constant_velocity", "idm"):
+            return False
+    return True
+
+
 class Evaluator:
     """
     Evaluates planners across multiple maps sequentially.
@@ -411,15 +458,22 @@ class Evaluator:
 
     def _can_use_c_thread_pool(self) -> bool:
         """Return True when maps can run concurrently in GIL-free C threads with 0 spawn overhead."""
-        overrides = self.config.env_reward_overrides or {}
-        eff_goal_behavior = int(overrides.get("goal_behavior", self.config.goal_behavior))
-        if eff_goal_behavior == 5:
+        pure_c = self._extract_pure_c_config()
+        if pure_c is None:
             return False
-        eff_rc = bool(overrides.get("reward_conditioning", self.config.reward_conditioning))
-        eff_creward_det = bool(overrides.get("creward_deterministic", self.config.creward_deterministic))
-        if eff_rc and not eff_creward_det:
-            return False
-        return self._extract_pure_c_config() is not None
+        return can_use_c_thread_pool(
+            planner_type=pure_c["planner_type"],
+            traffic_type=pure_c["traffic_type"],
+            planner_cfg=pure_c["planner_cfg"],
+            viz=self.config.viz,
+            planner_viz=self.config.planner_viz,
+            compute_uncertainty=self.config.compute_uncertainty,
+            episode_length=self.config.episode_length,
+            goal_behavior=self.config.goal_behavior,
+            reward_conditioning=self.config.reward_conditioning,
+            creward_deterministic=self.config.creward_deterministic,
+            env_reward_overrides=self.config.env_reward_overrides,
+        )
 
     def _finalize_c_episode_result(
         self,
