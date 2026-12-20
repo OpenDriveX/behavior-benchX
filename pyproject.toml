@@ -6,7 +6,7 @@ build-backend = "scikit_build_core.build"
 name = "behavior-benchX"
 version = "0.1.0"
 description = "Fast, drop-in fork of BehaviorBench and PufferDrive for autonomous driving."
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
@@ -14,7 +14,6 @@ authors = [{ name = "Wenlian Liu" }]
 classifiers = [
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
 ]
