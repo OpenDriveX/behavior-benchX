@@ -266,14 +266,14 @@ class SMARTAgentDecoder(nn.Module):
         return edge_index_t, r_t
 
     def build_interaction_edge(self, pos_a, head_a, head_vector_a,
-                               batch_s, mask_s):
+                               batch_s, mask_s, ptr_s=None):
         """Build agent-to-agent interaction edges."""
         pos_s = pos_a.transpose(0, 1).reshape(-1, self.input_dim)
         head_s = head_a.transpose(0, 1).reshape(-1)
         head_vector_s = head_vector_a.transpose(0, 1).reshape(-1, 2)
         edge_index_a2a = radius_graph(
             x=pos_s[:, :2], r=self.a2a_radius, batch=batch_s,
-            loop=False, max_num_neighbors=300)
+            loop=False, max_num_neighbors=300, ptr=ptr_s)
         edge_index_a2a = subgraph(subset=mask_s, edge_index=edge_index_a2a)[0]
 
         rel_pos_a2a = pos_s[edge_index_a2a[0]] - pos_s[edge_index_a2a[1]]
@@ -288,7 +288,8 @@ class SMARTAgentDecoder(nn.Module):
         return edge_index_a2a, r_a2a
 
     def build_map2agent_edge(self, data, num_tokens, pos_a, head_a,
-                             head_vector_a, mask, batch_s, batch_pl):
+                             head_vector_a, mask, batch_s, batch_pl,
+                             ptr_s=None, ptr_pl=None):
         """Build map-to-agent cross-attention edges indexed into unrepeated map tokens."""
         mask_pl2a = mask.transpose(0, 1).reshape(-1)
         pos_s = pos_a.transpose(0, 1).reshape(-1, self.input_dim)
@@ -305,7 +306,8 @@ class SMARTAgentDecoder(nn.Module):
 
         edge_index_pl2a = radius(
             x=pos_s[:, :2], y=pos_pl_rep[:, :2], r=self.pl2a_radius,
-            batch_x=batch_s, batch_y=batch_pl, max_num_neighbors=300)
+            batch_x=batch_s, batch_y=batch_pl, max_num_neighbors=300,
+            ptr_x=ptr_s, ptr_y=ptr_pl)
         edge_index_pl2a = edge_index_pl2a[:, mask_pl2a[edge_index_pl2a[1]]]
         if num_tokens > 1 and edge_index_pl2a.size(1) > 0:
             edge_index_pl2a = torch.stack(
@@ -585,6 +587,11 @@ class SMARTAgentDecoder(nn.Module):
             temporal_csr_feat_op = torch.ops.pufferlib.temporal_csr_rel_feat_cuda
             step_edges_op = getattr(torch.ops.pufferlib, "smart_step_edges_cuda", None)
             fourier_cuda_op = getattr(torch.ops.pufferlib, "fourier_embed_eval_cuda", None)
+            postprocess_op = (
+                getattr(torch.ops.pufferlib, "smart_step_postprocess_cuda", None)
+                if self.input_dim == 2
+                else None
+            )
             all_weights, pt2a_packed = self._pack_all_decoder_weights(return_pt2a=True)
             # Pre-pack live Fourier embedding weights once for this inference() call (.data mutation safe)
             r_t_w = self.r_t_emb.pack_eval_cuda_args() if fourier_cuda_op is not None else None
@@ -602,6 +609,19 @@ class SMARTAgentDecoder(nn.Module):
             ptr_agent_1, ptr_pl_1 = self._build_single_slice_ptrs(
                 data, num_agent, pos_pl_base.shape[0], device
             )
+            if H_tok == 1:
+                ptr_agent_h, ptr_pl_h = ptr_agent_1, ptr_pl_1
+            else:
+                h_steps = torch.arange(H_tok, dtype=torch.int64, device=device).unsqueeze(1)
+                ptr_agent_h = torch.cat([
+                    (ptr_agent_1[:-1].unsqueeze(0) + h_steps * num_agent).reshape(-1),
+                    ptr_agent_1.new_full((1,), H_tok * num_agent),
+                ])
+                num_pt_base = pos_pl_base.shape[0]
+                ptr_pl_h = torch.cat([
+                    (ptr_pl_1[:-1].unsqueeze(0) + h_steps * num_pt_base).reshape(-1),
+                    ptr_pl_1.new_full((1,), H_tok * num_pt_base),
+                ])
             max_graph_agents = (
                 getattr(data, "_max_graph_nodes", {}).get("agent")
                 if isinstance(data, Batch)
@@ -613,6 +633,7 @@ class SMARTAgentDecoder(nn.Module):
                 can_fuse_pl2a = num_agent <= 300 or int((ptr_agent_1[1:] - ptr_agent_1[:-1]).max().item()) <= 300
             scale_val = self.head_dim ** -0.5
         else:
+            postprocess_op = None
             pt2a_kv_cache = [
                 self.pt2a_attn_layers[i].precompute_kv(x_pt)
                 for i in range(self.num_pt2a_layers)
@@ -626,14 +647,23 @@ class SMARTAgentDecoder(nn.Module):
                 for _ in range(self.num_layers)
             ]
             ptr_agent_1 = ptr_pl_1 = None
+            ptr_agent_h = ptr_pl_h = None
 
         pred_traj = torch.zeros(num_agent, num_future, 2, device=device)
         pred_head = torch.zeros(num_agent, num_future, device=device)
-        next_token_idx_list = []
 
         num_recurrent = num_future // self.shift  # 16
         if max_steps > 0:
             num_recurrent = min(num_recurrent, math.ceil(max_steps / self.shift))
+
+        if postprocess_op is not None:
+            next_token_out = torch.empty((num_agent, num_recurrent), dtype=torch.int64, device=device)
+            feat_nxt_buf = torch.empty((num_agent, 2), dtype=pos_a.dtype, device=device)
+            next_token_idx_list = None
+        else:
+            next_token_out = None
+            feat_nxt_buf = None
+            next_token_idx_list = []
 
         if ego_condition:
             ego_cond_mask = (agent_category == 5)
@@ -666,9 +696,10 @@ class SMARTAgentDecoder(nn.Module):
                     pos_h, head_h, head_vec_h, num_agent, mask_h, mask_h)
                 mask_s_h = mask_h.transpose(0, 1).reshape(-1)
                 edge_index_a2a, r_a2a = self.build_interaction_edge(
-                    pos_h, head_h, head_vec_h, batch_s_h, mask_s_h)
+                    pos_h, head_h, head_vec_h, batch_s_h, mask_s_h, ptr_s=ptr_agent_h)
                 edge_index_pl2a, r_pl2a = self.build_map2agent_edge(
-                    data, H_tok, pos_h, head_h, head_vec_h, mask_h, batch_s_h, batch_pl_h)
+                    data, H_tok, pos_h, head_h, head_vec_h, mask_h, batch_s_h, batch_pl_h,
+                    ptr_s=ptr_agent_h, ptr_pl=ptr_pl_h)
 
                 if use_cuda_fused:
                     n_flat_h = num_agent * H_tok
@@ -914,54 +945,73 @@ class SMARTAgentDecoder(nn.Module):
                 next_token_idx[ego_cond_mask] = agent_token_index[
                     ego_cond_mask, H_tok + t]
 
-            # Direct 2D codebook lookup: (N, shift+1, 4, 2) without materializing (N, 2048, ...)
-            next_token_traj = traj_all_buf[agent_types, next_token_idx]
-
-            # Rotate by current heading (reuse cached cos/sin in head_vector_a) and translate to world coords
-            cos_t = head_vector_a[:, q, 0][:, None, None]
-            sin_t = head_vector_a[:, q, 1][:, None, None]
-            tx = next_token_traj[..., 0]
-            ty = next_token_traj[..., 1]
-            origin = pos_a[:, q, :]
-            wx = tx * cos_t - ty * sin_t + origin[:, None, None, 0]
-            wy = tx * sin_t + ty * cos_t + origin[:, None, None, 1]
-            traj_world = torch.stack((wx, wy), dim=-1)
-
-            step_positions = traj_world[:, 1:].mean(dim=2)  # (N, 5, 2)
-            diff_xy = traj_world[:, 1:, 0, :] - traj_world[:, 1:, 3, :]
-            step_headings = torch.atan2(diff_xy[:, :, 1], diff_xy[:, :, 0])
-
-            pred_traj[:, t * self.shift:(t + 1) * self.shift] = step_positions
-            pred_head[:, t * self.shift:(t + 1) * self.shift] = step_headings
-
             nxt = H_tok + t
-            pos_nxt = step_positions[:, -1]
-            head_nxt = step_headings[:, -1]
-            pos_a[:, nxt] = pos_nxt
-            head_a[:, nxt] = head_nxt
+            compute_nxt = (t + 1 < num_recurrent)
+            if postprocess_op is not None:
+                postprocess_op(
+                    traj_all_buf, agent_types, next_token_idx,
+                    pos_a, head_a, head_vector_a,
+                    pred_traj, pred_head, next_token_out, feat_nxt_buf,
+                    q, nxt, t, self.shift, compute_nxt,
+                )
+                if compute_nxt:
+                    if x_a_prepacked is not None:
+                        x_a_nxt = self.x_a_emb.forward_prepacked(feat_nxt_buf, x_a_prepacked, static_cat_sum_1)
+                    else:
+                        x_a_nxt = self.x_a_emb(
+                            continuous_inputs=feat_nxt_buf,
+                            categorical_embs=static_cat_1,
+                        )
+                    tok_emb_nxt = all_token_embs[agent_types, next_token_idx]
+                    h_q_next = self.fusion_emb(torch.cat((tok_emb_nxt, x_a_nxt), dim=-1))
+            else:
+                # Direct 2D codebook lookup: (N, shift+1, 4, 2) without materializing (N, 2048, ...)
+                next_token_traj = traj_all_buf[agent_types, next_token_idx]
 
-            next_token_idx_list.append(next_token_idx[:, None])
+                # Rotate by current heading (reuse cached cos/sin in head_vector_a) and translate to world coords
+                cos_t = head_vector_a[:, q, 0][:, None, None]
+                sin_t = head_vector_a[:, q, 1][:, None, None]
+                tx = next_token_traj[..., 0]
+                ty = next_token_traj[..., 1]
+                origin = pos_a[:, q, :]
+                wx = tx * cos_t - ty * sin_t + origin[:, None, None, 0]
+                wy = tx * sin_t + ty * cos_t + origin[:, None, None, 1]
+                traj_world = torch.stack((wx, wy), dim=-1)
 
-            # Build ONLY the single newly predicted slot's input embedding for t + 1
-            if t + 1 < num_recurrent:
-                head_vec_nxt = torch.stack((head_nxt.cos(), head_nxt.sin()), dim=-1)
-                head_vector_a[:, nxt] = head_vec_nxt
-                motion_nxt = pos_nxt - pos_a[:, q]
-                feat_nxt_in = torch.stack([
-                    torch.linalg.vector_norm(motion_nxt[:, :2], ord=2, dim=-1),
-                    angle_between_2d_vectors(
-                        ctr_vector=head_vec_nxt,
-                        nbr_vector=motion_nxt[:, :2]),
-                ], dim=-1)
-                if x_a_prepacked is not None:
-                    x_a_nxt = self.x_a_emb.forward_prepacked(feat_nxt_in, x_a_prepacked, static_cat_sum_1)
-                else:
-                    x_a_nxt = self.x_a_emb(
-                        continuous_inputs=feat_nxt_in,
-                        categorical_embs=static_cat_1,
-                    )
-                tok_emb_nxt = all_token_embs[agent_types, next_token_idx]
-                h_q_next = self.fusion_emb(torch.cat((tok_emb_nxt, x_a_nxt), dim=-1))
+                step_positions = traj_world[:, 1:].mean(dim=2)  # (N, 5, 2)
+                diff_xy = traj_world[:, 1:, 0, :] - traj_world[:, 1:, 3, :]
+                step_headings = torch.atan2(diff_xy[:, :, 1], diff_xy[:, :, 0])
+
+                pred_traj[:, t * self.shift:(t + 1) * self.shift] = step_positions
+                pred_head[:, t * self.shift:(t + 1) * self.shift] = step_headings
+
+                pos_nxt = step_positions[:, -1]
+                head_nxt = step_headings[:, -1]
+                pos_a[:, nxt] = pos_nxt
+                head_a[:, nxt] = head_nxt
+
+                next_token_idx_list.append(next_token_idx[:, None])
+
+                # Build ONLY the single newly predicted slot's input embedding for t + 1
+                if compute_nxt:
+                    head_vec_nxt = torch.stack((head_nxt.cos(), head_nxt.sin()), dim=-1)
+                    head_vector_a[:, nxt] = head_vec_nxt
+                    motion_nxt = pos_nxt - pos_a[:, q]
+                    feat_nxt_in = torch.stack([
+                        torch.linalg.vector_norm(motion_nxt[:, :2], ord=2, dim=-1),
+                        angle_between_2d_vectors(
+                            ctr_vector=head_vec_nxt,
+                            nbr_vector=motion_nxt[:, :2]),
+                    ], dim=-1)
+                    if x_a_prepacked is not None:
+                        x_a_nxt = self.x_a_emb.forward_prepacked(feat_nxt_in, x_a_prepacked, static_cat_sum_1)
+                    else:
+                        x_a_nxt = self.x_a_emb(
+                            continuous_inputs=feat_nxt_in,
+                            categorical_embs=static_cat_1,
+                        )
+                    tok_emb_nxt = all_token_embs[agent_types, next_token_idx]
+                    h_q_next = self.fusion_emb(torch.cat((tok_emb_nxt, x_a_nxt), dim=-1))
 
         gt_valid = data['agent']['valid_mask'][:, self.num_historical_steps:]
         gt_valid = gt_valid & eval_mask.unsqueeze(1)
@@ -973,7 +1023,10 @@ class SMARTAgentDecoder(nn.Module):
                 :, self.num_historical_steps:, :self.input_dim
             ].contiguous(),
             'valid_mask': gt_valid,
-            'next_token_idx': torch.cat(next_token_idx_list, dim=-1),
+            'next_token_idx': (
+                next_token_out if next_token_out is not None
+                else torch.cat(next_token_idx_list, dim=-1)
+            ),
         }
 
     def get_token_logits(self, data: HeteroData,

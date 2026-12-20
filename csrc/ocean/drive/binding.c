@@ -3179,9 +3179,13 @@ static void bbx_rollout_pdm_core(
                         }
                         int ci = act_coll_pos[a];
                         if (ci < 0) continue;
-                        int hit_ent = bbx_drive_coll_check_soa_avx2(
-                            csoa, ai, csoa->x[ci], csoa->y[ci], csoa->hl[ci], csoa->hw[ci],
-                            csoa->hx[ci], csoa->hy[ci], csoa->r[ci]);
+                        int hit_ent = (bbx_drive_has_avx512() && ncoll >= 16)
+                            ? bbx_drive_coll_check_soa_avx512(
+                                csoa, ai, csoa->x[ci], csoa->y[ci], csoa->hl[ci], csoa->hw[ci],
+                                csoa->hx[ci], csoa->hy[ci], csoa->r[ci])
+                            : bbx_drive_coll_check_soa_avx2(
+                                csoa, ai, csoa->x[ci], csoa->y[ci], csoa->hl[ci], csoa->hw[ci],
+                                csoa->hx[ci], csoa->hy[ci], csoa->r[ci]);
                         if (hit_ent != -1) {
                             bg_vcoll[a] = 1;
                             bg_last_vcoll_t[a] = t;

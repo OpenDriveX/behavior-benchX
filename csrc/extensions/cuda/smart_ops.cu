@@ -60,6 +60,21 @@ __device__ __forceinline__ float subwarp16_reduce_sum(float val) {
     return val;
 }
 
+__device__ __forceinline__ float subwarp16_reduce_sum_masked(float val, unsigned mask) {
+    val += __shfl_xor_sync(mask, val, 8, 16);
+    val += __shfl_xor_sync(mask, val, 4, 16);
+    val += __shfl_xor_sync(mask, val, 2, 16);
+    val += __shfl_xor_sync(mask, val, 1, 16);
+    return val;
+}
+
+__device__ __forceinline__ float subwarp8_reduce_sum_masked(float val, unsigned mask) {
+    val += __shfl_xor_sync(mask, val, 4, 8);
+    val += __shfl_xor_sync(mask, val, 2, 8);
+    val += __shfl_xor_sync(mask, val, 1, 8);
+    return val;
+}
+
 inline torch::Tensor ensure_f32_contig(const torch::Tensor& t) {
     if (t.scalar_type() == torch::kFloat32 && t.is_contiguous()) return t;
     return t.to(torch::kFloat32).contiguous();
@@ -182,8 +197,331 @@ inline void cublas_bmm_nn(
 }
 
 // ============================================================================
-// Warp-shuffle LayerNorm & Fused Elementwise / Residual Kernels
+// Fused FP32 Shared-Memory NT GEMM + Bias + Optional ReLU + Optional KV Write
+// for K == 64 and N % 32 == 0.
+// Eliminates CUDA 13.x cuBLAS ampere_sgemm_64x64_tn heuristic cliff (~80us -> ~2.5us
+// at M=129..239, N=256) AND fuses away separate bias/ReLU & KV cache copy launches!
 // ============================================================================
+template <bool DO_RELU, bool WRITE_KV>
+__global__ void gemm_nt_k64_bias_kernel(
+    const float* __restrict__ X,       // (M, 64) 16B aligned
+    const float* __restrict__ W,       // (N, 64) 16B aligned
+    const float* __restrict__ bias,    // (N,) nullable
+    float* __restrict__ Y,             // (M, N)
+    float* __restrict__ kv_cache,      // optional (M, kv_agent_stride)
+    int64_t kv_agent_stride,
+    int64_t kv_q_off,
+    int kv_col_lo,
+    int kv_col_hi,
+    int64_t M,
+    int N
+) {
+    __shared__ float sX[16][64];
+    __shared__ float sW[32][65];  // +1 pad eliminates 32-way bank conflicts on sW[tx][k]
+
+    const int tx = threadIdx.x;  // 0..31
+    const int ty = threadIdx.y;  // 0..3
+    const int tid = (ty << 5) + tx;  // 0..127
+    const int n0 = static_cast<int>(blockIdx.x) << 5;
+    const int64_t m0 = static_cast<int64_t>(blockIdx.y) << 4;
+
+    // Load sX[16][64] (256 float4s, 2 per thread)
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int idx = tid + (j << 7);
+        const int r = idx >> 4;       // 0..15
+        const int c4 = idx & 15;      // 0..15
+        const int64_t m = m0 + r;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (m < M) {
+            v = reinterpret_cast<const float4*>(X + m * 64)[c4];
+        }
+        reinterpret_cast<float4*>(&sX[r][0])[c4] = v;
+    }
+
+    // Load sW[32][64] (512 float4s, 4 per thread; N is a multiple of 32)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int idx = tid + (j << 7);
+        const int r = idx >> 4;       // 0..31
+        const int c4 = idx & 15;      // 0..15
+        const float4 wv = reinterpret_cast<const float4*>(W + static_cast<int64_t>(n0 + r) * 64)[c4];
+        const int c = c4 << 2;
+        sW[r][c + 0] = wv.x;
+        sW[r][c + 1] = wv.y;
+        sW[r][c + 2] = wv.z;
+        sW[r][c + 3] = wv.w;
+    }
+    __syncthreads();
+
+    const int r0 = ty << 2;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    #pragma unroll 8
+    for (int k = 0; k < 64; ++k) {
+        const float wv = sW[tx][k];
+        acc0 = fmaf(sX[r0 + 0][k], wv, acc0);
+        acc1 = fmaf(sX[r0 + 1][k], wv, acc1);
+        acc2 = fmaf(sX[r0 + 2][k], wv, acc2);
+        acc3 = fmaf(sX[r0 + 3][k], wv, acc3);
+    }
+
+    const int n = n0 + tx;
+    const float bv = (bias != nullptr) ? bias[n] : 0.0f;
+    float vals[4] = {acc0 + bv, acc1 + bv, acc2 + bv, acc3 + bv};
+    if constexpr (DO_RELU) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) vals[i] = fmaxf(vals[i], 0.0f);
+    }
+    const bool do_kv = WRITE_KV && (n >= kv_col_lo) && (n < kv_col_hi);
+    const int64_t kv_col_off = kv_q_off + (n - kv_col_lo);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < M) {
+            Y[m * N + n] = vals[i];
+            if (do_kv) {
+                kv_cache[m * kv_agent_stride + kv_col_off] = vals[i];
+            }
+        }
+    }
+}
+
+inline bool can_use_gemm_nt_k64(int64_t M, int64_t N, int64_t K, const float* X, const float* W) {
+    return (K == 64) && (M > 0) && (M <= 4096) && (N > 0) && ((N & 31) == 0) &&
+           (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(W)) & 15u) == 0u);
+}
+
+// Fused gate projection + sigmoid blend + output projection for hd == 32, hidden == 64:
+// Collapses 5 launches (g1_gemm + splitK + gate_blend + out_gemm + splitK) into ONE!
+__global__ void fused_gate_blend_out_hd32_h64_kernel(
+    const float* __restrict__ agg,      // (M, 32) 16B aligned
+    const float* __restrict__ W12,      // (32, 32) 16B aligned
+    const float* __restrict__ qgs_buf,  // (M, qgs_stride)
+    int64_t qgs_stride,
+    int64_t g2_off,
+    int64_t s_off,
+    const float* __restrict__ W13,      // (64, 32) 16B aligned
+    float* __restrict__ attn_out,       // (M, 64)
+    int64_t M
+) {
+    __shared__ float sAgg[16][33];
+    __shared__ float sGated[16][33];
+    __shared__ float sW12[32][33];
+    __shared__ float sW13[64][33];
+
+    const int tx = threadIdx.x;  // 0..31
+    const int ty = threadIdx.y;  // 0..3
+    const int tid = (ty << 5) + tx;  // 0..127
+    const int64_t m0 = static_cast<int64_t>(blockIdx.x) << 4;
+
+    // Load sAgg[16][32] (128 float4s, 1 per thread)
+    {
+        const int r = tid >> 3;
+        const int c4 = tid & 7;
+        const int64_t m = m0 + r;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (m < M) {
+            v = reinterpret_cast<const float4*>(agg + m * 32)[c4];
+        }
+        const int c = c4 << 2;
+        sAgg[r][c + 0] = v.x;
+        sAgg[r][c + 1] = v.y;
+        sAgg[r][c + 2] = v.z;
+        sAgg[r][c + 3] = v.w;
+    }
+    // Load sW12[32][32] (256 float4s, 2 per thread)
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int idx = tid + (j << 7);
+        const int r = idx >> 3;
+        const int c4 = idx & 7;
+        const float4 wv = reinterpret_cast<const float4*>(W12 + r * 32)[c4];
+        const int c = c4 << 2;
+        sW12[r][c + 0] = wv.x;
+        sW12[r][c + 1] = wv.y;
+        sW12[r][c + 2] = wv.z;
+        sW12[r][c + 3] = wv.w;
+    }
+    // Load sW13[64][32] (512 float4s, 4 per thread)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int idx = tid + (j << 7);
+        const int r = idx >> 3;
+        const int c4 = idx & 7;
+        const float4 wv = reinterpret_cast<const float4*>(W13 + r * 32)[c4];
+        const int c = c4 << 2;
+        sW13[r][c + 0] = wv.x;
+        sW13[r][c + 1] = wv.y;
+        sW13[r][c + 2] = wv.z;
+        sW13[r][c + 3] = wv.w;
+    }
+    __syncthreads();
+
+    // Phase 1: g1 = agg @ W12^T -> gated = agg + sigmoid(g1 + g2) * (s - agg)
+    const int r0 = ty << 2;
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    #pragma unroll 8
+    for (int k = 0; k < 32; ++k) {
+        const float wv = sW12[tx][k];
+        g0 = fmaf(sAgg[r0 + 0][k], wv, g0);
+        g1 = fmaf(sAgg[r0 + 1][k], wv, g1);
+        g2 = fmaf(sAgg[r0 + 2][k], wv, g2);
+        g3 = fmaf(sAgg[r0 + 3][k], wv, g3);
+    }
+    const float gs[4] = {g0, g1, g2, g3};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < M) {
+            const float a = sAgg[r0 + i][tx];
+            const float* __restrict__ qrow = qgs_buf + m * qgs_stride;
+            const float g_logit = gs[i] + qrow[g2_off + tx];
+            const float gate = 1.0f / (1.0f + expf(-g_logit));
+            const float s_val = qrow[s_off + tx];
+            sGated[r0 + i][tx] = a + gate * (s_val - a);
+        } else {
+            sGated[r0 + i][tx] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: attn_out = gated @ W13^T (cols tx and tx + 32)
+    float o0_lo = 0.0f, o1_lo = 0.0f, o2_lo = 0.0f, o3_lo = 0.0f;
+    float o0_hi = 0.0f, o1_hi = 0.0f, o2_hi = 0.0f, o3_hi = 0.0f;
+    #pragma unroll 8
+    for (int k = 0; k < 32; ++k) {
+        const float wlo = sW13[tx][k];
+        const float whi = sW13[tx + 32][k];
+        const float x0 = sGated[r0 + 0][k];
+        const float x1 = sGated[r0 + 1][k];
+        const float x2 = sGated[r0 + 2][k];
+        const float x3 = sGated[r0 + 3][k];
+        o0_lo = fmaf(x0, wlo, o0_lo); o0_hi = fmaf(x0, whi, o0_hi);
+        o1_lo = fmaf(x1, wlo, o1_lo); o1_hi = fmaf(x1, whi, o1_hi);
+        o2_lo = fmaf(x2, wlo, o2_lo); o2_hi = fmaf(x2, whi, o2_hi);
+        o3_lo = fmaf(x3, wlo, o3_lo); o3_hi = fmaf(x3, whi, o3_hi);
+    }
+    const float olo[4] = {o0_lo, o1_lo, o2_lo, o3_lo};
+    const float ohi[4] = {o0_hi, o1_hi, o2_hi, o3_hi};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < M) {
+            float* __restrict__ orow = attn_out + m * 64;
+            orow[tx] = olo[i];
+            orow[tx + 32] = ohi[i];
+        }
+    }
+}
+
+// Single-launch FP32 NT GEMM for K == 256, N % 32 == 0 (eliminates splitKreduce + cuBLAS overhead on ff2!)
+__global__ void gemm_nt_k256_kernel(
+    const float* __restrict__ X,  // (M, 256) 16B aligned
+    const float* __restrict__ W,  // (N, 256) 16B aligned
+    float* __restrict__ Y,        // (M, N)
+    int64_t M,
+    int N
+) {
+    __shared__ float sX[16][64];
+    __shared__ float sW[32][65];
+
+    const int tx = threadIdx.x;  // 0..31
+    const int ty = threadIdx.y;  // 0..3
+    const int tid = (ty << 5) + tx;  // 0..127
+    const int n0 = static_cast<int>(blockIdx.x) << 5;
+    const int64_t m0 = static_cast<int64_t>(blockIdx.y) << 4;
+    const int r0 = ty << 2;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    #pragma unroll
+    for (int kb = 0; kb < 256; kb += 64) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int idx = tid + (j << 7);
+            const int r = idx >> 4;
+            const int c4 = idx & 15;
+            const int64_t m = m0 + r;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (m < M) {
+                v = reinterpret_cast<const float4*>(X + m * 256 + kb)[c4];
+            }
+            reinterpret_cast<float4*>(&sX[r][0])[c4] = v;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = tid + (j << 7);
+            const int r = idx >> 4;
+            const int c4 = idx & 15;
+            const float4 wv = reinterpret_cast<const float4*>(W + static_cast<int64_t>(n0 + r) * 256 + kb)[c4];
+            const int c = c4 << 2;
+            sW[r][c + 0] = wv.x;
+            sW[r][c + 1] = wv.y;
+            sW[r][c + 2] = wv.z;
+            sW[r][c + 3] = wv.w;
+        }
+        __syncthreads();
+
+        #pragma unroll 8
+        for (int k = 0; k < 64; ++k) {
+            const float wv = sW[tx][k];
+            acc0 = fmaf(sX[r0 + 0][k], wv, acc0);
+            acc1 = fmaf(sX[r0 + 1][k], wv, acc1);
+            acc2 = fmaf(sX[r0 + 2][k], wv, acc2);
+            acc3 = fmaf(sX[r0 + 3][k], wv, acc3);
+        }
+        __syncthreads();
+    }
+
+    const int n = n0 + tx;
+    const float vals[4] = {acc0, acc1, acc2, acc3};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < M) {
+            Y[m * N + n] = vals[i];
+        }
+    }
+}
+
+// ============================================================================
+// Warp-shuffle LayerNorm & Fused Elementwise / Residual Kernels
+// (16-lane float4 2-rows/warp fast paths for dim == 64; 32-lane float4 for dim == 128)
+// ============================================================================
+
+__global__ void layernorm_h64_f4_kernel(
+    const float* __restrict__ src,
+    const float* __restrict__ gamma,
+    const float* __restrict__ beta,
+    float* __restrict__ dst,
+    int64_t num_rows,
+    float eps
+) {
+    const int lane = threadIdx.x;
+    const int half = lane >> 4;
+    const int sub = lane & 15;
+    const int64_t row = ((static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y) << 1) + half;
+    if (row >= num_rows) return;
+    const unsigned mask16 = half ? 0xffff0000u : 0x0000ffffu;
+
+    const float4 xv = reinterpret_cast<const float4*>(src + row * 64)[sub];
+    const float sum = (xv.x + xv.y) + (xv.z + xv.w);
+    const float mean = subwarp16_reduce_sum_masked(sum, mask16) * (1.0f / 64.0f);
+    const float d0 = xv.x - mean;
+    const float d1 = xv.y - mean;
+    const float d2 = xv.z - mean;
+    const float d3 = xv.w - mean;
+    const float var_sum = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)));
+    const float inv_std = rsqrtf(subwarp16_reduce_sum_masked(var_sum, mask16) * (1.0f / 64.0f) + eps);
+    const float4 gv = reinterpret_cast<const float4*>(gamma)[sub];
+    const float4 bv = reinterpret_cast<const float4*>(beta)[sub];
+    float4 yv;
+    yv.x = fmaf(d0 * inv_std, gv.x, bv.x);
+    yv.y = fmaf(d1 * inv_std, gv.y, bv.y);
+    yv.z = fmaf(d2 * inv_std, gv.z, bv.z);
+    yv.w = fmaf(d3 * inv_std, gv.w, bv.w);
+    reinterpret_cast<float4*>(dst + row * 64)[sub] = yv;
+}
 
 __global__ void layernorm_f32_kernel(
     const float* __restrict__ src,
@@ -263,6 +601,32 @@ __global__ void layernorm_f32_kernel(
     }
 }
 
+inline void launch_layernorm_f32(
+    const float* src,
+    const float* gamma,
+    const float* beta,
+    float* dst,
+    int64_t num_rows,
+    int dim,
+    float eps,
+    cudaStream_t stream
+) {
+    if (num_rows <= 0) return;
+    constexpr int WARPS = 4;
+    if (dim == 64 &&
+        (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst) |
+           reinterpret_cast<uintptr_t>(gamma) | reinterpret_cast<uintptr_t>(beta)) & 15u) == 0u)) {
+        dim3 block(32, WARPS);
+        dim3 grid(static_cast<unsigned int>((num_rows + 2 * WARPS - 1) / (2 * WARPS)));
+        layernorm_h64_f4_kernel<<<grid, block, 0, stream>>>(src, gamma, beta, dst, num_rows, eps);
+    } else {
+        dim3 block(32, WARPS);
+        dim3 grid(static_cast<unsigned int>((num_rows + WARPS - 1) / WARPS));
+        layernorm_f32_kernel<<<grid, block, 0, stream>>>(src, gamma, beta, dst, num_rows, dim, eps);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // Zero-div 2D float4 bias + optional ReLU kernel (falls back cleanly for cols % 4 != 0)
 __global__ void add_bias_2d_f4_kernel(
     float* __restrict__ data,
@@ -333,6 +697,91 @@ inline void launch_add_bias_opt_relu(
         add_bias_2d_scalar_kernel<<<grid, block, 0, stream>>>(data, bias, num_rows, cols, do_relu);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__global__ void fused_res_bias_ln_ln_h64_f4_kernel(
+    const float* __restrict__ x_dst,
+    const float* __restrict__ attn_nobias,
+    const float* __restrict__ b_out,
+    const float* __restrict__ g1,
+    const float* __restrict__ b1,
+    const float* __restrict__ g2,
+    const float* __restrict__ b2,
+    float* __restrict__ x1_out,
+    float* __restrict__ ff_in_out,
+    int64_t num_rows
+) {
+    const int lane = threadIdx.x;
+    const int half = lane >> 4;
+    const int sub = lane & 15;
+    const int64_t row = ((static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y) << 1) + half;
+    if (row >= num_rows) return;
+    const unsigned mask16 = half ? 0xffff0000u : 0x0000ffffu;
+
+    const float4 av = reinterpret_cast<const float4*>(attn_nobias + row * 64)[sub];
+    const float4 bo = reinterpret_cast<const float4*>(b_out)[sub];
+    const float v0 = av.x + bo.x, v1 = av.y + bo.y, v2 = av.z + bo.z, v3 = av.w + bo.w;
+    const float mean1 = subwarp16_reduce_sum_masked((v0 + v1) + (v2 + v3), mask16) * (1.0f / 64.0f);
+    const float d0 = v0 - mean1, d1 = v1 - mean1, d2 = v2 - mean1, d3 = v3 - mean1;
+    const float inv1 = rsqrtf(
+        subwarp16_reduce_sum_masked(fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3))), mask16) * (1.0f / 64.0f) + 1e-5f);
+
+    const float4 xv = reinterpret_cast<const float4*>(x_dst + row * 64)[sub];
+    const float4 g1v = reinterpret_cast<const float4*>(g1)[sub];
+    const float4 b1v = reinterpret_cast<const float4*>(b1)[sub];
+    float4 x1v;
+    x1v.x = xv.x + fmaf(d0 * inv1, g1v.x, b1v.x);
+    x1v.y = xv.y + fmaf(d1 * inv1, g1v.y, b1v.y);
+    x1v.z = xv.z + fmaf(d2 * inv1, g1v.z, b1v.z);
+    x1v.w = xv.w + fmaf(d3 * inv1, g1v.w, b1v.w);
+    reinterpret_cast<float4*>(x1_out + row * 64)[sub] = x1v;
+
+    const float mean2 = subwarp16_reduce_sum_masked((x1v.x + x1v.y) + (x1v.z + x1v.w), mask16) * (1.0f / 64.0f);
+    const float e0 = x1v.x - mean2, e1 = x1v.y - mean2, e2 = x1v.z - mean2, e3 = x1v.w - mean2;
+    const float inv2 = rsqrtf(
+        subwarp16_reduce_sum_masked(fmaf(e0, e0, fmaf(e1, e1, fmaf(e2, e2, e3 * e3))), mask16) * (1.0f / 64.0f) + 1e-5f);
+    const float4 g2v = reinterpret_cast<const float4*>(g2)[sub];
+    const float4 b2v = reinterpret_cast<const float4*>(b2)[sub];
+    float4 ffv;
+    ffv.x = fmaf(e0 * inv2, g2v.x, b2v.x);
+    ffv.y = fmaf(e1 * inv2, g2v.y, b2v.y);
+    ffv.z = fmaf(e2 * inv2, g2v.z, b2v.z);
+    ffv.w = fmaf(e3 * inv2, g2v.w, b2v.w);
+    reinterpret_cast<float4*>(ff_in_out + row * 64)[sub] = ffv;
+}
+
+__global__ void fused_res_bias_ln_h64_f4_kernel(
+    const float* __restrict__ x1,
+    const float* __restrict__ ff_nobias,
+    const float* __restrict__ b_ff2,
+    const float* __restrict__ gamma,
+    const float* __restrict__ beta,
+    float* __restrict__ out,
+    int64_t num_rows
+) {
+    const int lane = threadIdx.x;
+    const int half = lane >> 4;
+    const int sub = lane & 15;
+    const int64_t row = ((static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y) << 1) + half;
+    if (row >= num_rows) return;
+    const unsigned mask16 = half ? 0xffff0000u : 0x0000ffffu;
+
+    const float4 fv = reinterpret_cast<const float4*>(ff_nobias + row * 64)[sub];
+    const float4 bf = reinterpret_cast<const float4*>(b_ff2)[sub];
+    const float v0 = fv.x + bf.x, v1 = fv.y + bf.y, v2 = fv.z + bf.z, v3 = fv.w + bf.w;
+    const float mean = subwarp16_reduce_sum_masked((v0 + v1) + (v2 + v3), mask16) * (1.0f / 64.0f);
+    const float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean, d3 = v3 - mean;
+    const float inv = rsqrtf(
+        subwarp16_reduce_sum_masked(fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3))), mask16) * (1.0f / 64.0f) + 1e-5f);
+    const float4 x1v = reinterpret_cast<const float4*>(x1 + row * 64)[sub];
+    const float4 gv = reinterpret_cast<const float4*>(gamma)[sub];
+    const float4 bv = reinterpret_cast<const float4*>(beta)[sub];
+    float4 ov;
+    ov.x = x1v.x + fmaf(d0 * inv, gv.x, bv.x);
+    ov.y = x1v.y + fmaf(d1 * inv, gv.y, bv.y);
+    ov.z = x1v.z + fmaf(d2 * inv, gv.z, bv.z);
+    ov.w = x1v.w + fmaf(d3 * inv, gv.w, bv.w);
+    reinterpret_cast<float4*>(out + row * 64)[sub] = ov;
 }
 
 // Fuses: attn_out += b_out -> LN(attn_out, g1, b1) -> x1 = x_dst + ln1 -> ff_in = LN(x1, g2, b2)
@@ -1345,6 +1794,74 @@ __global__ void fourier_feat_2d_kernel(
     }
 }
 
+__global__ void fourier_bias_ln_relu_transpose_2d_h64_f4_kernel(
+    const float* __restrict__ h_in,  // (D, cn, 64)
+    float* __restrict__ h_out,       // (cn, D, 64)
+    const float* __restrict__ b0,    // (D, 64)
+    const float* __restrict__ ln_w,  // (D, 64)
+    const float* __restrict__ ln_b,  // (D, 64)
+    int64_t cn,
+    int D,
+    float eps
+) {
+    const int d = static_cast<int>(blockIdx.y);
+    const int lane = threadIdx.x;
+    const int half = lane >> 4;
+    const int sub = lane & 15;
+    const int64_t n = ((static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y) << 1) + half;
+    if (n >= cn) return;
+    const unsigned mask16 = half ? 0xffff0000u : 0x0000ffffu;
+
+    const float4 xv = reinterpret_cast<const float4*>(h_in + (static_cast<int64_t>(d) * cn + n) * 64)[sub];
+    const float4 bv = reinterpret_cast<const float4*>(b0 + d * 64)[sub];
+    const float v0 = xv.x + bv.x, v1 = xv.y + bv.y, v2 = xv.z + bv.z, v3 = xv.w + bv.w;
+    const float mean = subwarp16_reduce_sum_masked((v0 + v1) + (v2 + v3), mask16) * (1.0f / 64.0f);
+    const float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean, d3 = v3 - mean;
+    const float inv = rsqrtf(
+        subwarp16_reduce_sum_masked(fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3))), mask16) * (1.0f / 64.0f) + eps);
+    const float4 lw = reinterpret_cast<const float4*>(ln_w + d * 64)[sub];
+    const float4 lb = reinterpret_cast<const float4*>(ln_b + d * 64)[sub];
+    float4 yv;
+    yv.x = fmaxf(fmaf(d0 * inv, lw.x, lb.x), 0.0f);
+    yv.y = fmaxf(fmaf(d1 * inv, lw.y, lb.y), 0.0f);
+    yv.z = fmaxf(fmaf(d2 * inv, lw.z, lb.z), 0.0f);
+    yv.w = fmaxf(fmaf(d3 * inv, lw.w, lb.w), 0.0f);
+    reinterpret_cast<float4*>(h_out + (n * D + d) * 64)[sub] = yv;
+}
+
+__global__ void fourier_mid_ln_relu_inplace_h64_f4_kernel(
+    float* __restrict__ mid,             // (cn, 64)
+    const float* __restrict__ b1_sum,    // (64,)
+    const float* __restrict__ out_ln_w,  // (64,)
+    const float* __restrict__ out_ln_b,  // (64,)
+    int64_t cn,
+    float eps
+) {
+    const int lane = threadIdx.x;
+    const int half = lane >> 4;
+    const int sub = lane & 15;
+    const int64_t n = ((static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y) << 1) + half;
+    if (n >= cn) return;
+    const unsigned mask16 = half ? 0xffff0000u : 0x0000ffffu;
+
+    float4* __restrict__ row4 = reinterpret_cast<float4*>(mid + n * 64);
+    const float4 xv = row4[sub];
+    const float4 bv = reinterpret_cast<const float4*>(b1_sum)[sub];
+    const float v0 = xv.x + bv.x, v1 = xv.y + bv.y, v2 = xv.z + bv.z, v3 = xv.w + bv.w;
+    const float mean = subwarp16_reduce_sum_masked((v0 + v1) + (v2 + v3), mask16) * (1.0f / 64.0f);
+    const float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean, d3 = v3 - mean;
+    const float inv = rsqrtf(
+        subwarp16_reduce_sum_masked(fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3))), mask16) * (1.0f / 64.0f) + eps);
+    const float4 lw = reinterpret_cast<const float4*>(out_ln_w)[sub];
+    const float4 lb = reinterpret_cast<const float4*>(out_ln_b)[sub];
+    float4 yv;
+    yv.x = fmaxf(fmaf(d0 * inv, lw.x, lb.x), 0.0f);
+    yv.y = fmaxf(fmaf(d1 * inv, lw.y, lb.y), 0.0f);
+    yv.z = fmaxf(fmaf(d2 * inv, lw.z, lb.z), 0.0f);
+    yv.w = fmaxf(fmaf(d3 * inv, lw.w, lb.w), 0.0f);
+    row4[sub] = yv;
+}
+
 // 2D grid (blockIdx.y = d, blockIdx.x = n_tile):
 // Reads h_in(D, cn, H), applies bias + LN + ReLU, writes transposed h_out(cn, D, H)
 // (100% coalesced 128-float contiguous write per warp!) so GEMM2 is ONE single GEMM.
@@ -1640,12 +2157,24 @@ torch::Tensor fourier_embed_eval_cuda(
 
         // 3. Fused bias + LN + ReLU + transpose h1(D, cn, H) -> h1_t(cn, D, H) in dead feat_ptr!
         {
+            const bool h64_ok = (H == 64) &&
+                (((reinterpret_cast<uintptr_t>(h1_ptr) | reinterpret_cast<uintptr_t>(feat_ptr) |
+                   reinterpret_cast<uintptr_t>(b0_ptr) | reinterpret_cast<uintptr_t>(lnw_ptr) |
+                   reinterpret_cast<uintptr_t>(lnb_ptr)) & 15u) == 0u);
             dim3 block(32, WARPS);
-            dim3 grid(static_cast<unsigned int>((cn + WARPS - 1) / WARPS), static_cast<unsigned int>(D));
-            fourier_bias_ln_relu_transpose_2d_kernel<<<grid, block, 0, stream>>>(
-                h1_ptr, feat_ptr, b0_ptr, lnw_ptr, lnb_ptr, cn,
-                static_cast<int>(D), static_cast<int>(H), static_cast<float>(ln_eps)
-            );
+            if (h64_ok) {
+                dim3 grid(static_cast<unsigned int>((cn + 2 * WARPS - 1) / (2 * WARPS)), static_cast<unsigned int>(D));
+                fourier_bias_ln_relu_transpose_2d_h64_f4_kernel<<<grid, block, 0, stream>>>(
+                    h1_ptr, feat_ptr, b0_ptr, lnw_ptr, lnb_ptr, cn,
+                    static_cast<int>(D), static_cast<float>(ln_eps)
+                );
+            } else {
+                dim3 grid(static_cast<unsigned int>((cn + WARPS - 1) / WARPS), static_cast<unsigned int>(D));
+                fourier_bias_ln_relu_transpose_2d_kernel<<<grid, block, 0, stream>>>(
+                    h1_ptr, feat_ptr, b0_ptr, lnw_ptr, lnb_ptr, cn,
+                    static_cast<int>(D), static_cast<int>(H), static_cast<float>(ln_eps)
+                );
+            }
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
 
@@ -1654,18 +2183,37 @@ torch::Tensor fourier_embed_eval_cuda(
 
         // 5. In-place mid += b1_sum -> out_LN -> ReLU
         {
+            const bool h64_ok = (H == 64) &&
+                (((reinterpret_cast<uintptr_t>(mid_ptr) | reinterpret_cast<uintptr_t>(b1_ptr) |
+                   reinterpret_cast<uintptr_t>(olnw_ptr) | reinterpret_cast<uintptr_t>(olnb_ptr)) & 15u) == 0u);
             dim3 block(32, WARPS);
-            dim3 grid(static_cast<unsigned int>((cn + WARPS - 1) / WARPS));
-            fourier_mid_ln_relu_inplace_kernel<<<grid, block, 0, stream>>>(
-                mid_ptr, b1_ptr, olnw_ptr, olnb_ptr, cn, static_cast<int>(H), static_cast<float>(out_ln_eps)
-            );
+            if (h64_ok) {
+                dim3 grid(static_cast<unsigned int>((cn + 2 * WARPS - 1) / (2 * WARPS)));
+                fourier_mid_ln_relu_inplace_h64_f4_kernel<<<grid, block, 0, stream>>>(
+                    mid_ptr, b1_ptr, olnw_ptr, olnb_ptr, cn, static_cast<float>(out_ln_eps)
+                );
+            } else {
+                dim3 grid(static_cast<unsigned int>((cn + WARPS - 1) / WARPS));
+                fourier_mid_ln_relu_inplace_kernel<<<grid, block, 0, stream>>>(
+                    mid_ptr, b1_ptr, olnw_ptr, olnb_ptr, cn, static_cast<int>(H), static_cast<float>(out_ln_eps)
+                );
+            }
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
 
         // 6. Final Linear: out_chunk(cn, H) = mid(cn, H) @ out_w(H, H)^T + out_b
         float* out_chunk = out_ptr + n0 * H;
-        cublas_gemm_nt(handle, cn, H, H, mid_ptr, ow_ptr, out_chunk);
-        launch_add_bias_opt_relu(out_chunk, ob_ptr, cn, static_cast<int>(H), false, stream);
+        if (can_use_gemm_nt_k64(cn, H, H, mid_ptr, ow_ptr)) {
+            dim3 gblock(32, 4);
+            dim3 ggrid(static_cast<unsigned int>(H >> 5), static_cast<unsigned int>((cn + 15) >> 4));
+            gemm_nt_k64_bias_kernel<false, false><<<ggrid, gblock, 0, stream>>>(
+                mid_ptr, ow_ptr, ob_ptr, out_chunk, nullptr, 0, 0, 0, 0, cn, static_cast<int>(H)
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else {
+            cublas_gemm_nt(handle, cn, H, H, mid_ptr, ow_ptr, out_chunk);
+            launch_add_bias_opt_relu(out_chunk, ob_ptr, cn, static_cast<int>(H), false, stream);
+        }
     }
     return out;
 }
@@ -1732,6 +2280,105 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> build_csr_cuda(
 // - 16-lane sub-warp (2 adjacent heads of same dst per warp) for head_dim <= 16:
 //   ZERO warp divergence, 128B coalesced loads, 2x occupancy & expf throughput!
 // ============================================================================
+
+// 8-lane sub-warp (4 adjacent heads of same dst per warp) for head_dim <= 8 && num_heads % 4 == 0:
+// 100% active lanes for head_dim == 8 (SMART_epoch_030: num_heads=4, head_dim=8 -> 1 warp = all 4 heads!),
+// 2x fewer dst_ptr/src_idx loads, 3-shuffle reduction, 0-ULP identical to subwarp16.
+__global__ void csr_graph_attn_subwarp8_kernel(
+    const float* __restrict__ q,
+    int64_t q_stride,
+    const float* __restrict__ kv,
+    int64_t kv_stride,
+    int64_t kv_dst_stride_delta,
+    int64_t kv_base_off,
+    const float* __restrict__ krvr,
+    int64_t krvr_stride,
+    const float* __restrict__ b_krvr,
+    const int32_t* __restrict__ dst_ptr,
+    const int32_t* __restrict__ src_idx,
+    float* __restrict__ out,
+    int64_t num_dst,
+    int num_heads,
+    int head_dim,
+    float scale
+) {
+    const int warp_in_block = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int quarter = lane >> 3;      // 0..3
+    const int sub_lane = lane & 7;      // 0..7
+    const unsigned mask8 = 0xffu << (quarter << 3);
+    const int q_heads = num_heads >> 2;
+
+    const int64_t wp_id = static_cast<int64_t>(blockIdx.x) * blockDim.y + warp_in_block;
+    const int64_t total_wps = num_dst * q_heads;
+    if (wp_id >= total_wps) return;
+
+    const int64_t dst = (q_heads == 1) ? wp_id : (wp_id / q_heads);
+    const int h_grp = (q_heads == 1) ? 0 : static_cast<int>(wp_id - dst * q_heads);
+    const int h = (h_grp << 2) + quarter;
+    const int hd = num_heads * head_dim;
+    const int h_off = h * head_dim;
+    const bool active = (sub_lane < head_dim);
+
+    const int32_t e_start = dst_ptr[dst];
+    const int32_t e_end = dst_ptr[dst + 1];
+
+    if (e_start >= e_end) {
+        if (active) {
+            out[dst * hd + h_off + sub_lane] = 0.0f;
+        }
+        return;
+    }
+
+    const float q_val = active ? q[dst * q_stride + h_off + sub_lane] : 0.0f;
+    const float* __restrict__ kv_base = kv + dst * kv_dst_stride_delta + kv_base_off + h_off;
+    float m_val = -FLT_MAX;
+    float l_val = 0.0f;
+    float acc = 0.0f;
+
+    if (krvr != nullptr) {
+        const float bk_val = (b_krvr != nullptr && active) ? b_krvr[h_off + sub_lane] : 0.0f;
+        const float bv_val = (b_krvr != nullptr && active) ? b_krvr[hd + h_off + sub_lane] : 0.0f;
+        for (int32_t e = e_start; e < e_end; ++e) {
+            const int64_t s = static_cast<int64_t>(src_idx[e]);
+            const float* __restrict__ kv_row = kv_base + s * kv_stride;
+            const float* __restrict__ r_row = krvr + static_cast<int64_t>(e) * krvr_stride + h_off;
+
+            const float k_val = active ? (kv_row[sub_lane] + r_row[sub_lane] + bk_val) : 0.0f;
+            const float prod = subwarp8_reduce_sum_masked(q_val * k_val, mask8);
+
+            const float sim = prod * scale;
+            const float new_m = fmaxf(m_val, sim);
+            const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - new_m);
+            const float p = expf(sim - new_m);
+            l_val = l_val * alpha + p;
+            const float v_val = active ? (kv_row[hd + sub_lane] + r_row[hd + sub_lane] + bv_val) : 0.0f;
+            acc = acc * alpha + p * v_val;
+            m_val = new_m;
+        }
+    } else {
+        for (int32_t e = e_start; e < e_end; ++e) {
+            const int64_t s = static_cast<int64_t>(src_idx[e]);
+            const float* __restrict__ kv_row = kv_base + s * kv_stride;
+
+            const float k_val = active ? kv_row[sub_lane] : 0.0f;
+            const float prod = subwarp8_reduce_sum_masked(q_val * k_val, mask8);
+
+            const float sim = prod * scale;
+            const float new_m = fmaxf(m_val, sim);
+            const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - new_m);
+            const float p = expf(sim - new_m);
+            l_val = l_val * alpha + p;
+            const float v_val = active ? kv_row[hd + sub_lane] : 0.0f;
+            acc = acc * alpha + p * v_val;
+            m_val = new_m;
+        }
+    }
+
+    if (active) {
+        out[dst * hd + h_off + sub_lane] = acc / (l_val + 1e-16f);
+    }
+}
 
 __global__ void csr_graph_attn_subwarp16_kernel(
     const float* __restrict__ q,
@@ -2042,14 +2689,10 @@ static void run_attn_layer_fast(
     constexpr int WARPS = 4;
 
     // 1. Pre-LayerNorm on x_dst -> ws.x_dst_n
-    {
-        dim3 block(32, WARPS);
-        dim3 grid(static_cast<unsigned int>((n_dst + WARPS - 1) / WARPS));
-        layernorm_f32_kernel<<<grid, block, 0, stream>>>(
-            x_dst_ptr, w[2].data_ptr<float>(), w[3].data_ptr<float>(), ws.x_dst_n, n_dst, static_cast<int>(hidden), 1e-5f
-        );
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
+    launch_layernorm_f32(
+        x_dst_ptr, w[2].data_ptr<float>(), w[3].data_ptr<float>(),
+        ws.x_dst_n, n_dst, static_cast<int>(hidden), 1e-5f, stream
+    );
 
     int64_t qgs_stride = 0;
     int64_t g2_off = 0;
@@ -2062,10 +2705,22 @@ static void run_attn_layer_fast(
 
     if (has_kv_pre) {
         if (kv_cache_slice_ptr != nullptr) {
-            // Fused ONE 5*HD GEMM for [q, k_new, v_new, g2, s] (eliminates separate KV GEMM!)
-            cublas_gemm_nt(handle, n_dst, 5 * hd, hidden, ws.x_dst_n, w[25].data_ptr<float>(), ws.qgs_buf);
-            launch_add_bias_opt_relu(ws.qgs_buf, w[26].data_ptr<float>(), n_dst, static_cast<int>(5 * hd), false, stream);
-            {
+            // Fused ONE 5*HD GEMM for [q, k_new, v_new, g2, s] (+ bias + direct KV cache write when K==64!)
+            const float* w25_p = w[25].data_ptr<float>();
+            const float* b26_p = w[26].data_ptr<float>();
+            if (can_use_gemm_nt_k64(n_dst, 5 * hd, hidden, ws.x_dst_n, w25_p)) {
+                dim3 gblock(32, 4);
+                dim3 ggrid(static_cast<unsigned int>((5 * hd) >> 5), static_cast<unsigned int>((n_dst + 15) >> 4));
+                gemm_nt_k64_bias_kernel<false, true><<<ggrid, gblock, 0, stream>>>(
+                    ws.x_dst_n, w25_p, b26_p, ws.qgs_buf,
+                    kv_cache_slice_ptr, kv_cache_agent_stride, kv_cache_q_off,
+                    static_cast<int>(hd), static_cast<int>(3 * hd),
+                    n_dst, static_cast<int>(5 * hd)
+                );
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+            } else {
+                cublas_gemm_nt(handle, n_dst, 5 * hd, hidden, ws.x_dst_n, w25_p, ws.qgs_buf);
+                launch_add_bias_opt_relu(ws.qgs_buf, b26_p, n_dst, static_cast<int>(5 * hd), false, stream);
                 dim3 block(64, 4);
                 dim3 grid(static_cast<unsigned int>((n_dst + 3) / 4));
                 copy_kv_to_cache_slice_kernel<<<grid, block, 0, stream>>>(
@@ -2077,8 +2732,20 @@ static void run_attn_layer_fast(
             g2_off = 3 * hd;
             s_off = 4 * hd;
         } else {
-            cublas_gemm_nt(handle, n_dst, 3 * hd, hidden, ws.x_dst_n, w[6].data_ptr<float>(), ws.qgs_buf);
-            launch_add_bias_opt_relu(ws.qgs_buf, w[7].data_ptr<float>(), n_dst, static_cast<int>(3 * hd), false, stream);
+            const float* w6_p = w[6].data_ptr<float>();
+            const float* b7_p = w[7].data_ptr<float>();
+            if (can_use_gemm_nt_k64(n_dst, 3 * hd, hidden, ws.x_dst_n, w6_p)) {
+                dim3 gblock(32, 4);
+                dim3 ggrid(static_cast<unsigned int>((3 * hd) >> 5), static_cast<unsigned int>((n_dst + 15) >> 4));
+                gemm_nt_k64_bias_kernel<false, false><<<ggrid, gblock, 0, stream>>>(
+                    ws.x_dst_n, w6_p, b7_p, ws.qgs_buf,
+                    nullptr, 0, 0, 0, 0, n_dst, static_cast<int>(3 * hd)
+                );
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+            } else {
+                cublas_gemm_nt(handle, n_dst, 3 * hd, hidden, ws.x_dst_n, w6_p, ws.qgs_buf);
+                launch_add_bias_opt_relu(ws.qgs_buf, b7_p, n_dst, static_cast<int>(3 * hd), false, stream);
+            }
             qgs_stride = 3 * hd;
             g2_off = hd;
             s_off = 2 * hd;
@@ -2088,24 +2755,57 @@ static void run_attn_layer_fast(
         eff_kv_delta = kv_dst_stride_delta;
         eff_kv_base = kv_base_off;
     } else if (is_self_attn) {
-        cublas_gemm_nt(handle, n_dst, 5 * hd, hidden, ws.x_dst_n, w[25].data_ptr<float>(), ws.qgs_buf);
-        launch_add_bias_opt_relu(ws.qgs_buf, w[26].data_ptr<float>(), n_dst, static_cast<int>(5 * hd), false, stream);
+        const float* w25_p = w[25].data_ptr<float>();
+        const float* b26_p = w[26].data_ptr<float>();
+        if (can_use_gemm_nt_k64(n_dst, 5 * hd, hidden, ws.x_dst_n, w25_p)) {
+            dim3 gblock(32, 4);
+            dim3 ggrid(static_cast<unsigned int>((5 * hd) >> 5), static_cast<unsigned int>((n_dst + 15) >> 4));
+            if (kv_cache_slice_ptr != nullptr) {
+                gemm_nt_k64_bias_kernel<false, true><<<ggrid, gblock, 0, stream>>>(
+                    ws.x_dst_n, w25_p, b26_p, ws.qgs_buf,
+                    kv_cache_slice_ptr, kv_cache_agent_stride, kv_cache_q_off,
+                    static_cast<int>(hd), static_cast<int>(3 * hd),
+                    n_dst, static_cast<int>(5 * hd)
+                );
+            } else {
+                gemm_nt_k64_bias_kernel<false, false><<<ggrid, gblock, 0, stream>>>(
+                    ws.x_dst_n, w25_p, b26_p, ws.qgs_buf,
+                    nullptr, 0, 0, 0, 0, n_dst, static_cast<int>(5 * hd)
+                );
+            }
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else {
+            cublas_gemm_nt(handle, n_dst, 5 * hd, hidden, ws.x_dst_n, w25_p, ws.qgs_buf);
+            launch_add_bias_opt_relu(ws.qgs_buf, b26_p, n_dst, static_cast<int>(5 * hd), false, stream);
+            if (kv_cache_slice_ptr != nullptr) {
+                dim3 block(64, 4);
+                dim3 grid(static_cast<unsigned int>((n_dst + 3) / 4));
+                copy_kv_to_cache_slice_kernel<<<grid, block, 0, stream>>>(
+                    ws.qgs_buf, 5 * hd, hd, kv_cache_slice_ptr, kv_cache_agent_stride, kv_cache_q_off, n_dst, static_cast<int>(2 * hd)
+                );
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+            }
+        }
         qgs_stride = 5 * hd;
         g2_off = 3 * hd;
         s_off = 4 * hd;
         kv_stride = 5 * hd;
         kv_data_ptr = ws.qgs_buf + hd;
-        if (kv_cache_slice_ptr != nullptr) {
-            dim3 block(64, 4);
-            dim3 grid(static_cast<unsigned int>((n_dst + 3) / 4));
-            copy_kv_to_cache_slice_kernel<<<grid, block, 0, stream>>>(
-                ws.qgs_buf, 5 * hd, hd, kv_cache_slice_ptr, kv_cache_agent_stride, kv_cache_q_off, n_dst, static_cast<int>(2 * hd)
+    } else {
+        const float* w6_p = w[6].data_ptr<float>();
+        const float* b7_p = w[7].data_ptr<float>();
+        if (can_use_gemm_nt_k64(n_dst, 3 * hd, hidden, ws.x_dst_n, w6_p)) {
+            dim3 gblock(32, 4);
+            dim3 ggrid(static_cast<unsigned int>((3 * hd) >> 5), static_cast<unsigned int>((n_dst + 15) >> 4));
+            gemm_nt_k64_bias_kernel<false, false><<<ggrid, gblock, 0, stream>>>(
+                ws.x_dst_n, w6_p, b7_p, ws.qgs_buf,
+                nullptr, 0, 0, 0, 0, n_dst, static_cast<int>(3 * hd)
             );
             C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else {
+            cublas_gemm_nt(handle, n_dst, 3 * hd, hidden, ws.x_dst_n, w6_p, ws.qgs_buf);
+            launch_add_bias_opt_relu(ws.qgs_buf, b7_p, n_dst, static_cast<int>(3 * hd), false, stream);
         }
-    } else {
-        cublas_gemm_nt(handle, n_dst, 3 * hd, hidden, ws.x_dst_n, w[6].data_ptr<float>(), ws.qgs_buf);
-        launch_add_bias_opt_relu(ws.qgs_buf, w[7].data_ptr<float>(), n_dst, static_cast<int>(3 * hd), false, stream);
         qgs_stride = 3 * hd;
         g2_off = hd;
         s_off = 2 * hd;
@@ -2113,12 +2813,10 @@ static void run_attn_layer_fast(
         auto tmp_src_n = torch::empty({n_src, hidden}, w[0].options());
         tmp_kv_src = torch::empty({n_src, 2 * hd}, w[0].options());
         if (n_src > 0) {
-            dim3 block(32, WARPS);
-            dim3 grid(static_cast<unsigned int>((n_src + WARPS - 1) / WARPS));
-            layernorm_f32_kernel<<<grid, block, 0, stream>>>(
-                x_src_ptr, w[0].data_ptr<float>(), w[1].data_ptr<float>(), tmp_src_n.data_ptr<float>(), n_src, static_cast<int>(hidden), 1e-5f
+            launch_layernorm_f32(
+                x_src_ptr, w[0].data_ptr<float>(), w[1].data_ptr<float>(),
+                tmp_src_n.data_ptr<float>(), n_src, static_cast<int>(hidden), 1e-5f, stream
             );
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
             cublas_gemm_nt(handle, n_src, 2 * hd, hidden, tmp_src_n.data_ptr<float>(), w[8].data_ptr<float>(), tmp_kv_src.data_ptr<float>());
             launch_add_bias_opt_relu(tmp_kv_src.data_ptr<float>(), w[9].data_ptr<float>(), n_src, static_cast<int>(2 * hd), false, stream);
         }
@@ -2133,19 +2831,39 @@ static void run_attn_layer_fast(
         const float* krvr_ptr = nullptr;
         const float* b_krvr_ptr = nullptr;
         if (has_pos_emb && r_sorted_ptr != nullptr) {
-            dim3 block(32, WARPS);
-            dim3 grid(static_cast<unsigned int>((num_edges + WARPS - 1) / WARPS));
-            layernorm_f32_kernel<<<grid, block, 0, stream>>>(
-                r_sorted_ptr, w[4].data_ptr<float>(), w[5].data_ptr<float>(), ws.r_n, num_edges, static_cast<int>(hidden), 1e-5f
+            launch_layernorm_f32(
+                r_sorted_ptr, w[4].data_ptr<float>(), w[5].data_ptr<float>(),
+                ws.r_n, num_edges, static_cast<int>(hidden), 1e-5f, stream
             );
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-            cublas_gemm_nt(handle, num_edges, 2 * hd, hidden, ws.r_n, w[10].data_ptr<float>(), ws.krvr);
+            const float* w10_p = w[10].data_ptr<float>();
+            if (can_use_gemm_nt_k64(num_edges, 2 * hd, hidden, ws.r_n, w10_p)) {
+                dim3 gblock(32, 4);
+                dim3 ggrid(static_cast<unsigned int>((2 * hd) >> 5), static_cast<unsigned int>((num_edges + 15) >> 4));
+                gemm_nt_k64_bias_kernel<false, false><<<ggrid, gblock, 0, stream>>>(
+                    ws.r_n, w10_p, nullptr, ws.krvr, nullptr, 0, 0, 0, 0, num_edges, static_cast<int>(2 * hd)
+                );
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+            } else {
+                cublas_gemm_nt(handle, num_edges, 2 * hd, hidden, ws.r_n, w10_p, ws.krvr);
+            }
             krvr_ptr = ws.krvr;
             b_krvr_ptr = (w[11].numel() > 0) ? w[11].data_ptr<float>() : nullptr;
         }
         TORCH_CHECK(head_dim <= 32, "csr_graph_attn_warp_kernel requires head_dim <= 32");
         TORCH_CHECK(kv_data_ptr != nullptr, "csr_graph_attn_warp_kernel requires non-null KV buffer when num_edges > 0");
-        if (head_dim <= 16 && (num_heads & 1) == 0) {
+        if (head_dim <= 8 && (num_heads & 3) == 0) {
+            const int64_t total_wps = n_dst * (num_heads >> 2);
+            constexpr int ATTN_WARPS = 8;
+            dim3 block(32, ATTN_WARPS);
+            dim3 grid(static_cast<unsigned int>((total_wps + ATTN_WARPS - 1) / ATTN_WARPS));
+            csr_graph_attn_subwarp8_kernel<<<grid, block, 0, stream>>>(
+                ws.qgs_buf, qgs_stride,
+                kv_data_ptr, kv_stride, eff_kv_delta, eff_kv_base,
+                krvr_ptr, 2 * hd, b_krvr_ptr,
+                dst_ptr, src_sorted, ws.agg,
+                n_dst, static_cast<int>(num_heads), static_cast<int>(head_dim), static_cast<float>(scale)
+            );
+        } else if (head_dim <= 16 && (num_heads & 1) == 0) {
             const int64_t total_wps = n_dst * (num_heads >> 1);
             constexpr int ATTN_WARPS = 8;
             dim3 block(32, ATTN_WARPS);
@@ -2173,54 +2891,116 @@ static void run_attn_layer_fast(
     }
 
     // 3. Gate projection + fused sigmoid blend + out projection
-    cublas_gemm_nt(handle, n_dst, hd, hd, ws.agg, w[12].data_ptr<float>(), ws.g1);
     {
-        dim3 block(64, 4);
-        dim3 grid(static_cast<unsigned int>((n_dst + 3) / 4));
-        gate_blend_strided_kernel<<<grid, block, 0, stream>>>(
-            ws.agg, ws.g1, ws.qgs_buf, qgs_stride, g2_off, s_off, ws.gated, n_dst, static_cast<int>(hd)
-        );
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        const float* w12_p = w[12].data_ptr<float>();
+        const float* w13_p = w[13].data_ptr<float>();
+        const bool can_fuse_gate_out =
+            (hd == 32) && (hidden == 64) && (n_dst <= 4096) &&
+            (((reinterpret_cast<uintptr_t>(ws.agg) | reinterpret_cast<uintptr_t>(w12_p) |
+               reinterpret_cast<uintptr_t>(w13_p)) & 15u) == 0u);
+        if (can_fuse_gate_out) {
+            dim3 gblock(32, 4);
+            dim3 ggrid(static_cast<unsigned int>((n_dst + 15) >> 4));
+            fused_gate_blend_out_hd32_h64_kernel<<<ggrid, gblock, 0, stream>>>(
+                ws.agg, w12_p, ws.qgs_buf, qgs_stride, g2_off, s_off, w13_p, ws.attn_out, n_dst
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else {
+            cublas_gemm_nt(handle, n_dst, hd, hd, ws.agg, w12_p, ws.g1);
+            {
+                const int tx = (hd <= 32) ? 32 : 64;
+                const int ty = 256 / tx;
+                dim3 block(tx, ty);
+                dim3 grid(static_cast<unsigned int>((n_dst + ty - 1) / ty));
+                gate_blend_strided_kernel<<<grid, block, 0, stream>>>(
+                    ws.agg, ws.g1, ws.qgs_buf, qgs_stride, g2_off, s_off, ws.gated, n_dst, static_cast<int>(hd)
+                );
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+            }
+            cublas_gemm_nt(handle, n_dst, hidden, hd, ws.gated, w13_p, ws.attn_out);
+        }
     }
-    cublas_gemm_nt(handle, n_dst, hidden, hd, ws.gated, w[13].data_ptr<float>(), ws.attn_out);
 
     // 4. Fused (attn_out + b_out) -> attn_postnorm -> + x_dst -> x1 -> ff_prenorm -> ff_in
     {
+        const float* b14 = w[14].data_ptr<float>();
+        const float* g15 = w[15].data_ptr<float>();
+        const float* b16 = w[16].data_ptr<float>();
+        const float* g17 = w[17].data_ptr<float>();
+        const float* b18 = w[18].data_ptr<float>();
+        const bool h64_ok = (hidden == 64) &&
+            (((reinterpret_cast<uintptr_t>(x_dst_ptr) | reinterpret_cast<uintptr_t>(ws.attn_out) |
+               reinterpret_cast<uintptr_t>(b14) | reinterpret_cast<uintptr_t>(g15) |
+               reinterpret_cast<uintptr_t>(b16) | reinterpret_cast<uintptr_t>(g17) |
+               reinterpret_cast<uintptr_t>(b18) | reinterpret_cast<uintptr_t>(ws.x1) |
+               reinterpret_cast<uintptr_t>(ws.ff_in)) & 15u) == 0u);
         dim3 block(32, WARPS);
-        dim3 grid(static_cast<unsigned int>((n_dst + WARPS - 1) / WARPS));
-        fused_res_bias_ln_ln_kernel<<<grid, block, 0, stream>>>(
-            x_dst_ptr,
-            ws.attn_out,
-            w[14].data_ptr<float>(),
-            w[15].data_ptr<float>(),
-            w[16].data_ptr<float>(),
-            w[17].data_ptr<float>(),
-            w[18].data_ptr<float>(),
-            ws.x1,
-            ws.ff_in,
-            n_dst,
-            static_cast<int>(hidden)
-        );
+        if (h64_ok) {
+            dim3 grid(static_cast<unsigned int>((n_dst + 2 * WARPS - 1) / (2 * WARPS)));
+            fused_res_bias_ln_ln_h64_f4_kernel<<<grid, block, 0, stream>>>(
+                x_dst_ptr, ws.attn_out, b14, g15, b16, g17, b18, ws.x1, ws.ff_in, n_dst
+            );
+        } else {
+            dim3 grid(static_cast<unsigned int>((n_dst + WARPS - 1) / WARPS));
+            fused_res_bias_ln_ln_kernel<<<grid, block, 0, stream>>>(
+                x_dst_ptr, ws.attn_out, b14, g15, b16, g17, b18, ws.x1, ws.ff_in, n_dst, static_cast<int>(hidden)
+            );
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 
     // 5. FFN: ff1 + bias + ReLU -> ff2 -> fused (+ b_ff2 -> ff_postnorm -> + x1 -> out_ptr)
-    cublas_gemm_nt(handle, n_dst, ff_dim, hidden, ws.ff_in, w[19].data_ptr<float>(), ws.ff_mid);
-    launch_add_bias_opt_relu(ws.ff_mid, w[20].data_ptr<float>(), n_dst, static_cast<int>(ff_dim), true, stream);
-    cublas_gemm_nt(handle, n_dst, hidden, ff_dim, ws.ff_mid, w[21].data_ptr<float>(), ws.ff_out);
     {
+        const float* w19_p = w[19].data_ptr<float>();
+        const float* b20_p = w[20].data_ptr<float>();
+        if (can_use_gemm_nt_k64(n_dst, ff_dim, hidden, ws.ff_in, w19_p)) {
+            dim3 gblock(32, 4);
+            dim3 ggrid(static_cast<unsigned int>(ff_dim >> 5), static_cast<unsigned int>((n_dst + 15) >> 4));
+            gemm_nt_k64_bias_kernel<true, false><<<ggrid, gblock, 0, stream>>>(
+                ws.ff_in, w19_p, b20_p, ws.ff_mid,
+                nullptr, 0, 0, 0, 0, n_dst, static_cast<int>(ff_dim)
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else {
+            cublas_gemm_nt(handle, n_dst, ff_dim, hidden, ws.ff_in, w19_p, ws.ff_mid);
+            launch_add_bias_opt_relu(ws.ff_mid, b20_p, n_dst, static_cast<int>(ff_dim), true, stream);
+        }
+    }
+    {
+        const float* w21_p = w[21].data_ptr<float>();
+        const bool can_ff2 = (ff_dim == 256) && (hidden > 0) && ((hidden & 31) == 0) && (n_dst <= 4096) &&
+            (((reinterpret_cast<uintptr_t>(ws.ff_mid) | reinterpret_cast<uintptr_t>(w21_p)) & 15u) == 0u);
+        if (can_ff2) {
+            dim3 gblock(32, 4);
+            dim3 ggrid(static_cast<unsigned int>(hidden >> 5), static_cast<unsigned int>((n_dst + 15) >> 4));
+            gemm_nt_k256_kernel<<<ggrid, gblock, 0, stream>>>(
+                ws.ff_mid, w21_p, ws.ff_out, n_dst, static_cast<int>(hidden)
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else {
+            cublas_gemm_nt(handle, n_dst, hidden, ff_dim, ws.ff_mid, w21_p, ws.ff_out);
+        }
+    }
+    {
+        const float* b22 = w[22].data_ptr<float>();
+        const float* g23 = w[23].data_ptr<float>();
+        const float* b24 = w[24].data_ptr<float>();
+        const bool h64_ok = (hidden == 64) &&
+            (((reinterpret_cast<uintptr_t>(ws.x1) | reinterpret_cast<uintptr_t>(ws.ff_out) |
+               reinterpret_cast<uintptr_t>(b22) | reinterpret_cast<uintptr_t>(g23) |
+               reinterpret_cast<uintptr_t>(b24) | reinterpret_cast<uintptr_t>(out_ptr)) & 15u) == 0u);
         dim3 block(32, WARPS);
-        dim3 grid(static_cast<unsigned int>((n_dst + WARPS - 1) / WARPS));
-        fused_res_bias_ln_kernel<<<grid, block, 0, stream>>>(
-            ws.x1,
-            ws.ff_out,
-            w[22].data_ptr<float>(),
-            w[23].data_ptr<float>(),
-            w[24].data_ptr<float>(),
-            out_ptr,
-            n_dst,
-            static_cast<int>(hidden)
-        );
+        if (h64_ok) {
+            dim3 grid(static_cast<unsigned int>((n_dst + 2 * WARPS - 1) / (2 * WARPS)));
+            fused_res_bias_ln_h64_f4_kernel<<<grid, block, 0, stream>>>(
+                ws.x1, ws.ff_out, b22, g23, b24, out_ptr, n_dst
+            );
+        } else {
+            dim3 grid(static_cast<unsigned int>((n_dst + WARPS - 1) / WARPS));
+            fused_res_bias_ln_kernel<<<grid, block, 0, stream>>>(
+                ws.x1, ws.ff_out, b22, g23, b24, out_ptr, n_dst, static_cast<int>(hidden)
+            );
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }
@@ -2618,6 +3398,158 @@ torch::Tensor smart_decoder_full_eval(
     return final_out;
 }
 
+// ============================================================================
+// 6. Fused Autoregressive Step Post-Processing Kernel
+// Collapses ~25 tiny PyTorch launches per step (codebook gather, rotate+translate,
+// 4-corner mean, atan2 heading, pred_traj/pred_head/pos_a/head_a/head_vector_a
+// updates, and next-step motion feature computation) into ONE single CUDA kernel!
+// Uses exact non-FMA __fmul_rn/__fadd_rn/__fsub_rn matching PyTorch ops.
+// ============================================================================
+__global__ void smart_step_postprocess_kernel(
+    const float* __restrict__ traj_all_buf,   // (3, V, shift+1, 4, 2)
+    const int64_t* __restrict__ agent_types,  // (N,)
+    const int64_t* __restrict__ next_tok_idx, // (N,)
+    float* __restrict__ pos_a,                // (N, T, 2)
+    float* __restrict__ head_a,               // (N, T)
+    float* __restrict__ head_vector_a,        // (N, T, 2)
+    float* __restrict__ pred_traj,            // (N, num_future, 2)
+    float* __restrict__ pred_head,            // (N, num_future)
+    int64_t* __restrict__ next_tok_out,       // (N, num_recurrent)
+    float* __restrict__ feat_nxt_in,          // (N, 2)
+    int64_t N,
+    int64_t V,
+    int64_t T,
+    int64_t num_future,
+    int64_t num_recurrent,
+    int64_t q,
+    int64_t nxt,
+    int64_t t_step,
+    int shift,
+    bool compute_next_feat
+) {
+    const int64_t a = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (a >= N) return;
+
+    const int64_t atype = agent_types[a];
+    const int64_t tidx = next_tok_idx[a];
+    next_tok_out[a * num_recurrent + t_step] = tidx;
+
+    const float ox = pos_a[(a * T + q) * 2 + 0];
+    const float oy = pos_a[(a * T + q) * 2 + 1];
+    const float cos_t = head_vector_a[(a * T + q) * 2 + 0];
+    const float sin_t = head_vector_a[(a * T + q) * 2 + 1];
+
+    const float* __restrict__ tok_base =
+        traj_all_buf + (atype * V + tidx) * static_cast<int64_t>(shift + 1) * 8;
+
+    float last_mx = 0.0f;
+    float last_my = 0.0f;
+    float last_head = 0.0f;
+
+    for (int s = 1; s <= shift; ++s) {
+        const float* __restrict__ seg = tok_base + static_cast<int64_t>(s) * 8;
+        float sum_x = 0.0f;
+        float sum_y = 0.0f;
+        float wx0 = 0.0f, wy0 = 0.0f, wx3 = 0.0f, wy3 = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float tx = seg[c * 2 + 0];
+            const float ty = seg[c * 2 + 1];
+            const float wx = __fadd_rn(__fsub_rn(__fmul_rn(tx, cos_t), __fmul_rn(ty, sin_t)), ox);
+            const float wy = __fadd_rn(__fadd_rn(__fmul_rn(tx, sin_t), __fmul_rn(ty, cos_t)), oy);
+            sum_x = __fadd_rn(sum_x, wx);
+            sum_y = __fadd_rn(sum_y, wy);
+            if (c == 0) { wx0 = wx; wy0 = wy; }
+            if (c == 3) { wx3 = wx; wy3 = wy; }
+        }
+        const float mx = sum_x * 0.25f;
+        const float my = sum_y * 0.25f;
+        const float hd = atan2f(__fsub_rn(wy0, wy3), __fsub_rn(wx0, wx3));
+        const int64_t out_t = t_step * shift + (s - 1);
+        pred_traj[(a * num_future + out_t) * 2 + 0] = mx;
+        pred_traj[(a * num_future + out_t) * 2 + 1] = my;
+        pred_head[a * num_future + out_t] = hd;
+        if (s == shift) {
+            last_mx = mx;
+            last_my = my;
+            last_head = hd;
+        }
+    }
+
+    pos_a[(a * T + nxt) * 2 + 0] = last_mx;
+    pos_a[(a * T + nxt) * 2 + 1] = last_my;
+    head_a[a * T + nxt] = last_head;
+
+    if (compute_next_feat) {
+        const float hvx = cosf(last_head);
+        const float hvy = sinf(last_head);
+        head_vector_a[(a * T + nxt) * 2 + 0] = hvx;
+        head_vector_a[(a * T + nxt) * 2 + 1] = hvy;
+        const float dx = __fsub_rn(last_mx, ox);
+        const float dy = __fsub_rn(last_my, oy);
+        const float dist = sqrtf(__fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy)));
+        const float cross = __fsub_rn(__fmul_rn(hvx, dy), __fmul_rn(hvy, dx));
+        const float dot = __fadd_rn(__fadd_rn(0.0f, __fmul_rn(hvx, dx)), __fmul_rn(hvy, dy));
+        feat_nxt_in[a * 2 + 0] = dist;
+        feat_nxt_in[a * 2 + 1] = atan2f(cross, dot);
+    }
+}
+
+void smart_step_postprocess_cuda(
+    torch::Tensor traj_all_buf,
+    torch::Tensor agent_types,
+    torch::Tensor next_token_idx,
+    torch::Tensor pos_a,
+    torch::Tensor head_a,
+    torch::Tensor head_vector_a,
+    torch::Tensor pred_traj,
+    torch::Tensor pred_head,
+    torch::Tensor next_token_out,
+    torch::Tensor feat_nxt_in,
+    int64_t q,
+    int64_t nxt,
+    int64_t t_step,
+    int64_t shift,
+    bool compute_next_feat
+) {
+    TORCH_CHECK(pos_a.is_cuda() && traj_all_buf.is_cuda(), "smart_step_postprocess_cuda requires CUDA tensors");
+    TORCH_CHECK(pos_a.is_contiguous() && head_a.is_contiguous() && head_vector_a.is_contiguous() &&
+                pred_traj.is_contiguous() && pred_head.is_contiguous() && next_token_out.is_contiguous() &&
+                feat_nxt_in.is_contiguous(), "smart_step_postprocess_cuda outputs must be contiguous");
+    TORCH_CHECK(pos_a.dim() == 3 && pos_a.size(2) == 2, "pos_a must be (N, T, 2)");
+    c10::cuda::CUDAGuard device_guard(pos_a.device());
+
+    const int64_t N = pos_a.size(0);
+    if (N == 0) return;
+
+    auto tb = ensure_f32_contig(traj_all_buf);
+    auto at = ensure_i64_contig(agent_types);
+    auto nt = ensure_i64_contig(next_token_idx);
+
+    const int64_t V = tb.size(1);
+    const int64_t T = pos_a.size(1);
+    const int64_t num_future = pred_traj.size(1);
+    const int64_t num_recurrent = next_token_out.size(1);
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((N + threads - 1) / threads);
+    smart_step_postprocess_kernel<<<blocks, threads, 0, stream>>>(
+        tb.data_ptr<float>(),
+        at.data_ptr<int64_t>(),
+        nt.data_ptr<int64_t>(),
+        pos_a.data_ptr<float>(),
+        head_a.data_ptr<float>(),
+        head_vector_a.data_ptr<float>(),
+        pred_traj.data_ptr<float>(),
+        pred_head.data_ptr<float>(),
+        next_token_out.data_ptr<int64_t>(),
+        feat_nxt_in.data_ptr<float>(),
+        N, V, T, num_future, num_recurrent, q, nxt, t_step, static_cast<int>(shift), compute_next_feat
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 TORCH_LIBRARY_IMPL(pufferlib, CUDA, m) {
     m.impl("radius_2d_cuda", &radius_2d_cuda);
     m.impl("radius_2d_csr_rel_feat_cuda", &radius_2d_csr_rel_feat_cuda);
@@ -2628,6 +3560,7 @@ TORCH_LIBRARY_IMPL(pufferlib, CUDA, m) {
     m.impl("smart_attn_layer_eval", &smart_attn_layer_eval);
     m.impl("smart_decoder_step_eval", &smart_decoder_step_eval);
     m.impl("smart_decoder_full_eval", &smart_decoder_full_eval);
+    m.impl("smart_step_postprocess_cuda", &smart_step_postprocess_cuda);
 }
 
 }  // namespace pufferlib

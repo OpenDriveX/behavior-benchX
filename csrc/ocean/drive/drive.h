@@ -40,8 +40,10 @@
 #include <immintrin.h>
 #if defined(__GNUC__) && !defined(__clang__)
 #define BBX_DRIVE_TARGET_AVX2 __attribute__((target("avx2"), optimize("fp-contract=off")))
+#define BBX_DRIVE_TARGET_AVX512 __attribute__((target("avx512f"), optimize("fp-contract=off")))
 #else
 #define BBX_DRIVE_TARGET_AVX2 __attribute__((target("avx2")))
+#define BBX_DRIVE_TARGET_AVX512 __attribute__((target("avx512f")))
 #endif
 #endif
 
@@ -51,6 +53,20 @@ static inline int bbx_drive_has_avx2(void) {
     int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
     if (__builtin_expect(v < 0, 0)) {
         v = __builtin_cpu_supports("avx2") ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+#else
+    return 0;
+#endif
+}
+
+static inline int bbx_drive_has_avx512(void) {
+#if BBX_HAVE_X86_SIMD
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        v = __builtin_cpu_supports("avx512f") ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -1704,6 +1720,41 @@ typedef struct PackedCollSoA {
 } PackedCollSoA;
 
 #if BBX_HAVE_X86_SIMD
+BBX_DRIVE_TARGET_AVX512 static int bbx_drive_coll_check_soa_avx512(
+    const PackedCollSoA *soa, int agent_idx,
+    float ax, float ay, float hl1, float hw1, float c1, float s1, float r1) {
+    const int n = soa->count;
+    const __m512 vax = _mm512_set1_ps(ax);
+    const __m512 vay = _mm512_set1_ps(ay);
+    const __m512 vr1 = _mm512_set1_ps(r1);
+    const __m512 veps = _mm512_set1_ps(1e-3f);
+    const __m512 v225 = _mm512_set1_ps(225.0f);
+    for (int i = 0; i < n; i += 16) {
+        int rem = n - i;
+        __mmask16 kload = (rem >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
+        __m512 vdx = _mm512_sub_ps(_mm512_maskz_loadu_ps(kload, soa->x + i), vax);
+        __m512 vdy = _mm512_sub_ps(_mm512_maskz_loadu_ps(kload, soa->y + i), vay);
+        __m512 vr = _mm512_maskz_loadu_ps(kload, soa->r + i);
+        __m512 vmr = _mm512_add_ps(_mm512_add_ps(vr1, vr), veps);
+        __m512 vmr2 = _mm512_min_ps(v225, _mm512_mul_ps(vmr, vmr));
+        __m512 vd2 = _mm512_add_ps(_mm512_mul_ps(vdx, vdx), _mm512_mul_ps(vdy, vdy));
+        uint32_t m = (uint32_t)_mm512_mask_cmp_ps_mask(kload, vd2, vmr2, _CMP_LE_OQ);
+        while (m) {
+            int bit = __builtin_ctz(m);
+            m &= m - 1u;
+            int k = i + bit;
+            int idx = soa->idx[k];
+            if (idx == agent_idx) continue;
+            if (obb_overlap_cs(ax, ay, hl1, hw1, c1, s1,
+                               soa->x[k], soa->y[k], soa->hl[k], soa->hw[k],
+                               soa->hx[k], soa->hy[k])) {
+                return idx;
+            }
+        }
+    }
+    return -1;
+}
+
 BBX_DRIVE_TARGET_AVX2 static int bbx_drive_coll_check_soa_avx2(
     const PackedCollSoA *soa, int agent_idx,
     float ax, float ay, float hl1, float hw1, float c1, float s1, float r1) {
@@ -1754,6 +1805,9 @@ static inline int collision_check_soa(const PackedCollSoA *soa, Drive *env, int 
     float r1 = sqrtf(hl1 * hl1 + hw1 * hw1);
     int n = soa->count;
 #if BBX_HAVE_X86_SIMD
+    if (bbx_drive_has_avx512() && n >= 16) {
+        return bbx_drive_coll_check_soa_avx512(soa, agent_idx, ax, ay, hl1, hw1, c1, s1, r1);
+    }
     if (bbx_drive_has_avx2() && n >= 8) {
         return bbx_drive_coll_check_soa_avx2(soa, agent_idx, ax, ay, hl1, hw1, c1, s1, r1);
     }
@@ -1819,6 +1873,36 @@ static inline float _aabb_dist_sq_safe(float ax, float ay, float minx, float max
 }
 
 #if BBX_HAVE_X86_SIMD
+BBX_DRIVE_TARGET_AVX512 static uint32_t bbx_drive_aabb_mask_avx512(
+    float ax, float ay,
+    const float *minx, const float *maxx, const float *miny, const float *maxy,
+    int start_idx, int end_idx, float min_dist_sq) {
+    __m512 vax = _mm512_set1_ps(ax);
+    __m512 vay = _mm512_set1_ps(ay);
+    __m512 vzero = _mm512_setzero_ps();
+    __m512 veps = _mm512_set1_ps(1e-4f);
+    __m512 vlim = _mm512_set1_ps(min_dist_sq);
+    uint32_t mask = 0u;
+    int i = start_idx;
+    while (i < end_idx) {
+        int rem = end_idx - i;
+        __mmask16 kload = (rem >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
+        __m512 vx0 = _mm512_maskz_loadu_ps(kload, minx + i);
+        __m512 vx1 = _mm512_maskz_loadu_ps(kload, maxx + i);
+        __m512 vy0 = _mm512_maskz_loadu_ps(kload, miny + i);
+        __m512 vy1 = _mm512_maskz_loadu_ps(kload, maxy + i);
+        __m512 dx = _mm512_max_ps(vzero, _mm512_max_ps(_mm512_sub_ps(vx0, vax), _mm512_sub_ps(vax, vx1)));
+        __m512 dy = _mm512_max_ps(vzero, _mm512_max_ps(_mm512_sub_ps(vy0, vay), _mm512_sub_ps(vay, vy1)));
+        dx = _mm512_max_ps(vzero, _mm512_sub_ps(dx, veps));
+        dy = _mm512_max_ps(vzero, _mm512_sub_ps(dy, veps));
+        __m512 d2 = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
+        uint32_t m = (uint32_t)_mm512_mask_cmp_ps_mask(kload, d2, vlim, _CMP_LE_OQ);
+        mask |= (m << (i - start_idx));
+        i += 16;
+    }
+    return mask;
+}
+
 BBX_DRIVE_TARGET_AVX2 static uint32_t bbx_drive_aabb_mask_avx2(
     float ax, float ay,
     const float *minx, const float *maxx, const float *miny, const float *maxy,
@@ -2314,7 +2398,11 @@ static void compute_agent_metrics_ex(
                     if (n_inner < n_cells) {
                         uint32_t outer_mask = 0u;
 #if BBX_HAVE_X86_SIMD
-                        if (bbx_drive_has_avx2()) {
+                        if (bbx_drive_has_avx512() && (n_cells - n_inner) >= 9) {
+                            outer_mask = bbx_drive_aabb_mask_avx512(
+                                ax, ay, ld->minx, ld->maxx, ld->miny, ld->maxy,
+                                n_inner, n_cells, min_dist_sq);
+                        } else if (bbx_drive_has_avx2()) {
                             outer_mask = bbx_drive_aabb_mask_avx2(
                                 ax, ay, ld->minx, ld->maxx, ld->miny, ld->maxy,
                                 n_inner, n_cells, min_dist_sq);
@@ -6297,6 +6385,50 @@ typedef struct PackedIdmSoA {
 } PackedIdmSoA;
 
 #if BBX_HAVE_X86_SIMD
+BBX_DRIVE_TARGET_AVX512 static int bbx_drive_idm_filter_soa_avx512(
+    const PackedIdmSoA *soa,
+    int agent_idx,
+    float r1,
+    float rmin_x, float rmax_x, float rmin_y, float rmax_y,
+    int *out_slots, float *out_mr, float *out_mr2) {
+    const int n = soa->count;
+    const __m512 vr1 = _mm512_set1_ps(r1);
+    const __m512 veps = _mm512_set1_ps(1e-3f);
+    const __m512 v20 = _mm512_set1_ps(20.0f);
+    const __m512 vxmin = _mm512_set1_ps(rmin_x);
+    const __m512 vxmax = _mm512_set1_ps(rmax_x);
+    const __m512 vymin = _mm512_set1_ps(rmin_y);
+    const __m512 vymax = _mm512_set1_ps(rmax_y);
+    int n_out = 0;
+    for (int i = 0; i < n; i += 16) {
+        int rem = n - i;
+        __mmask16 kload = (rem >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
+        __m512 vx = _mm512_maskz_loadu_ps(kload, soa->x + i);
+        __m512 vy = _mm512_maskz_loadu_ps(kload, soa->y + i);
+        __m512 vr = _mm512_maskz_loadu_ps(kload, soa->r + i);
+        __m512 vmr = _mm512_min_ps(v20, _mm512_add_ps(_mm512_add_ps(vr1, vr), veps));
+        __mmask16 m0 = _mm512_mask_cmp_ps_mask(kload, vx, _mm512_sub_ps(vxmin, vmr), _CMP_GE_OQ);
+        __mmask16 m1 = _mm512_mask_cmp_ps_mask(m0, vx, _mm512_add_ps(vxmax, vmr), _CMP_LE_OQ);
+        __mmask16 m2 = _mm512_mask_cmp_ps_mask(m1, vy, _mm512_sub_ps(vymin, vmr), _CMP_GE_OQ);
+        uint32_t m = (uint32_t)_mm512_mask_cmp_ps_mask(m2, vy, _mm512_add_ps(vymax, vmr), _CMP_LE_OQ);
+        while (m) {
+            int bit = __builtin_ctz(m);
+            m &= m - 1u;
+            int slot = i + bit;
+            if (soa->ent_idx[slot] == agent_idx) continue;
+            float mr = r1 + soa->r[slot] + 1e-3f;
+            if (mr > 20.0f) mr = 20.0f;
+            float mr2 = mr * mr;
+            if (mr2 > 400.0f) mr2 = 400.0f;
+            out_slots[n_out] = slot;
+            out_mr[n_out] = mr;
+            out_mr2[n_out] = mr2;
+            n_out++;
+        }
+    }
+    return n_out;
+}
+
 BBX_DRIVE_TARGET_AVX2 static int bbx_drive_idm_filter_soa_avx2(
     const PackedIdmSoA *soa,
     int agent_idx,
@@ -6417,9 +6549,15 @@ static float find_lead_on_route_soa(Drive* env, int agent_idx,
     float near_mr2[MAX_AGENTS];
     int n_nearby = 0;
     const int use_avx2 = bbx_drive_has_avx2();
+    const int use_avx512 = bbx_drive_has_avx512();
     (void)use_avx2;
+    (void)use_avx512;
 #if BBX_HAVE_X86_SIMD
-    if (use_avx2 && soa->count >= 8) {
+    if (use_avx512 && soa->count >= 16) {
+        n_nearby = bbx_drive_idm_filter_soa_avx512(
+            soa, agent_idx, r1, rmin_x, rmax_x, rmin_y, rmax_y,
+            near_slots, near_mr, near_mr2);
+    } else if (use_avx2 && soa->count >= 8) {
         n_nearby = bbx_drive_idm_filter_soa_avx2(
             soa, agent_idx, r1, rmin_x, rmax_x, rmin_y, rmax_y,
             near_slots, near_mr, near_mr2);

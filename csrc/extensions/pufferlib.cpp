@@ -618,13 +618,31 @@ static inline float bbx_f32_up(double v) {
 
 static std::shared_ptr<const MapKdTree> get_map_kd_by_handle(int64_t handle, int64_t K) {
     if (handle <= 0) return nullptr;
-    std::lock_guard<std::mutex> lk(g_map_kd_mutex);
-    for (const auto& entry : g_map_kd_cache) {
-        if (entry->handle == handle && entry->K == K) {
-            return entry;
+    struct TlEntry {
+        int64_t handle = 0;
+        std::shared_ptr<const MapKdTree> tree;
+    };
+    thread_local TlEntry tl_cache[4];
+    thread_local int tl_next = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (tl_cache[i].handle == handle && tl_cache[i].tree) {
+            return (tl_cache[i].tree->K == K) ? tl_cache[i].tree : nullptr;
         }
     }
-    return nullptr;
+    std::shared_ptr<const MapKdTree> found;
+    {
+        std::lock_guard<std::mutex> lk(g_map_kd_mutex);
+        for (const auto& entry : g_map_kd_cache) {
+            if (entry->handle == handle) {
+                found = entry;
+                break;
+            }
+        }
+    }
+    if (!found) return nullptr;
+    tl_cache[tl_next] = {handle, found};
+    tl_next = (tl_next + 1) & 3;
+    return (found->K == K) ? found : nullptr;
 }
 
 static std::shared_ptr<const MapKdTree> get_or_build_map_kd(
@@ -1927,13 +1945,34 @@ static int64_t g_motion_kd_next_handle = 1;
 
 static std::shared_ptr<const MotionKdTree> get_motion_kd_by_handle(int64_t handle, int64_t K) {
     if (handle <= 0) return nullptr;
-    std::lock_guard<std::mutex> lk(g_motion_kd_mutex);
-    for (const auto& entry : g_motion_kd_cache) {
-        if (entry->handle == handle && (K < 0 || entry->K == K)) {
-            return entry;
+    struct TlEntry {
+        int64_t handle = 0;
+        std::shared_ptr<const MotionKdTree> tree;
+    };
+    thread_local TlEntry tl_cache[4];
+    thread_local int tl_next = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (tl_cache[i].handle == handle && tl_cache[i].tree) {
+            if (K < 0 || tl_cache[i].tree->K == K) {
+                return tl_cache[i].tree;
+            }
+            return nullptr;
         }
     }
-    return nullptr;
+    std::shared_ptr<const MotionKdTree> found;
+    {
+        std::lock_guard<std::mutex> lk(g_motion_kd_mutex);
+        for (const auto& entry : g_motion_kd_cache) {
+            if (entry->handle == handle) {
+                found = entry;
+                break;
+            }
+        }
+    }
+    if (!found) return nullptr;
+    tl_cache[tl_next] = {handle, found};
+    tl_next = (tl_next + 1) & 3;
+    return (K < 0 || found->K == K) ? found : nullptr;
 }
 
 static std::shared_ptr<const MotionKdTree> get_or_build_motion_kd(
@@ -2024,9 +2063,8 @@ static std::shared_ptr<const MotionKdTree> get_or_build_motion_kd(
     tree->max_W_sq = max_W_sq;
 
     // Precompute best token for canonical stationary vehicle box (4.8 x 2.0 centered at origin)
-    // to seed step_idx == 0 KD-tree queries and immediately prune >95% of nodes.
-    if (K > 0 && min_L_sq <= 23.04 * 1.15 && max_L_sq >= 23.04 * 0.85 &&
-        min_W_sq <= 4.0 * 1.15 && max_W_sq >= 4.0 * 0.85) {
+    // to seed step_idx == 0 KD-tree / center-pruned scan queries for all agent types (veh/ped/cyc).
+    if (K > 0) {
         constexpr double zx[4] = {2.4, 2.4, -2.4, -2.4};
         constexpr double zy[4] = {1.0, -1.0, -1.0, 1.0};
         double best_zd = std::numeric_limits<double>::infinity();
@@ -2334,7 +2372,75 @@ __attribute__((target("avx512f,avx2,fma"))) static float motion_scan_pass1_rect_
     if (tree.is_rect) {
         const float* rt_base = tree.rect_tiles_f32.data();
         const __m512 vr = _mm512_set1_ps(tree.rect_ratio);
-        for (int64_t ti = 0; ti < n_tiles; ++ti) {
+        __m512 vmin1 = vmin;
+        int64_t ti = 0;
+        for (; ti + 1 < n_tiles; ti += 2) {
+            const float* rt0 = rt_base + ti * 64;
+            const float* rt1 = rt0 + 64;
+
+            const __m512 vcx0 = _mm512_loadu_ps(rt0 + 0);
+            const __m512 vcy0 = _mm512_loadu_ps(rt0 + 16);
+            const __m512 vhx0 = _mm512_loadu_ps(rt0 + 32);
+            const __m512 vhy0 = _mm512_loadu_ps(rt0 + 48);
+            const __m512 vwx0 = _mm512_mul_ps(vr, vhy0);
+            const __m512 vwy0 = _mm512_mul_ps(vr, vhx0);
+            const __m512 amx0 = _mm512_sub_ps(vhx0, vwx0);
+            const __m512 apx0 = _mm512_add_ps(vhx0, vwx0);
+            const __m512 amy0 = _mm512_sub_ps(vhy0, vwy0);
+            const __m512 apy0 = _mm512_add_ps(vhy0, vwy0);
+
+            const __m512 dx00 = _mm512_sub_ps(_mm512_sub_ps(vqx0, vcx0), amx0);
+            const __m512 dy00 = _mm512_sub_ps(_mm512_sub_ps(vqy0, vcy0), apy0);
+            const __m512 dx01 = _mm512_sub_ps(_mm512_sub_ps(vqx1, vcx0), apx0);
+            const __m512 dy01 = _mm512_sub_ps(_mm512_sub_ps(vqy1, vcy0), amy0);
+            const __m512 dx02 = _mm512_add_ps(_mm512_sub_ps(vqx2, vcx0), amx0);
+            const __m512 dy02 = _mm512_add_ps(_mm512_sub_ps(vqy2, vcy0), apy0);
+            const __m512 dx03 = _mm512_add_ps(_mm512_sub_ps(vqx3, vcx0), apx0);
+            const __m512 dy03 = _mm512_add_ps(_mm512_sub_ps(vqy3, vcy0), amy0);
+
+            const __m512 s00 = _mm512_max_ps(_mm512_fmadd_ps(dx00, dx00, _mm512_mul_ps(dy00, dy00)), vmin_s);
+            const __m512 s01 = _mm512_max_ps(_mm512_fmadd_ps(dx01, dx01, _mm512_mul_ps(dy01, dy01)), vmin_s);
+            const __m512 s02 = _mm512_max_ps(_mm512_fmadd_ps(dx02, dx02, _mm512_mul_ps(dy02, dy02)), vmin_s);
+            const __m512 s03 = _mm512_max_ps(_mm512_fmadd_ps(dx03, dx03, _mm512_mul_ps(dy03, dy03)), vmin_s);
+
+            const __m512 vcx1 = _mm512_loadu_ps(rt1 + 0);
+            const __m512 vcy1 = _mm512_loadu_ps(rt1 + 16);
+            const __m512 vhx1 = _mm512_loadu_ps(rt1 + 32);
+            const __m512 vhy1 = _mm512_loadu_ps(rt1 + 48);
+            const __m512 vwx1 = _mm512_mul_ps(vr, vhy1);
+            const __m512 vwy1 = _mm512_mul_ps(vr, vhx1);
+            const __m512 amx1 = _mm512_sub_ps(vhx1, vwx1);
+            const __m512 apx1 = _mm512_add_ps(vhx1, vwx1);
+            const __m512 amy1 = _mm512_sub_ps(vhy1, vwy1);
+            const __m512 apy1 = _mm512_add_ps(vhy1, vwy1);
+
+            const __m512 d_approx0 = _mm512_add_ps(
+                _mm512_fmadd_ps(s00, _mm512_rsqrt14_ps(s00), _mm512_mul_ps(s01, _mm512_rsqrt14_ps(s01))),
+                _mm512_fmadd_ps(s02, _mm512_rsqrt14_ps(s02), _mm512_mul_ps(s03, _mm512_rsqrt14_ps(s03))));
+            _mm512_storeu_ps(d_buf + ti * 16, d_approx0);
+            vmin = _mm512_min_ps(vmin, d_approx0);
+
+            const __m512 dx10 = _mm512_sub_ps(_mm512_sub_ps(vqx0, vcx1), amx1);
+            const __m512 dy10 = _mm512_sub_ps(_mm512_sub_ps(vqy0, vcy1), apy1);
+            const __m512 dx11 = _mm512_sub_ps(_mm512_sub_ps(vqx1, vcx1), apx1);
+            const __m512 dy11 = _mm512_sub_ps(_mm512_sub_ps(vqy1, vcy1), amy1);
+            const __m512 dx12 = _mm512_add_ps(_mm512_sub_ps(vqx2, vcx1), amx1);
+            const __m512 dy12 = _mm512_add_ps(_mm512_sub_ps(vqy2, vcy1), apy1);
+            const __m512 dx13 = _mm512_add_ps(_mm512_sub_ps(vqx3, vcx1), apx1);
+            const __m512 dy13 = _mm512_add_ps(_mm512_sub_ps(vqy3, vcy1), amy1);
+
+            const __m512 s10 = _mm512_max_ps(_mm512_fmadd_ps(dx10, dx10, _mm512_mul_ps(dy10, dy10)), vmin_s);
+            const __m512 s11 = _mm512_max_ps(_mm512_fmadd_ps(dx11, dx11, _mm512_mul_ps(dy11, dy11)), vmin_s);
+            const __m512 s12 = _mm512_max_ps(_mm512_fmadd_ps(dx12, dx12, _mm512_mul_ps(dy12, dy12)), vmin_s);
+            const __m512 s13 = _mm512_max_ps(_mm512_fmadd_ps(dx13, dx13, _mm512_mul_ps(dy13, dy13)), vmin_s);
+
+            const __m512 d_approx1 = _mm512_add_ps(
+                _mm512_fmadd_ps(s10, _mm512_rsqrt14_ps(s10), _mm512_mul_ps(s11, _mm512_rsqrt14_ps(s11))),
+                _mm512_fmadd_ps(s12, _mm512_rsqrt14_ps(s12), _mm512_mul_ps(s13, _mm512_rsqrt14_ps(s13))));
+            _mm512_storeu_ps(d_buf + (ti + 1) * 16, d_approx1);
+            vmin1 = _mm512_min_ps(vmin1, d_approx1);
+        }
+        for (; ti < n_tiles; ++ti) {
             const float* rt = rt_base + ti * 64;
             const __m512 vcx = _mm512_loadu_ps(rt + 0);
             const __m512 vcy = _mm512_loadu_ps(rt + 16);
@@ -2367,7 +2473,7 @@ __attribute__((target("avx512f,avx2,fma"))) static float motion_scan_pass1_rect_
             _mm512_storeu_ps(d_buf + ti * 16, d_approx);
             vmin = _mm512_min_ps(vmin, d_approx);
         }
-        return _mm512_reduce_min_ps(vmin);
+        return _mm512_reduce_min_ps(_mm512_min_ps(vmin, vmin1));
     }
 
     const float* st_base = tree.scan_tiles_f32.data();
@@ -6247,6 +6353,133 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor
         });
     }
 
+    // Parallelize across (scenario, rollout_chunk) when R_sim_use > 1 and S < num_workers * 4
+    // so heavy scenarios or small batch sizes (e.g. S=32 on 24 threads) achieve near-100% load balance
+    // while writing strictly disjoint output slices (100% deterministic 0-ULP).
+    const bool split_rollouts = (num_workers > 1 && R_sim_use > 1 && S < num_workers * 4);
+    if (split_rollouts) {
+        std::vector<SegBvh> scen_bvhs(static_cast<size_t>(S));
+        std::vector<uint8_t> scen_has_bvh(static_cast<size_t>(S), 0u);
+        const int64_t bvh_threads = std::max<int64_t>(1, std::min<int64_t>(num_workers, S));
+        bbx_parallel_for_workers(S, bvh_threads, [&](int64_t job_idx, int64_t) {
+            const int64_t s = scen_lpt[static_cast<size_t>(job_idx)];
+            const int64_t ev0 = sev_s_p[s], ev1 = sev_e_p[s];
+            if (ev1 <= ev0) return;
+            const int64_t pl0 = spl_s_p[s], pl1 = spl_e_p[s];
+            scen_has_bvh[static_cast<size_t>(s)] = build_seg_bvh_from_polylines_indexed(
+                px_p, py_p, num_pts, pl_len_p, pl_off_p, pl_ord_p, pl0, pl1, cycle_tolerance,
+                scen_bvhs[static_cast<size_t>(s)]) ? 1u : 0u;
+        });
+
+        const int64_t r_chunk = std::max<int64_t>(1, (S * R_sim_use) / (num_workers * 8));
+        struct MapTask {
+            int64_t s;
+            int64_t r0;
+            int64_t r1;
+            bool do_ref;
+        };
+        std::vector<MapTask> tasks;
+        tasks.reserve(static_cast<size_t>(S) * static_cast<size_t>((R_sim_use + r_chunk - 1) / r_chunk));
+        for (int64_t job_idx = 0; job_idx < S; ++job_idx) {
+            const int64_t s = scen_lpt[static_cast<size_t>(job_idx)];
+            if (sev_e_p[s] <= sev_s_p[s]) continue;
+            if (!scen_has_bvh[static_cast<size_t>(s)]) {
+                tasks.push_back({s, 0, R_sim_use, true});
+                continue;
+            }
+            for (int64_t r0 = 0; r0 < R_sim_use; r0 += r_chunk) {
+                const int64_t r1 = std::min<int64_t>(R_sim_use, r0 + r_chunk);
+                tasks.push_back({s, r0, r1, r0 == 0});
+            }
+        }
+        const int64_t n_tasks = static_cast<int64_t>(tasks.size());
+        const int64_t n_threads = std::max<int64_t>(1, std::min<int64_t>(num_workers, n_tasks));
+        bbx_parallel_for_workers(n_tasks, n_threads, [&](int64_t t_idx, int64_t) {
+            const MapTask& tk = tasks[static_cast<size_t>(t_idx)];
+            const int64_t s = tk.s;
+            const int64_t ev0 = sev_s_p[s], ev1 = sev_e_p[s];
+            if (!scen_has_bvh[static_cast<size_t>(s)]) {
+                for (int64_t k = ev0; k < ev1; ++k) {
+                    const int64_t e = ev_ord_p[k];
+                    const int64_t orig_n = ev_idx_p[e];
+                    const bool* rv_row = rv_p + orig_n * T;
+                    bool any_valid = false;
+                    for (int64_t t = 0; t < T; ++t) {
+                        if (rv_row[t]) { any_valid = true; break; }
+                    }
+                    const bool off_sim = any_valid && (1e10f > off_thr);
+                    for (int64_t r = tk.r0; r < tk.r1; ++r) {
+                        float* dst = sd_p + (e * R_sim_use + r) * T;
+                        for (int64_t t = 0; t < T; ++t) dst[t] = 1e10f;
+                        so_p[e * R_sim_use + r] = off_sim;
+                    }
+                    if (tk.do_ref) {
+                        float* rdst = rd_p + e * T;
+                        bool off_ref = false;
+                        for (int64_t t = 0; t < T; ++t) {
+                            const float v = rv_row[t] ? 1e10f : -1e10f;
+                            rdst[t] = v;
+                            if (rv_row[t] && v > off_thr) off_ref = true;
+                        }
+                        ro_p[e] = off_ref;
+                    }
+                }
+                return;
+            }
+            const SegBvh& bvh = scen_bvhs[static_cast<size_t>(s)];
+            for (int64_t k = ev0; k < ev1; ++k) {
+                const int64_t e = ev_ord_p[k];
+                const int64_t orig_n = ev_idx_p[e];
+                const float l2 = len_p[orig_n] * 0.5f;
+                const float w2 = wid_p[orig_n] * 0.5f;
+                const bool* rv_row = rv_p + orig_n * T;
+
+                for (int64_t r = tk.r0; r < tk.r1; ++r) {
+                    const int64_t src_off = (orig_n * R_sim_full + r) * T;
+                    float* dst = sd_p + (e * R_sim_use + r) * T;
+#if BBX_HAVE_X86_SIMD
+                    if (use_avx512) {
+                        so_p[e * R_sim_use + r] = wosac_road_edge_one_row_avx512(
+                            T, sx_p + src_off, sy_p + src_off, sh_p + src_off,
+                            l2, w2, nullptr, rv_row, off_thr, bvh, dst);
+                    } else if (use_avx2) {
+                        so_p[e * R_sim_use + r] = wosac_road_edge_one_row_avx2(
+                            T, sx_p + src_off, sy_p + src_off, sh_p + src_off,
+                            l2, w2, nullptr, rv_row, off_thr, bvh, dst);
+                    } else
+#endif
+                    {
+                        so_p[e * R_sim_use + r] = wosac_road_edge_one_row_scalar(
+                            T, sx_p + src_off, sy_p + src_off, sh_p + src_off,
+                            l2, w2, nullptr, rv_row, off_thr, bvh, dst);
+                    }
+                }
+
+                if (tk.do_ref) {
+                    const int64_t roff = orig_n * T;
+                    float* rdst = rd_p + e * T;
+#if BBX_HAVE_X86_SIMD
+                    if (use_avx512) {
+                        ro_p[e] = wosac_road_edge_one_row_avx512(
+                            T, rx_p + roff, ry_p + roff, rh_p + roff,
+                            l2, w2, rv_row, rv_row, off_thr, bvh, rdst);
+                    } else if (use_avx2) {
+                        ro_p[e] = wosac_road_edge_one_row_avx2(
+                            T, rx_p + roff, ry_p + roff, rh_p + roff,
+                            l2, w2, rv_row, rv_row, off_thr, bvh, rdst);
+                    } else
+#endif
+                    {
+                        ro_p[e] = wosac_road_edge_one_row_scalar(
+                            T, rx_p + roff, ry_p + roff, rh_p + roff,
+                            l2, w2, rv_row, rv_row, off_thr, bvh, rdst);
+                    }
+                }
+            }
+        });
+        return {sim_dist, sim_off, ref_dist, ref_off};
+    }
+
     const int64_t n_threads = std::max<int64_t>(1, std::min<int64_t>(num_workers, S));
     std::vector<SegBvh> thread_bvhs(static_cast<size_t>(n_threads));
 
@@ -6338,6 +6571,183 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor
     return {sim_dist, sim_off, ref_dist, ref_off};
 }
 
+// Pack per-scenario flat road-edge segments + 32-segment chunk AABBs for wosac_map_batch_cuda
+// Matches build_seg_bvh_from_polylines_indexed 100% bit-for-bit (0-ULP).
+BBX_NO_FMA std::vector<torch::Tensor> wosac_pack_road_segments_cpu(
+        torch::Tensor poly_x,
+        torch::Tensor poly_y,
+        torch::Tensor poly_lengths,
+        torch::Tensor poly_pt_offsets,
+        torch::Tensor poly_order,
+        torch::Tensor scen_pl_starts,
+        torch::Tensor scen_pl_ends,
+        double cycle_tolerance) {
+    TORCH_CHECK(poly_x.device().is_cpu() && poly_y.device().is_cpu() &&
+                poly_lengths.device().is_cpu() && poly_pt_offsets.device().is_cpu() &&
+                poly_order.device().is_cpu() && scen_pl_starts.device().is_cpu() &&
+                scen_pl_ends.device().is_cpu(),
+                "wosac_pack_road_segments_cpu expects CPU tensors");
+    auto px_c = poly_x.to(torch::kFloat32).contiguous();
+    auto py_c = poly_y.to(torch::kFloat32).contiguous();
+    auto pl_len_c = poly_lengths.to(torch::kInt64).contiguous();
+    auto pl_off_c = poly_pt_offsets.to(torch::kInt64).contiguous();
+    auto pl_ord_c = poly_order.to(torch::kInt64).contiguous();
+    auto spl_s_c = scen_pl_starts.to(torch::kInt64).contiguous();
+    auto spl_e_c = scen_pl_ends.to(torch::kInt64).contiguous();
+
+    const int64_t S = spl_s_c.size(0);
+    const int64_t num_pts = px_c.size(0);
+    const float* px_p = px_c.data_ptr<float>();
+    const float* py_p = py_c.data_ptr<float>();
+    const int64_t* len_p = pl_len_c.data_ptr<int64_t>();
+    const int64_t* pt_off_p = pl_off_c.data_ptr<int64_t>();
+    const int64_t* ord_p = pl_ord_c.data_ptr<int64_t>();
+    const int64_t* spl_s_p = spl_s_c.data_ptr<int64_t>();
+    const int64_t* spl_e_p = spl_e_c.data_ptr<int64_t>();
+
+    auto i32opts = torch::TensorOptions().dtype(torch::kInt32);
+    auto f32opts = torch::TensorOptions().dtype(torch::kFloat32);
+    auto u8opts = torch::TensorOptions().dtype(torch::kUInt8);
+
+    auto scen_seg_s = torch::empty({S}, i32opts);
+    auto scen_seg_e = torch::empty({S}, i32opts);
+    auto scen_chk_s = torch::empty({S}, i32opts);
+    auto scen_chk_e = torch::empty({S}, i32opts);
+    int32_t* sss_p = scen_seg_s.data_ptr<int32_t>();
+    int32_t* sse_p = scen_seg_e.data_ptr<int32_t>();
+    int32_t* scs_p = scen_chk_s.data_ptr<int32_t>();
+    int32_t* sce_p = scen_chk_e.data_ptr<int32_t>();
+
+    std::vector<int64_t> scen_max_len(static_cast<size_t>(S), 0);
+    int64_t total_segs = 0;
+    int64_t total_chks = 0;
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t pl0 = spl_s_p[s], pl1 = spl_e_p[s];
+        int64_t sc_segs = 0;
+        int64_t max_len = 0;
+        for (int64_t pi = pl0; pi < pl1; ++pi) {
+            const int64_t p = ord_p[pi];
+            const int64_t L = len_p[p];
+            if (L < 2) continue;
+            const int64_t off = pt_off_p[p];
+            if (off < 0 || off + L > num_pts) continue;
+            if (L > max_len) max_len = L;
+            sc_segs += (L - 1);
+        }
+        scen_max_len[static_cast<size_t>(s)] = max_len;
+        sss_p[s] = static_cast<int32_t>(total_segs);
+        total_segs += sc_segs;
+        sse_p[s] = static_cast<int32_t>(total_segs);
+        scs_p[s] = static_cast<int32_t>(total_chks);
+        total_chks += (sc_segs + 31) / 32;
+        sce_p[s] = static_cast<int32_t>(total_chks);
+    }
+
+    auto st_x = torch::empty({total_segs}, f32opts);
+    auto st_y = torch::empty({total_segs}, f32opts);
+    auto ste_x = torch::empty({total_segs}, f32opts);
+    auto ste_y = torch::empty({total_segs}, f32opts);
+    auto invd = torch::empty({total_segs}, f32opts);
+    auto pidx = torch::empty({total_segs}, i32opts);
+    auto nidx = torch::empty({total_segs}, i32opts);
+    auto flags = torch::empty({total_segs}, u8opts);
+    auto chk_aabb = torch::empty({total_chks, 4}, f32opts);
+
+    float* stx_p = st_x.data_ptr<float>();
+    float* sty_p = st_y.data_ptr<float>();
+    float* stex_p = ste_x.data_ptr<float>();
+    float* stey_p = ste_y.data_ptr<float>();
+    float* invd_p = invd.data_ptr<float>();
+    int32_t* pidx_p = pidx.data_ptr<int32_t>();
+    int32_t* nidx_p = nidx.data_ptr<int32_t>();
+    uint8_t* fl_p = flags.data_ptr<uint8_t>();
+    float* aabb_p = chk_aabb.data_ptr<float>();
+
+    const float tol_f = static_cast<float>(cycle_tolerance);
+    for (int64_t s = 0; s < S; ++s) {
+        const int32_t seg0 = sss_p[s];
+        const int32_t seg1 = sse_p[s];
+        if (seg1 <= seg0) continue;
+        const int64_t max_len = scen_max_len[static_cast<size_t>(s)];
+        const int64_t pl0 = spl_s_p[s], pl1 = spl_e_p[s];
+        int32_t seg_off = seg0;
+        for (int64_t pi = pl0; pi < pl1; ++pi) {
+            const int64_t p = ord_p[pi];
+            const int64_t L = len_p[p];
+            if (L < 2) continue;
+            const int64_t pt_off = pt_off_p[p];
+            if (pt_off < 0 || pt_off + L > num_pts) continue;
+            const float dx_c = px_p[pt_off] - px_p[pt_off + L - 1];
+            const float dy_c = py_p[pt_off] - py_p[pt_off + L - 1];
+            const bool is_cyclic = (L == max_len) && (std::sqrt(dx_c * dx_c + dy_c * dy_c) < tol_f);
+            const int32_t n_seg = static_cast<int32_t>(L - 1);
+            const int32_t first_seg = seg_off;
+            const int32_t last_seg = seg_off + n_seg - 1;
+            for (int32_t j = 0; j < n_seg; ++j) {
+                const int32_t idx = seg_off + j;
+                const float sx = px_p[pt_off + j];
+                const float sy = py_p[pt_off + j];
+                const float ex = px_p[pt_off + j + 1] - sx;
+                const float ey = py_p[pt_off + j + 1] - sy;
+                const float dot = ex * ex + ey * ey;
+                stx_p[idx] = sx;
+                sty_p[idx] = sy;
+                stex_p[idx] = ex;
+                stey_p[idx] = ey;
+                invd_p[idx] = (dot != 0.0f) ? (1.0f / dot) : 0.0f;
+                const bool is_first = (j == 0);
+                const bool is_last = (j == n_seg - 1);
+                pidx_p[idx] = is_first ? (is_cyclic ? last_seg : idx) : (idx - 1);
+                nidx_p[idx] = is_last ? (is_cyclic ? first_seg : idx) : (idx + 1);
+                uint8_t fl = 0u;
+                if (!is_first || is_cyclic) fl |= 1u;
+                if (!is_last || is_cyclic) fl |= 2u;
+                fl_p[idx] = fl;
+            }
+            seg_off += n_seg;
+        }
+        for (int32_t idx = seg0; idx < seg1; ++idx) {
+            const int32_t pi = pidx_p[idx];
+            const int32_t ni = nidx_p[idx];
+            const float ex = stex_p[idx];
+            const float ey = stey_p[idx];
+            uint8_t fl = fl_p[idx];
+            if ((stex_p[pi] * ey - stey_p[pi] * ex) > 0.0f) fl |= 4u;
+            if ((ex * stey_p[ni] - ey * stex_p[ni]) > 0.0f) fl |= 8u;
+            fl_p[idx] = fl;
+        }
+        // Build 32-segment chunk AABBs for warp-level exact pruning on GPU
+        const int32_t chk0 = scs_p[s];
+        const int32_t chk1 = sce_p[s];
+        for (int32_t ch = chk0; ch < chk1; ++ch) {
+            const int32_t s0 = seg0 + (ch - chk0) * 32;
+            const int32_t s1 = std::min<int32_t>(seg1, s0 + 32);
+            float mn_x = std::numeric_limits<float>::infinity();
+            float mx_x = -std::numeric_limits<float>::infinity();
+            float mn_y = std::numeric_limits<float>::infinity();
+            float mx_y = -std::numeric_limits<float>::infinity();
+            for (int32_t k = s0; k < s1; ++k) {
+                const float x0 = stx_p[k], y0 = sty_p[k];
+                const float x1 = x0 + stex_p[k], y1 = y0 + stey_p[k];
+                const float lo_x = (x0 < x1) ? x0 : x1;
+                const float hi_x = (x0 > x1) ? x0 : x1;
+                const float lo_y = (y0 < y1) ? y0 : y1;
+                const float hi_y = (y0 > y1) ? y0 : y1;
+                if (lo_x < mn_x) mn_x = lo_x;
+                if (hi_x > mx_x) mx_x = hi_x;
+                if (lo_y < mn_y) mn_y = lo_y;
+                if (hi_y > mx_y) mx_y = hi_y;
+            }
+            aabb_p[ch * 4 + 0] = mn_x;
+            aabb_p[ch * 4 + 1] = mx_x;
+            aabb_p[ch * 4 + 2] = mn_y;
+            aabb_p[ch * 4 + 3] = mx_y;
+        }
+    }
+    return {scen_seg_s, scen_seg_e, scen_chk_s, scen_chk_e,
+            st_x, st_y, ste_x, ste_y, invd, pidx, nidx, flags, chk_aabb};
+}
+
 // ============================================================================
 // Exact WOSAC CPU Interaction Feature Kernels
 // - wosac_distance_to_nearest_object_cpu: L1-resident bounding-circle pruning +
@@ -6351,6 +6761,7 @@ struct WosacBoxCache {
     int start_pos, start_neg;
     float dpx, dpy;
     float dnx, dny;
+    float c, s;
     uint8_t ready;
 };
 
@@ -6358,6 +6769,8 @@ BBX_NO_FMA static inline void build_wosac_box_cache(
         float x, float y, float shrunk_l, float shrunk_w, float h, WosacBoxCache& bc) {
     const float c = std::cos(h);
     const float s = std::sin(h);
+    bc.c = c;
+    bc.s = s;
     const float l2 = shrunk_l * 0.5f;
     const float w2 = shrunk_w * 0.5f;
     const float lc = l2 * c, ls = l2 * s;
@@ -7240,7 +7653,8 @@ BBX_NO_FMA static inline float wosac_ttc_eval_ego(
         const float* __restrict__ vhl, const float* __restrict__ vhw,
         int32_t nv,
         float kMaxHeadingDiff, float kMaxHeadingDiffSmall, float kSmallOverlap, float kMaxTTC,
-        bool use_avx2, WosacTtcCand* __restrict__ cand_buf, bool use_avx512 = false) {
+        bool use_avx2, WosacTtcCand* __restrict__ cand_buf, bool use_avx512 = false,
+        const WosacBoxCache* cached_ego = nullptr) {
     // Exact early exit: every speed vspd[k] >= 0 (or NaN), so if !(espd > 0.0f) then
     // rel_spd = espd - best_spd <= 0.0f (or NaN) -> TTC is mathematically guaranteed kMaxTTC.
     if (!(espd > 0.0f)) return kMaxTTC;
@@ -7250,8 +7664,9 @@ BBX_NO_FMA static inline float wosac_ttc_eval_ego(
         ? (kMaxTTC * espd * 1.001f + 1e-3f)
         : std::numeric_limits<float>::infinity();
 
-    const float cn = std::cos(-eh);
-    const float sn = std::sin(-eh);
+    // IEEE-754 exact parity: cos(-h) == cos(h) and sin(-h) == -sin(h) (exact sign-bit flip)
+    const float cn = (cached_ego && cached_ego->ready) ? cached_ego->c : std::cos(-eh);
+    const float sn = (cached_ego && cached_ego->ready) ? (-cached_ego->s) : std::sin(-eh);
     int32_t nc = 0;
 #if BBX_HAVE_X86_SIMD
     if (use_avx512) {
@@ -7725,11 +8140,33 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
         std::vector<WosacBoxCache> bcache;
         std::vector<WosacTtcCand> ttc_cand_buf;
     };
-    const int64_t n_threads = std::max<int64_t>(1, std::min<int64_t>(num_workers, S));
+    // Build (scenario, rollout_chunk) tasks so heavy scenarios or small S (e.g. S=32 on 24 threads)
+    // balance evenly across all workers with zero race conditions and bit-exact 0-ULP outputs.
+    struct InterTask {
+        int64_t s;
+        int64_t r0;
+        int64_t r1;
+    };
+    const int64_t r_chunk = (num_workers > 1 && R_use > 1)
+        ? std::max<int64_t>(1, std::min<int64_t>(R_use, (S * R_use) / (num_workers * 8)))
+        : R_use;
+    std::vector<InterTask> tasks;
+    tasks.reserve(static_cast<size_t>(S) * static_cast<size_t>((R_use + r_chunk - 1) / r_chunk));
+    for (int64_t job_idx = 0; job_idx < S; ++job_idx) {
+        const int64_t s = scen_lpt[static_cast<size_t>(job_idx)];
+        if (sag_e_p[s] - sag_s_p[s] <= 1) continue;
+        for (int64_t r0 = 0; r0 < R_use; r0 += r_chunk) {
+            const int64_t r1 = std::min<int64_t>(R_use, r0 + r_chunk);
+            tasks.push_back({s, r0, r1});
+        }
+    }
+    const int64_t n_tasks = static_cast<int64_t>(tasks.size());
+    const int64_t n_threads = std::max<int64_t>(1, std::min<int64_t>(num_workers, std::max<int64_t>(1, n_tasks)));
     std::vector<WorkerScratch> scratches(static_cast<size_t>(n_threads));
 
-    bbx_parallel_for_workers(S, n_threads, [&](int64_t job_idx, int64_t tid) {
-        const int64_t s = scen_lpt[static_cast<size_t>(job_idx)];
+    bbx_parallel_for_workers(n_tasks, n_threads, [&](int64_t t_idx, int64_t tid) {
+        const InterTask& tk = tasks[static_cast<size_t>(t_idx)];
+        const int64_t s = tk.s;
         const int64_t ag0 = sag_s_p[s], ag1 = sag_e_p[s];
         const int64_t N = ag1 - ag0;
         if (N <= 1) return;
@@ -7751,15 +8188,16 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
         if (E_s == 0) return;
 
         const size_t Nu = static_cast<size_t>(N);
-        const size_t N_pad = Nu + 16;
-        const size_t TN = static_cast<size_t>(T) * Nu;
-        const size_t TMN = static_cast<size_t>(T_mid) * Nu;
-        ws.r_sl.resize(Nu); ws.r_sw.resize(Nu); ws.r_shr.resize(Nu);
-        ws.r_rmax.resize(Nu); ws.r_hl.resize(Nu); ws.r_hw.resize(Nu);
-        ws.tx.resize(TN); ws.ty.resize(TN); ws.th.resize(TN);
+        const size_t N_stride = (Nu + 15u) & ~static_cast<size_t>(15u);
+        const size_t N_pad = N_stride + 16u;
+        const size_t TN = static_cast<size_t>(T) * N_stride;
+        const size_t TMN = static_cast<size_t>(T_mid) * N_stride;
+        ws.r_sl.resize(N_pad); ws.r_sw.resize(N_pad); ws.r_shr.resize(N_pad);
+        ws.r_rmax.resize(N_pad); ws.r_hl.resize(N_pad); ws.r_hw.resize(N_pad);
+        ws.tx.resize(TN + 16u); ws.ty.resize(TN + 16u); ws.th.resize(TN + 16u);
         if (has_valid) ws.tv.resize(TN);
         if (T_mid > 0) {
-            ws.tspd.resize(TMN);
+            ws.tspd.resize(TMN + 16u);
             ws.spd_row.resize(static_cast<size_t>(T_mid));
         }
         ws.n_to_v.resize(Nu);
@@ -7774,7 +8212,7 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
         ws.bcache.resize(Nu);
         ws.ttc_cand_buf.resize(Nu);
 
-        // Precompute static per-agent box geometry once for all R_use rollouts
+        // Precompute static per-agent box geometry once for all rollouts in chunk
         for (int64_t n = 0; n < N; ++n) {
             const int64_t orig_n = ag_ord_p[ag0 + n];
             const float l = len_p[orig_n];
@@ -7789,14 +8227,19 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
             ws.r_rmax[n] = 0.5f * std::sqrt(sl * sl + sw * sw) + shr;
             ws.r_hl[n] = l * 0.5f;
             ws.r_hw[n] = w * 0.5f;
+            ws.n_to_v[n] = static_cast<int32_t>(n);
+        }
+        for (size_t p = Nu; p < N_pad; ++p) {
+            ws.r_sl[p] = 0.0f; ws.r_sw[p] = 0.0f; ws.r_shr[p] = 0.0f;
+            ws.r_rmax[p] = 0.0f; ws.r_hl[p] = 0.0f; ws.r_hw[p] = 0.0f;
         }
 
         const int64_t* ev_local_p = ws.local_ev.data();
         const int64_t* res_ev_p = ws.res_ev.data();
         const int64_t* orig_ev_p = ws.orig_ev.data();
 
-        for (int64_t r = 0; r < R_use; ++r) {
-            // Parallel worker-local initialization (faults 1.78 GB output buffers across workers)
+        for (int64_t r = tk.r0; r < tk.r1; ++r) {
+            // Parallel worker-local initialization
             for (int64_t e = 0; e < E_s; ++e) {
                 const int64_t re = res_ev_p[e];
                 coll_p[re * R_use + r] = false;
@@ -7812,7 +8255,7 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
                     for (int64_t t = 0; t < T; ++t) dist_row[t] = kLargeDist;
                 }
             }
-            // Single shared (N, T) -> (T, N) transpose + speed calculation for nearest_obj & TTC
+            // Single shared (N, T) -> (T, N_stride) transpose + speed calculation
             for (int64_t n = 0; n < N; ++n) {
                 const int64_t orig_n = ag_ord_p[ag0 + n];
                 const int64_t src_off = (orig_n * R_full + r) * T;
@@ -7820,7 +8263,7 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
                 const float* sy = cy_p + src_off;
                 const float* sh = h_p + src_off;
                 for (int64_t t = 0; t < T; ++t) {
-                    const size_t dst = static_cast<size_t>(t * N + n);
+                    const size_t dst = static_cast<size_t>(t) * N_stride + static_cast<size_t>(n);
                     ws.tx[dst] = sx[t];
                     ws.ty[dst] = sy[t];
                     ws.th[dst] = sh[t];
@@ -7828,7 +8271,7 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
                 if (has_valid) {
                     const bool* sv = v_p + src_off;
                     for (int64_t t = 0; t < T; ++t) {
-                        ws.tv[static_cast<size_t>(t * N + n)] = sv[t] ? 1u : 0u;
+                        ws.tv[static_cast<size_t>(t) * N_stride + static_cast<size_t>(n)] = sv[t] ? 1u : 0u;
                     }
                 }
                 if (T_mid > 0) {
@@ -7845,37 +8288,46 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
                         }
                     }
                     for (int64_t tm = 0; tm < T_mid; ++tm) {
-                        ws.tspd[static_cast<size_t>(tm * N + n)] = ws.spd_row[tm];
+                        ws.tspd[static_cast<size_t>(tm) * N_stride + static_cast<size_t>(n)] = ws.spd_row[tm];
                     }
                 }
             }
 
             for (int64_t t = 0; t < T; ++t) {
                 const int64_t rt = r * T + t;
-                const size_t t_base = static_cast<size_t>(t * N);
+                const size_t t_base = static_cast<size_t>(t) * N_stride;
                 const float* tx_t = ws.tx.data() + t_base;
                 const float* ty_t = ws.ty.data() + t_base;
                 const float* th_t = ws.th.data() + t_base;
                 const bool do_ttc = (t >= 1 && t <= T - 2);
-                const float* tspd_t = do_ttc ? (ws.tspd.data() + static_cast<size_t>((t - 1) * N)) : nullptr;
+                const float* tspd_t = do_ttc ? (ws.tspd.data() + static_cast<size_t>(t - 1) * N_stride) : nullptr;
 
                 int32_t nv = 0;
+                const float* p_vx = nullptr;
+                const float* p_vy = nullptr;
+                const float* p_vh = nullptr;
+                const float* p_vsl = nullptr;
+                const float* p_vsw = nullptr;
+                const float* p_vshr = nullptr;
+                const float* p_vrmax = nullptr;
+                const float* p_vhl = nullptr;
+                const float* p_vhw = nullptr;
+                const float* p_vspd = nullptr;
+
                 if (!has_valid) {
+                    // Zero-copy direct pointers into padded (T, N_stride) & per-scenario arrays!
                     nv = static_cast<int32_t>(N);
+                    p_vx = tx_t;
+                    p_vy = ty_t;
+                    p_vh = th_t;
+                    p_vsl = ws.r_sl.data();
+                    p_vsw = ws.r_sw.data();
+                    p_vshr = ws.r_shr.data();
+                    p_vrmax = ws.r_rmax.data();
+                    p_vhl = ws.r_hl.data();
+                    p_vhw = ws.r_hw.data();
+                    p_vspd = tspd_t;
                     for (int64_t n = 0; n < N; ++n) {
-                        ws.n_to_v[n] = static_cast<int32_t>(n);
-                        ws.vx[n] = tx_t[n];
-                        ws.vy[n] = ty_t[n];
-                        ws.vh[n] = th_t[n];
-                        ws.vsl[n] = ws.r_sl[n];
-                        ws.vsw[n] = ws.r_sw[n];
-                        ws.vshr[n] = ws.r_shr[n];
-                        ws.vrmax[n] = ws.r_rmax[n];
-                        if (do_ttc) {
-                            ws.vhl[n] = ws.r_hl[n];
-                            ws.vhw[n] = ws.r_hw[n];
-                            ws.vspd[n] = tspd_t[n];
-                        }
                         ws.bcache[n].ready = 0u;
                     }
                 } else {
@@ -7901,12 +8353,22 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
                         }
                         ws.bcache[slot].ready = 0u;
                     }
+                    p_vx = ws.vx.data();
+                    p_vy = ws.vy.data();
+                    p_vh = ws.vh.data();
+                    p_vsl = ws.vsl.data();
+                    p_vsw = ws.vsw.data();
+                    p_vshr = ws.vshr.data();
+                    p_vrmax = ws.vrmax.data();
+                    p_vhl = ws.vhl.data();
+                    p_vhw = ws.vhw.data();
+                    p_vspd = ws.vspd.data();
                 }
 
                 wosac_nearest_solve_timestep(
                     E_s, RT, rt, nv, ev_local_p, ws.n_to_v.data(),
-                    ws.vx.data(), ws.vy.data(), ws.vh.data(),
-                    ws.vsl.data(), ws.vsw.data(), ws.vshr.data(), ws.vrmax.data(),
+                    p_vx, p_vy, p_vh,
+                    p_vsl, p_vsw, p_vshr, p_vrmax,
                     ws.bcache.data(), ws.d2_buf.data(), ws.cand_buf.data(),
                     use_avx2, dist_p, res_ev_p, use_avx512);
 
@@ -7923,13 +8385,15 @@ BBX_NO_FMA std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interac
                     for (int64_t e = 0; e < E_s; ++e) {
                         const int64_t ln = ev_local_p[e];
                         const int64_t re = res_ev_p[e];
+                        const int32_t se = ws.n_to_v[ln];
+                        const WosacBoxCache* ego_bc = (se >= 0) ? &ws.bcache[se] : nullptr;
                         ttc_p[re * RT + rt] = wosac_ttc_eval_ego(
                             tx_t[ln], ty_t[ln], th_t[ln], tspd_t[ln],
                             ws.r_hl[ln], ws.r_hw[ln], spd0,
-                            ws.vx.data(), ws.vy.data(), ws.vh.data(), ws.vspd.data(),
-                            ws.vhl.data(), ws.vhw.data(), nv,
+                            p_vx, p_vy, p_vh, p_vspd,
+                            p_vhl, p_vhw, nv,
                             kMaxHeadingDiff, kMaxHeadingDiffSmall, kSmallOverlap, kMaxTTC,
-                            use_avx2, ws.ttc_cand_buf.data(), use_avx512);
+                            use_avx2, ws.ttc_cand_buf.data(), use_avx512, ego_bc);
                     }
                 }
             }
@@ -10027,6 +10491,10 @@ TORCH_LIBRARY(pufferlib, m) {
    m.def("smart_attn_layer_eval(Tensor x_dst, Tensor? x_src, Tensor? kv_pre, Tensor? r_sorted, Tensor dst_ptr, Tensor src_sorted, Tensor[] weights, int num_heads, int head_dim, float scale, bool is_self_attn, bool has_pos_emb, bool return_kv) -> (Tensor, Tensor)");
    m.def("smart_decoder_step_eval(Tensor h_q, Tensor[] kv_t_caches, Tensor[] pt2a_kv_caches, int r_start, int q, bool write_cache, Tensor r_t_sorted, Tensor dst_ptr_t, Tensor src_sorted_t, Tensor r_pl2a_sorted, Tensor dst_ptr_pl2a, Tensor src_sorted_pl2a, Tensor r_a2a_sorted, Tensor dst_ptr_a2a, Tensor src_sorted_a2a, Tensor[] all_weights, int num_layers, int num_heads, int head_dim, float scale) -> Tensor");
    m.def("smart_decoder_full_eval(Tensor feat_a, Tensor[] pt2a_kv_caches, Tensor[] kv_t_caches, Tensor r_t_sorted, Tensor dst_ptr_t, Tensor src_sorted_t, Tensor r_pl2a_sorted, Tensor dst_ptr_pl2a, Tensor src_sorted_pl2a, Tensor r_a2a_sorted, Tensor dst_ptr_a2a, Tensor src_sorted_a2a, Tensor[] all_weights, int num_layers, int num_heads, int head_dim, float scale) -> Tensor");
+   m.def("smart_step_postprocess_cuda(Tensor traj_all_buf, Tensor agent_types, Tensor next_token_idx, Tensor(a!) pos_a, Tensor(b!) head_a, Tensor(c!) head_vector_a, Tensor(d!) pred_traj, Tensor(e!) pred_head, Tensor(f!) next_token_out, Tensor(g!) feat_nxt_in, int q, int nxt, int t_step, int shift, bool compute_next_feat) -> ()");
+   m.def("wosac_pack_road_segments_cpu(Tensor poly_x, Tensor poly_y, Tensor poly_lengths, Tensor poly_pt_offsets, Tensor poly_order, Tensor scen_pl_starts, Tensor scen_pl_ends, float cycle_tolerance) -> Tensor[]");
+   m.def("wosac_interaction_batch_cuda(Tensor center_x, Tensor center_y, Tensor heading, Tensor valid, Tensor length, Tensor width, Tensor agent_order, Tensor scen_ag_starts, Tensor scen_ag_ends, Tensor eval_to_result, Tensor ref_valid, int E, int R_use, float corner_rounding_factor, float seconds_per_step, bool has_large_scen) -> (Tensor, Tensor, Tensor)");
+   m.def("wosac_map_batch_cuda(Tensor sim_x, Tensor sim_y, Tensor sim_heading, Tensor ref_x, Tensor ref_y, Tensor ref_heading, Tensor ref_valid, Tensor length, Tensor width, Tensor eval_indices, Tensor eval_scen_ids, Tensor scen_seg_starts, Tensor scen_seg_ends, Tensor scen_chk_starts, Tensor scen_chk_ends, Tensor st_x, Tensor st_y, Tensor ste_x, Tensor ste_y, Tensor invd, Tensor pidx, Tensor nidx, Tensor flags, Tensor chk_aabb, int R_sim_use, float offroad_threshold) -> (Tensor, Tensor, Tensor, Tensor)");
  }
 
 TORCH_LIBRARY_IMPL(pufferlib, CPU, m) {
@@ -10062,6 +10530,7 @@ TORCH_LIBRARY_IMPL(pufferlib, CPU, m) {
   m.impl("wosac_map_batch_cpu", &wosac_map_batch_cpu);
   m.impl("wosac_displacement_error_mt_cpu", &wosac_displacement_error_mt_cpu);
   m.impl("wosac_histogram_ll_timeseries_mt_cpu", &wosac_histogram_ll_timeseries_mt_cpu);
+  m.impl("wosac_pack_road_segments_cpu", &wosac_pack_road_segments_cpu);
 }
 
 }
