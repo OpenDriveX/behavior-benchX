@@ -587,6 +587,7 @@ class SMARTAgentDecoder(nn.Module):
             temporal_csr_feat_op = torch.ops.pufferlib.temporal_csr_rel_feat_cuda
             step_edges_op = getattr(torch.ops.pufferlib, "smart_step_edges_cuda", None)
             fourier_cuda_op = getattr(torch.ops.pufferlib, "fourier_embed_eval_cuda", None)
+            rollout_op = getattr(torch.ops.pufferlib, "smart_decoder_rollout_cuda", None)
             postprocess_op = (
                 getattr(torch.ops.pufferlib, "smart_step_postprocess_cuda", None)
                 if self.input_dim == 2
@@ -736,6 +737,66 @@ class SMARTAgentDecoder(nn.Module):
                         h_cur = h_s.view(H_tok, num_agent, self.hidden_dim).transpose(0, 1)
 
                 h_query_out = h_cur[:, H_tok - 1]
+
+                # Single-dispatch fused C++/CUDA autoregressive rollout for t = 0..num_recurrent-1
+                # Eliminates all per-step Python/ATen dispatch, allocs, slices, and cumsum overhead!
+                if (
+                    use_cuda_fused
+                    and rollout_op is not None
+                    and postprocess_op is not None
+                    and can_fuse_pl2a
+                    and greedy
+                    and temperature > 0.0
+                    and not has_ego_cond
+                    and num_agent > 0
+                    and self.input_dim == 2
+                    and self.hidden_dim == 64
+                    and self.num_freq_bands == 64
+                    and r_t_w is not None
+                    and r_a2a_w is not None
+                    and r_pt2a_w is not None
+                    and self.x_a_emb.input_dim == 2
+                    and len(self.token_predict_head.mlp) == 4
+                    and len(self.fusion_emb.mlp) == 7
+                    and self.fusion_emb.mlp[0].in_features == 128
+                    and self.fusion_emb.mlp[0].out_features == 128
+                    and self.fusion_emb.mlp[3].out_features == 64
+                    and self.fusion_emb.mlp[6].out_features == 64
+                ):
+                    x_a_w = self.x_a_emb.pack_eval_cuda_args()
+                    _ft_idx = (0, 1, 2, 3, 4, 6, 7, 8, 9, 11, 12)
+                    r_t_wt = [r_t_w[i] for i in _ft_idx]
+                    r_a2a_wt = [r_a2a_w[i] for i in _ft_idx]
+                    r_pt2a_wt = [r_pt2a_w[i] for i in _ft_idx]
+                    x_a_wt = [x_a_w[i] for i in _ft_idx]
+                    fourier_eps = [
+                        float(r_t_w[5]), float(r_t_w[10]),
+                        float(r_a2a_w[5]), float(r_a2a_w[10]),
+                        float(r_pt2a_w[5]), float(r_pt2a_w[10]),
+                        float(x_a_w[5]), float(x_a_w[10]),
+                    ]
+                    hm = self.token_predict_head.mlp
+                    fm = self.fusion_emb.mlp
+                    head_fusion_w = [
+                        hm[0].weight, hm[0].bias, hm[1].weight, hm[1].bias, hm[3].weight, hm[3].bias,
+                        fm[0].weight, fm[0].bias, fm[1].weight, fm[1].bias,
+                        fm[3].weight, fm[3].bias, fm[4].weight, fm[4].bias,
+                        fm[6].weight, fm[6].bias,
+                    ]
+                    head_fusion_eps = [float(hm[1].eps), float(fm[1].eps), float(fm[4].eps)]
+                    rollout_op(
+                        h_query_out, kv_t_caches, pt2a_kv_packed,
+                        traj_all_buf, all_token_embs, agent_types, static_cat_sum_1,
+                        mask, pos_a, head_a, head_vector_a,
+                        pos_pl_base, orient_pl_base, ptr_agent_1, ptr_pl_1,
+                        pred_traj, pred_head, next_token_out,
+                        all_weights, r_t_wt, r_a2a_wt, r_pt2a_wt, x_a_wt, fourier_eps,
+                        head_fusion_w, head_fusion_eps,
+                        H_tok, num_recurrent, self.shift, t_window,
+                        self.num_layers, self.num_heads, self.head_dim, scale_val,
+                        self.a2a_radius, 300, self.pl2a_radius, 0,
+                    )
+                    break
             else:
                 # Active-slice step: ONLY slot q (N nodes, 1 time slice!)
                 r_start = max(0, q - t_window)

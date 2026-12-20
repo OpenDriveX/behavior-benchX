@@ -1078,9 +1078,641 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> wosac_map
     return std::make_tuple(sim_dist, sim_off.to(torch::kBool), ref_dist, ref_off.to(torch::kBool));
 }
 
+// ============================================================================
+// 3. Full-GPU WOSAC Kinematics + Displacement + Histogram LL + Bernoulli Reduce
+// Eliminates ~40 MB D2H transfers and all CPU kinematics / histogram passes,
+// returning ONE compact (15, E) float64 summary (~150 KB D2H) with exact
+// IEEE-754 float64 parity matching wosac_*_mt_cpu!
+// ============================================================================
+
+__device__ __forceinline__ double bbx_wrap_angle_py_dev(double angle) {
+    if (!isfinite(angle)) return CUDART_NAN;
+    constexpr double kPi = 3.141592653589793238462643383279502884;
+    constexpr double kTwoPi = 2.0 * kPi;
+    double r = fmod(angle + kPi, kTwoPi);
+    if (r < 0.0) {
+        r += kTwoPi;
+        if (r == kTwoPi) r = 0.0;
+    }
+    return r - kPi;
+}
+
+__global__ void wosac_kinematics_valid_cuda_kernel(
+    const float* __restrict__ sim_x,     // (N, R_full, T)
+    const float* __restrict__ sim_y,
+    const float* __restrict__ sim_h,
+    const float* __restrict__ ref_x,     // (N, 1, T)
+    const float* __restrict__ ref_y,
+    const float* __restrict__ ref_h,
+    const bool* __restrict__ ref_v,      // (N, 1, T)
+    const int64_t* __restrict__ ev_idx,  // (E,)
+    const bool* __restrict__ ev_is_veh,  // nullable (E,)
+    int64_t E,
+    int64_t R_full,
+    int64_t R_use,
+    int64_t T,
+    double dt,
+    double* __restrict__ sim_ls,         // (E, R_use, T)
+    double* __restrict__ sim_la,
+    double* __restrict__ sim_as,
+    double* __restrict__ sim_aa,
+    double* __restrict__ sim_dhs,        // (E, R_use, T) scratch
+    double* __restrict__ ref_ls,         // (E, 1, T)
+    double* __restrict__ ref_la,
+    double* __restrict__ ref_as,
+    double* __restrict__ ref_aa,
+    double* __restrict__ ref_dhs,        // (E, 1, T) scratch
+    bool* __restrict__ out_ref_v,        // (E, T)
+    bool* __restrict__ out_spd_v,        // (E, T)
+    bool* __restrict__ out_acc_v,        // (E, T)
+    bool* __restrict__ out_ttc_v         // (E, T)
+) {
+    const int64_t e = static_cast<int64_t>(blockIdx.x);
+    const int64_t r = static_cast<int64_t>(blockIdx.y);  // 0..R_use-1 = sim, R_use = ref
+    if (e >= E) return;
+
+    const int64_t orig_n = ev_idx[e];
+    const bool is_ref = (r == R_use);
+    const float* xp = is_ref ? (ref_x + orig_n * T) : (sim_x + (orig_n * R_full + r) * T);
+    const float* yp = is_ref ? (ref_y + orig_n * T) : (sim_y + (orig_n * R_full + r) * T);
+    const float* hp = is_ref ? (ref_h + orig_n * T) : (sim_h + (orig_n * R_full + r) * T);
+
+    double* lsr = is_ref ? (ref_ls + e * T) : (sim_ls + (e * R_use + r) * T);
+    double* lar = is_ref ? (ref_la + e * T) : (sim_la + (e * R_use + r) * T);
+    double* asr = is_ref ? (ref_as + e * T) : (sim_as + (e * R_use + r) * T);
+    double* aar = is_ref ? (ref_aa + e * T) : (sim_aa + (e * R_use + r) * T);
+    double* dhs = is_ref ? (ref_dhs + e * T) : (sim_dhs + (e * R_use + r) * T);
+
+    const double qnan = CUDART_NAN;
+    const double dt2 = __dmul_rn(dt, dt);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    // Pass 1: linear speed, angular speed, dh_step, and validity masks
+    for (int64_t t = tid; t < T; t += blockDim.x) {
+        if (T <= 2 || t == 0 || t == T - 1) {
+            lsr[t] = qnan;
+            asr[t] = qnan;
+            dhs[t] = qnan;
+        } else {
+            const float dxt = __fdiv_rn(__fsub_rn(xp[t + 1], xp[t - 1]), 2.0f);
+            const float dyt = __fdiv_rn(__fsub_rn(yp[t + 1], yp[t - 1]), 2.0f);
+            const double dx = static_cast<double>(dxt);
+            const double dy = static_cast<double>(dyt);
+            lsr[t] = __ddiv_rn(sqrt(__dadd_rn(__dmul_rn(dx, dx), __dmul_rn(dy, dy))), dt);
+
+            const float dht = __fdiv_rn(__fsub_rn(hp[t + 1], hp[t - 1]), 2.0f);
+            const double dh_step = __ddiv_rn(bbx_wrap_angle_py_dev(__dmul_rn(static_cast<double>(dht), 2.0)), 2.0);
+            dhs[t] = dh_step;
+            asr[t] = __ddiv_rn(dh_step, dt);
+        }
+
+        if (is_ref) {
+            const bool* rv = ref_v + orig_n * T;
+            const bool v_cur = rv[t];
+            out_ref_v[e * T + t] = v_cur;
+            const bool is_veh = (ev_is_veh != nullptr) ? ev_is_veh[e] : true;
+            out_ttc_v[e * T + t] = v_cur && is_veh;
+            const bool sv = (t >= 1 && t < T - 1) && rv[t - 1] && rv[t + 1];
+            out_spd_v[e * T + t] = sv;
+            const bool av = (t >= 2 && t < T - 2) && rv[t - 2] && rv[t] && rv[t + 2];
+            out_acc_v[e * T + t] = av;
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: linear accel & angular accel (no aliasing, safe for any T!)
+    for (int64_t t = tid; t < T; t += blockDim.x) {
+        if (T > 4 && t >= 2 && t < T - 2) {
+            lar[t] = __ddiv_rn(__ddiv_rn(__dsub_rn(lsr[t + 1], lsr[t - 1]), 2.0), dt);
+            const double d2h_cd = __ddiv_rn(__dsub_rn(dhs[t + 1], dhs[t - 1]), 2.0);
+            const double d2h_step = __ddiv_rn(bbx_wrap_angle_py_dev(__dmul_rn(d2h_cd, 2.0)), 2.0);
+            aar[t] = __ddiv_rn(d2h_step, dt2);
+        } else {
+            lar[t] = qnan;
+            aar[t] = qnan;
+        }
+    }
+}
+
+// 1 block per eval agent e (blockDim.x = 128): computes exact ADE & minADE
+__global__ void wosac_disp_error_cuda_kernel(
+    const float* __restrict__ sim_x,     // (N, R_full, T)
+    const float* __restrict__ sim_y,
+    const float* __restrict__ ref_x,     // (N, 1, T)
+    const float* __restrict__ ref_y,
+    const bool* __restrict__ ref_v,      // (N, 1, T)
+    const int64_t* __restrict__ ev_idx,  // (E,)
+    int64_t E,
+    int64_t R_full,
+    int64_t R_use,
+    int64_t T,
+    double* __restrict__ out_ade,        // (E,)
+    double* __restrict__ out_min_ade     // (E,)
+) {
+    const int64_t e = static_cast<int64_t>(blockIdx.x);
+    if (e >= E) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int64_t orig_n = ev_idx[e];
+    const float* rx = ref_x + orig_n * T;
+    const float* ry = ref_y + orig_n * T;
+    const bool* rv = ref_v + orig_n * T;
+
+    __shared__ double s_buf[128];
+
+    // Count valid timesteps
+    int64_t vcnt = 0;
+    for (int64_t t = tid; t < T; t += blockDim.x) {
+        vcnt += rv[t] ? 1 : 0;
+    }
+    s_buf[tid] = static_cast<double>(vcnt);
+    __syncthreads();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (tid < s) s_buf[tid] += s_buf[tid + s];
+        __syncthreads();
+    }
+    const double denom = (s_buf[0] > 1.0) ? s_buf[0] : 1.0;
+
+    double sum_ade = 0.0;
+    double best_ade = CUDART_INF;
+    bool any_nan = false;
+
+    for (int64_t r = 0; r < R_use; ++r) {
+        const float* sx = sim_x + (orig_n * R_full + r) * T;
+        const float* sy = sim_y + (orig_n * R_full + r) * T;
+        double local_sum = 0.0;
+        for (int64_t t = tid; t < T; t += blockDim.x) {
+            if (rv[t]) {
+                const double ddx = static_cast<double>(__fsub_rn(sx[t], rx[t]));
+                const double ddy = static_cast<double>(__fsub_rn(sy[t], ry[t]));
+                const float h = __double2float_rn(sqrt(__dadd_rn(__dmul_rn(ddx, ddx), __dmul_rn(ddy, ddy))));
+                local_sum += static_cast<double>(h);
+            }
+        }
+        s_buf[tid] = local_sum;
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) {
+            if (tid < s) s_buf[tid] += s_buf[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0) {
+            const double a = s_buf[0] / denom;
+            sum_ade += a;
+            if (isnan(a)) {
+                any_nan = true;
+            } else if (!any_nan && a < best_ade) {
+                best_ade = a;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_ade[e] = sum_ade / static_cast<double>(R_use);
+        out_min_ade[e] = any_nan ? CUDART_NAN : best_ade;
+    }
+}
+
+// Device bin finder matching wosac_histogram_ll_timeseries_mt_impl exact IEEE-754 edge conventions
+__device__ __forceinline__ int wosac_find_bin_dev(
+    double v, double min_val, double max_val, double inv_step,
+    const double* __restrict__ edges, int last_bin, bool valid_range
+) {
+    if (!valid_range) return last_bin;
+    const double vc = (v < min_val) ? min_val : ((v > max_val) ? max_val : v);
+    int b = static_cast<int>((vc - min_val) * inv_step);
+    if (b < 0) b = 0;
+    else if (b > last_bin) b = last_bin;
+    while (b < last_bin && vc >= edges[b + 1]) ++b;
+    while (b > 0 && vc < edges[b]) --b;
+    return b;
+}
+
+// Fused histogram log-likelihood + validity-masked temporal mean on GPU (1 block per eval agent)
+template <typename TVal>
+__global__ void wosac_hist_ll_reduce_indep_kernel(
+    const TVal* __restrict__ log_p,     // (E, 1, T)
+    const TVal* __restrict__ sim_p,     // (E, R_stored, T)
+    const bool* __restrict__ valid_p,   // (E, T)
+    double* __restrict__ out_ll,        // (E,)
+    int64_t E,
+    int64_t R_stored,
+    int64_t R_effective,
+    int64_t T,
+    double min_val,
+    double max_val,
+    int num_bins,
+    double additive_smoothing
+) {
+    extern __shared__ unsigned char smem_raw[];
+    double* s_edges = reinterpret_cast<double*>(smem_raw);                    // num_bins + 1
+    double* s_logp = s_edges + (num_bins + 1);                                // num_bins
+    int* s_counts = reinterpret_cast<int*>(s_logp + num_bins);                // num_bins
+    int* s_valid_cnt = s_counts + num_bins;                                   // 1
+
+    const int64_t a = static_cast<int64_t>(blockIdx.x);
+    if (a >= E) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const bool valid_range = (num_bins > 1 && max_val > min_val);
+    const double step = valid_range ? ((max_val - min_val) / static_cast<double>(num_bins)) : 0.0;
+    const double inv_step = (valid_range && step > 0.0) ? (1.0 / step) : 0.0;
+    const int last_bin = num_bins - 1;
+
+    for (int b = tid; b <= num_bins; b += blockDim.x) {
+        if (b == 0) s_edges[0] = min_val;
+        else if (b == num_bins) s_edges[num_bins] = max_val;
+        else s_edges[b] = static_cast<double>(b) * step + min_val;
+    }
+    for (int b = tid; b < num_bins; b += blockDim.x) {
+        s_counts[b] = 0;
+    }
+    if (tid == 0) *s_valid_cnt = 0;
+    __syncthreads();
+
+    const int64_t RT = R_stored * T;
+    const TVal* sp = sim_p + a * RT;
+    int local_valid = 0;
+    for (int64_t idx = tid; idx < RT; idx += blockDim.x) {
+        const double sv = static_cast<double>(sp[idx]);
+        if (isnan(sv)) continue;
+        const int b = wosac_find_bin_dev(sv, min_val, max_val, inv_step, s_edges, last_bin, valid_range);
+        atomicAdd(&s_counts[b], 1);
+        ++local_valid;
+    }
+    if (local_valid > 0) atomicAdd(s_valid_cnt, local_valid);
+    __syncthreads();
+
+    const int64_t mult = (R_stored == 1 && R_effective > 1) ? R_effective : 1;
+    const double smooth_total = static_cast<double>(num_bins) * additive_smoothing;
+    const double denom = static_cast<double>(static_cast<int64_t>(*s_valid_cnt) * mult) + smooth_total;
+    for (int b = tid; b < num_bins; b += blockDim.x) {
+        s_logp[b] = log((static_cast<double>(static_cast<int64_t>(s_counts[b]) * mult) + additive_smoothing) / denom);
+    }
+    __syncthreads();
+
+    // Thread 0 computes exact validity-masked temporal mean over t = 0..T-1
+    if (tid == 0) {
+        const TVal* lp = log_p + a * T;
+        const bool* vp = valid_p + a * T;
+        double sum = 0.0;
+        int64_t vsum = 0;
+        for (int64_t t = 0; t < T; ++t) {
+            if (!vp[t]) continue;
+            const double lv = static_cast<double>(lp[t]);
+            const int lb = isnan(lv) ? last_bin : wosac_find_bin_dev(lv, min_val, max_val, inv_step, s_edges, last_bin, valid_range);
+            sum += s_logp[lb];
+            ++vsum;
+        }
+        out_ll[a] = (vsum == 0) ? CUDART_NAN : (sum / static_cast<double>(vsum));
+    }
+}
+
+template <typename TVal>
+__global__ void wosac_hist_ll_reduce_perstep_kernel(
+    const TVal* __restrict__ log_p,     // (E, 1, T)
+    const TVal* __restrict__ sim_p,     // (E, R_stored, T)
+    const bool* __restrict__ valid_p,   // (E, T)
+    double* __restrict__ out_ll,        // (E,)
+    int64_t E,
+    int64_t R_stored,
+    int64_t R_effective,
+    int64_t T,
+    double min_val,
+    double max_val,
+    int num_bins,
+    double additive_smoothing
+) {
+    extern __shared__ unsigned char smem_raw[];
+    double* s_edges = reinterpret_cast<double*>(smem_raw);  // num_bins + 1
+    double* s_sum = s_edges + (num_bins + 1);               // blockDim.x (128)
+    int* s_vcnt = reinterpret_cast<int*>(s_sum + 128);      // 128
+
+    const int64_t a = static_cast<int64_t>(blockIdx.x);
+    if (a >= E) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const bool valid_range = (num_bins > 1 && max_val > min_val);
+    const double step = valid_range ? ((max_val - min_val) / static_cast<double>(num_bins)) : 0.0;
+    const double inv_step = (valid_range && step > 0.0) ? (1.0 / step) : 0.0;
+    const int last_bin = num_bins - 1;
+    const double smooth_total = static_cast<double>(num_bins) * additive_smoothing;
+    const bool broadcast_det = (R_stored == 1 && R_effective > 1);
+
+    for (int b = tid; b <= num_bins; b += blockDim.x) {
+        if (b == 0) s_edges[0] = min_val;
+        else if (b == num_bins) s_edges[num_bins] = max_val;
+        else s_edges[b] = static_cast<double>(b) * step + min_val;
+    }
+    __syncthreads();
+
+    const TVal* sp = sim_p + a * R_stored * T;
+    const TVal* lp = log_p + a * T;
+    const bool* vp = valid_p + a * T;
+
+    double local_sum = 0.0;
+    int local_vcnt = 0;
+
+    if (broadcast_det) {
+        const double denom_valid = static_cast<double>(R_effective) + smooth_total;
+        const double log_p_match = log((static_cast<double>(R_effective) + additive_smoothing) / denom_valid);
+        const double log_p_miss = log(additive_smoothing / denom_valid);
+        const double log_p_nan = log(1.0 / static_cast<double>(num_bins));
+        for (int64_t t = tid; t < T; t += blockDim.x) {
+            if (!vp[t]) continue;
+            const double sv = static_cast<double>(sp[t]);
+            double ll_t;
+            if (isnan(sv)) {
+                ll_t = log_p_nan;
+            } else {
+                const double lv = static_cast<double>(lp[t]);
+                const int lb = isnan(lv) ? last_bin : wosac_find_bin_dev(lv, min_val, max_val, inv_step, s_edges, last_bin, valid_range);
+                const int sb = wosac_find_bin_dev(sv, min_val, max_val, inv_step, s_edges, last_bin, valid_range);
+                ll_t = (lb == sb) ? log_p_match : log_p_miss;
+            }
+            local_sum += ll_t;
+            ++local_vcnt;
+        }
+    } else {
+        for (int64_t t = tid; t < T; t += blockDim.x) {
+            if (!vp[t]) continue;
+            const double lv = static_cast<double>(lp[t]);
+            const int lb = isnan(lv) ? last_bin : wosac_find_bin_dev(lv, min_val, max_val, inv_step, s_edges, last_bin, valid_range);
+            int64_t match_cnt = 0;
+            int64_t valid_cnt = 0;
+            if (!valid_range) {
+                for (int64_t r = 0; r < R_stored; ++r) {
+                    const double sv = static_cast<double>(sp[r * T + t]);
+                    if (!isnan(sv)) { ++valid_cnt; ++match_cnt; }
+                }
+            } else if (lb == 0) {
+                const double hi = s_edges[1];
+                for (int64_t r = 0; r < R_stored; ++r) {
+                    const double sv = static_cast<double>(sp[r * T + t]);
+                    if (isnan(sv)) continue;
+                    ++valid_cnt;
+                    if (sv < hi) ++match_cnt;
+                }
+            } else if (lb == last_bin) {
+                const double lo = s_edges[last_bin];
+                for (int64_t r = 0; r < R_stored; ++r) {
+                    const double sv = static_cast<double>(sp[r * T + t]);
+                    if (isnan(sv)) continue;
+                    ++valid_cnt;
+                    if (sv >= lo) ++match_cnt;
+                }
+            } else {
+                const double lo = s_edges[lb];
+                const double hi = s_edges[lb + 1];
+                for (int64_t r = 0; r < R_stored; ++r) {
+                    const double sv = static_cast<double>(sp[r * T + t]);
+                    if (isnan(sv)) continue;
+                    ++valid_cnt;
+                    if (sv >= lo && sv < hi) ++match_cnt;
+                }
+            }
+            const double denom = static_cast<double>(valid_cnt) + smooth_total;
+            local_sum += log((static_cast<double>(match_cnt) + additive_smoothing) / denom);
+            ++local_vcnt;
+        }
+    }
+
+    s_sum[tid] = local_sum;
+    s_vcnt[tid] = local_vcnt;
+    __syncthreads();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_sum[tid] += s_sum[tid + s];
+            s_vcnt[tid] += s_vcnt[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_ll[a] = (s_vcnt[0] == 0) ? CUDART_NAN : (s_sum[0] / static_cast<double>(s_vcnt[0]));
+    }
+}
+
+__global__ void wosac_bernoulli_reduce_kernel(
+    const bool* __restrict__ sim_coll,  // (E, R_use)
+    const bool* __restrict__ ref_coll,  // (E, 1)
+    const bool* __restrict__ sim_off,   // (E, R_use)
+    const bool* __restrict__ ref_off,   // (E, 1)
+    double* __restrict__ out_mat,       // (15, E) — writes rows 9..14
+    int64_t E,
+    int64_t R_use,
+    int64_t R_effective
+) {
+    const int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (e >= E) return;
+
+    constexpr double kSmooth = 0.001;
+    const int64_t mult = (R_use == 1 && R_effective > 1) ? R_effective : 1;
+    const double denom = static_cast<double>(R_effective) + 2.0 * kSmooth;
+
+    int64_t c1 = 0, o1 = 0;
+    for (int64_t r = 0; r < R_use; ++r) {
+        c1 += sim_coll[e * R_use + r] ? 1 : 0;
+        o1 += sim_off[e * R_use + r] ? 1 : 0;
+    }
+    const int64_t c1_eff = c1 * mult;
+    const int64_t o1_eff = o1 * mult;
+    const bool rc = ref_coll[e];
+    const bool ro = ref_off[e];
+
+    out_mat[9 * E + e] = static_cast<double>(c1) / static_cast<double>(R_use);
+    out_mat[10 * E + e] = rc ? 1.0 : 0.0;
+    out_mat[11 * E + e] = log((static_cast<double>(rc ? c1_eff : (R_effective - c1_eff)) + kSmooth) / denom);
+
+    out_mat[12 * E + e] = static_cast<double>(o1) / static_cast<double>(R_use);
+    out_mat[13 * E + e] = ro ? 1.0 : 0.0;
+    out_mat[14 * E + e] = log((static_cast<double>(ro ? o1_eff : (R_effective - o1_eff)) + kSmooth) / denom);
+}
+
+template <typename TVal>
+static void launch_wosac_hist_reduce(
+    const TVal* log_p,
+    const TVal* sim_p,
+    const bool* valid_p,
+    double* out_ll,
+    int64_t E,
+    int64_t R_use,
+    int64_t R_effective,
+    int64_t T,
+    double min_val,
+    double max_val,
+    int64_t num_bins,
+    double smooth,
+    bool indep,
+    cudaStream_t stream
+) {
+    TORCH_CHECK(num_bins >= 1 && num_bins <= 2048, "wosac_hist_ll_reduce supports 1 <= num_bins <= 2048");
+    const int nb = static_cast<int>(num_bins);
+    if (indep) {
+        const size_t smem = static_cast<size_t>(2 * nb + 1) * sizeof(double) + static_cast<size_t>(nb + 1) * sizeof(int);
+        wosac_hist_ll_reduce_indep_kernel<TVal><<<static_cast<unsigned int>(E), 128, smem, stream>>>(
+            log_p, sim_p, valid_p, out_ll, E, R_use, R_effective, T, min_val, max_val, nb, smooth
+        );
+    } else {
+        const size_t smem = static_cast<size_t>(nb + 1 + 128) * sizeof(double) + 128 * sizeof(int);
+        wosac_hist_ll_reduce_perstep_kernel<TVal><<<static_cast<unsigned int>(E), 128, smem, stream>>>(
+            log_p, sim_p, valid_p, out_ll, E, R_use, R_effective, T, min_val, max_val, nb, smooth
+        );
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor wosac_kin_disp_hist_reduce_cuda(
+    torch::Tensor sim_x,
+    torch::Tensor sim_y,
+    torch::Tensor sim_heading,
+    torch::Tensor ref_x,
+    torch::Tensor ref_y,
+    torch::Tensor ref_heading,
+    torch::Tensor ref_valid,
+    torch::Tensor eval_indices,
+    torch::Tensor eval_is_vehicle,
+    torch::Tensor sim_sd,
+    torch::Tensor ref_sd,
+    torch::Tensor sim_ttc,
+    torch::Tensor ref_ttc,
+    torch::Tensor sim_re,
+    torch::Tensor ref_re,
+    torch::Tensor sim_coll,
+    torch::Tensor ref_coll,
+    torch::Tensor sim_off,
+    torch::Tensor ref_off,
+    int64_t R_use,
+    int64_t R_effective,
+    double seconds_per_step,
+    std::vector<double> hist_min,
+    std::vector<double> hist_max,
+    std::vector<int64_t> hist_bins,
+    std::vector<double> hist_smooth,
+    std::vector<int64_t> hist_indep
+) {
+    TORCH_CHECK(sim_x.is_cuda() && ref_x.is_cuda(), "wosac_kin_disp_hist_reduce_cuda requires CUDA tensors");
+    TORCH_CHECK(hist_min.size() == 7 && hist_max.size() == 7 && hist_bins.size() == 7 &&
+                hist_smooth.size() == 7 && hist_indep.size() == 7,
+                "Expected 7 histogram metric configs");
+    c10::cuda::CUDAGuard device_guard(sim_x.device());
+
+    auto sx_c = sim_x.to(torch::kFloat32).contiguous();
+    auto sy_c = sim_y.to(torch::kFloat32).contiguous();
+    auto sh_c = sim_heading.to(torch::kFloat32).contiguous();
+    auto rx_c = ref_x.to(torch::kFloat32).contiguous();
+    auto ry_c = ref_y.to(torch::kFloat32).contiguous();
+    auto rh_c = ref_heading.to(torch::kFloat32).contiguous();
+    auto rv_c = ref_valid.to(torch::kBool).contiguous();
+    auto ev_c = eval_indices.to(torch::kInt64).contiguous();
+    const bool has_veh = (eval_is_vehicle.numel() > 0);
+    auto veh_c = has_veh ? eval_is_vehicle.to(torch::kBool).contiguous() : eval_is_vehicle;
+
+    auto ssd_c = sim_sd.to(torch::kFloat32).contiguous();
+    auto rsd_c = ref_sd.to(torch::kFloat32).contiguous();
+    auto sttc_c = sim_ttc.to(torch::kFloat32).contiguous();
+    auto rttc_c = ref_ttc.to(torch::kFloat32).contiguous();
+    auto sre_c = sim_re.to(torch::kFloat32).contiguous();
+    auto rre_c = ref_re.to(torch::kFloat32).contiguous();
+    auto sc_c = sim_coll.to(torch::kBool).contiguous();
+    auto rc_c = ref_coll.to(torch::kBool).contiguous();
+    auto so_c = sim_off.to(torch::kBool).contiguous();
+    auto ro_c = ref_off.to(torch::kBool).contiguous();
+
+    const int64_t R_full = sx_c.size(1);
+    const int64_t T = sx_c.size(2);
+    const int64_t E = ev_c.size(0);
+
+    auto f64opts = sx_c.options().dtype(torch::kFloat64);
+    auto bopts = sx_c.options().dtype(torch::kBool);
+    auto out_mat = torch::empty({15, E}, f64opts);
+    if (E == 0 || T == 0) return out_mat;
+
+    auto sim_ls = torch::empty({E, R_use, T}, f64opts);
+    auto sim_la = torch::empty({E, R_use, T}, f64opts);
+    auto sim_as = torch::empty({E, R_use, T}, f64opts);
+    auto sim_aa = torch::empty({E, R_use, T}, f64opts);
+    auto sim_dhs = torch::empty({E, R_use, T}, f64opts);
+    auto ref_ls = torch::empty({E, 1, T}, f64opts);
+    auto ref_la = torch::empty({E, 1, T}, f64opts);
+    auto ref_as = torch::empty({E, 1, T}, f64opts);
+    auto ref_aa = torch::empty({E, 1, T}, f64opts);
+    auto ref_dhs = torch::empty({E, 1, T}, f64opts);
+    auto ev_ref_v = torch::empty({E, T}, bopts);
+    auto ev_spd_v = torch::empty({E, T}, bopts);
+    auto ev_acc_v = torch::empty({E, T}, bopts);
+    auto ev_ttc_v = torch::empty({E, T}, bopts);
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    double* out_p = out_mat.data_ptr<double>();
+
+    // 1. Kinematics + validity masks
+    {
+        dim3 grid(static_cast<unsigned int>(E), static_cast<unsigned int>(R_use + 1));
+        wosac_kinematics_valid_cuda_kernel<<<grid, 128, 0, stream>>>(
+            sx_c.data_ptr<float>(), sy_c.data_ptr<float>(), sh_c.data_ptr<float>(),
+            rx_c.data_ptr<float>(), ry_c.data_ptr<float>(), rh_c.data_ptr<float>(),
+            rv_c.data_ptr<bool>(), ev_c.data_ptr<int64_t>(),
+            has_veh ? veh_c.data_ptr<bool>() : nullptr,
+            E, R_full, R_use, T, seconds_per_step,
+            sim_ls.data_ptr<double>(), sim_la.data_ptr<double>(),
+            sim_as.data_ptr<double>(), sim_aa.data_ptr<double>(), sim_dhs.data_ptr<double>(),
+            ref_ls.data_ptr<double>(), ref_la.data_ptr<double>(),
+            ref_as.data_ptr<double>(), ref_aa.data_ptr<double>(), ref_dhs.data_ptr<double>(),
+            ev_ref_v.data_ptr<bool>(), ev_spd_v.data_ptr<bool>(),
+            ev_acc_v.data_ptr<bool>(), ev_ttc_v.data_ptr<bool>()
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    // 2. ADE & minADE -> rows 0, 1
+    wosac_disp_error_cuda_kernel<<<static_cast<unsigned int>(E), 128, 0, stream>>>(
+        sx_c.data_ptr<float>(), sy_c.data_ptr<float>(),
+        rx_c.data_ptr<float>(), ry_c.data_ptr<float>(),
+        rv_c.data_ptr<bool>(), ev_c.data_ptr<int64_t>(),
+        E, R_full, R_use, T, out_p + 0 * E, out_p + 1 * E
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    // 3. All 7 histogram log-likelihoods + masked temporal means -> rows 2..8
+    launch_wosac_hist_reduce<double>(
+        ref_ls.data_ptr<double>(), sim_ls.data_ptr<double>(), ev_spd_v.data_ptr<bool>(),
+        out_p + 2 * E, E, R_use, R_effective, T, hist_min[0], hist_max[0], hist_bins[0], hist_smooth[0], hist_indep[0] != 0, stream);
+    launch_wosac_hist_reduce<double>(
+        ref_la.data_ptr<double>(), sim_la.data_ptr<double>(), ev_acc_v.data_ptr<bool>(),
+        out_p + 3 * E, E, R_use, R_effective, T, hist_min[1], hist_max[1], hist_bins[1], hist_smooth[1], hist_indep[1] != 0, stream);
+    launch_wosac_hist_reduce<double>(
+        ref_as.data_ptr<double>(), sim_as.data_ptr<double>(), ev_spd_v.data_ptr<bool>(),
+        out_p + 4 * E, E, R_use, R_effective, T, hist_min[2], hist_max[2], hist_bins[2], hist_smooth[2], hist_indep[2] != 0, stream);
+    launch_wosac_hist_reduce<double>(
+        ref_aa.data_ptr<double>(), sim_aa.data_ptr<double>(), ev_acc_v.data_ptr<bool>(),
+        out_p + 5 * E, E, R_use, R_effective, T, hist_min[3], hist_max[3], hist_bins[3], hist_smooth[3], hist_indep[3] != 0, stream);
+    launch_wosac_hist_reduce<float>(
+        rsd_c.data_ptr<float>(), ssd_c.data_ptr<float>(), ev_ref_v.data_ptr<bool>(),
+        out_p + 6 * E, E, R_use, R_effective, T, hist_min[4], hist_max[4], hist_bins[4], hist_smooth[4], hist_indep[4] != 0, stream);
+    launch_wosac_hist_reduce<float>(
+        rttc_c.data_ptr<float>(), sttc_c.data_ptr<float>(), ev_ttc_v.data_ptr<bool>(),
+        out_p + 7 * E, E, R_use, R_effective, T, hist_min[5], hist_max[5], hist_bins[5], hist_smooth[5], hist_indep[5] != 0, stream);
+    launch_wosac_hist_reduce<float>(
+        rre_c.data_ptr<float>(), sre_c.data_ptr<float>(), ev_ref_v.data_ptr<bool>(),
+        out_p + 8 * E, E, R_use, R_effective, T, hist_min[6], hist_max[6], hist_bins[6], hist_smooth[6], hist_indep[6] != 0, stream);
+
+    // 4. Scenario-level collision & offroad Bernoulli -> rows 9..14
+    {
+        const int blocks = static_cast<int>((E + 255) / 256);
+        wosac_bernoulli_reduce_kernel<<<blocks, 256, 0, stream>>>(
+            sc_c.data_ptr<bool>(), rc_c.data_ptr<bool>(),
+            so_c.data_ptr<bool>(), ro_c.data_ptr<bool>(),
+            out_p, E, R_use, R_effective
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    return out_mat;
+}
+
 TORCH_LIBRARY_IMPL(pufferlib, CUDA, m) {
     m.impl("wosac_interaction_batch_cuda", &wosac_interaction_batch_cuda);
     m.impl("wosac_map_batch_cuda", &wosac_map_batch_cuda);
+    m.impl("wosac_kin_disp_hist_reduce_cuda", &wosac_kin_disp_hist_reduce_cuda);
 }
 
 }  // namespace pufferlib

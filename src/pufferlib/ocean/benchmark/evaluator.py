@@ -201,8 +201,9 @@ def _get_wosac_batch_cuda_ops():
                 pack_op = getattr(torch.ops.pufferlib, "wosac_pack_road_segments_cpu", None)
                 inter_cu = getattr(torch.ops.pufferlib, "wosac_interaction_batch_cuda", None)
                 map_cu = getattr(torch.ops.pufferlib, "wosac_map_batch_cuda", None)
+                reduce_cu = getattr(torch.ops.pufferlib, "wosac_kin_disp_hist_reduce_cuda", None)
                 if pack_op is not None and inter_cu is not None and map_cu is not None:
-                    _WOSAC_BATCH_CUDA_OPS = (*cpu_ops, pack_op, inter_cu, map_cu)
+                    _WOSAC_BATCH_CUDA_OPS = (*cpu_ops, pack_op, inter_cu, map_cu, reduce_cu)
         except (ImportError, AttributeError):
             _WOSAC_BATCH_CUDA_OPS = None
     return _WOSAC_BATCH_CUDA_OPS
@@ -1189,6 +1190,7 @@ class WOSACEvaluator:
             pack_road_op,
             interaction_cuda_op,
             map_cuda_op,
+            reduce_cuda_op,
         ) = cuda_ops
 
         assert np.array_equal(simulated_trajectories["id"][:, 0:1, 0], ground_truth_trajectories["id"]), (
@@ -1322,101 +1324,153 @@ class WOSACEvaluator:
             r_sim_use, 0.0,
         )
 
-        # Overlap CPU kinematics, ADE/minADE, and kinematic histograms while GPU runs interaction + map!
-        sim_ls_t, sim_la_t, sim_as_t, sim_aa_t = kinematic_mt_op(
-            sim_x_t, sim_y_t, sim_h_t, ev_idx_t, r_sim_use, 0.1, cpu_nw
-        )
-        ref_ls_t, ref_la_t, ref_as_t, ref_aa_t = kinematic_mt_op(
-            ref_x_t, ref_y_t, ref_h_t, ev_idx_t, 1, 0.1, cpu_nw
-        )
-        eval_ref_valid = ref_valid_bool[eval_indices]
-        speed_validity, acceleration_validity = metrics.compute_kinematic_validity(eval_ref_valid)
-        ade_t, min_ade_t = disp_mt_op(sim_x_t, sim_y_t, ref_x_t, ref_y_t, ref_v_t, ev_idx_t, r_sim_use, cpu_nw)
-        ade = ade_t.numpy()
-        min_ade = min_ade_t.numpy()
+        if reduce_cuda_op is not None:
+            # Full-GPU kinematics + ADE/minADE + 7x histogram LL + 2x Bernoulli -> ONE ~150 KB D2H copy!
+            _hist_names = (
+                "linear_speed",
+                "linear_acceleration",
+                "angular_speed",
+                "angular_acceleration",
+                "distance_to_nearest_object",
+                "time_to_collision",
+                "distance_to_road_edge",
+            )
+            h_min, h_max, h_bins, h_smooth, h_indep = [], [], [], [], []
+            for _hn in _hist_names:
+                _mv, _xv, _nb, _sm, _ind = self._get_histogram_params(_hn)
+                h_min.append(float(_mv))
+                h_max.append(float(_xv))
+                h_bins.append(int(_nb))
+                h_smooth.append(float(_sm))
+                h_indep.append(1 if bool(_ind) else 0)
+            if is_vehicle is not None:
+                ev_is_veh_g = torch.from_numpy(
+                    np.ascontiguousarray(np.asarray(is_vehicle)[eval_indices].reshape(-1), dtype=bool)
+                ).to(dev, non_blocking=True)
+            else:
+                ev_is_veh_g = torch.empty((0,), dtype=torch.bool, device=dev)
 
-        def _hist_ll(name: str, ref_t: torch.Tensor, sim_t: torch.Tensor) -> np.ndarray:
-            min_v, max_v, n_bins, smooth, indep = self._get_histogram_params(name)
-            return hist_mt_op(
-                ref_t, sim_t, num_rollouts,
-                float(min_v), float(max_v), int(n_bins), float(smooth), bool(indep), cpu_nw,
-            ).numpy()
+            out_mat_np = reduce_cuda_op(
+                sim_x_g, sim_y_g, sim_h_g,
+                ref_x_g, ref_y_g, ref_h_g, ref_v_g,
+                ev_idx_g, ev_is_veh_g,
+                sim_sd_g, ref_sd_g, sim_ttc_g, ref_ttc_g, sim_re_g, ref_re_g,
+                sim_coll_g, ref_coll_g, sim_off_g, ref_off_g,
+                r_sim_use, num_rollouts, 0.1,
+                h_min, h_max, h_bins, h_smooth, h_indep,
+            ).cpu().numpy()
 
-        linear_speed_ll = _hist_ll("linear_speed", ref_ls_t, sim_ls_t)
-        linear_accel_ll = _hist_ll("linear_acceleration", ref_la_t, sim_la_t)
-        angular_speed_ll = _hist_ll("angular_speed", ref_as_t, sim_as_t)
-        angular_accel_ll = _hist_ll("angular_acceleration", ref_aa_t, sim_aa_t)
-
-        # Retrieve compact GPU interaction & map outputs
-        sim_sd_t = sim_sd_g.cpu()
-        sim_coll_ind_t = sim_coll_g.cpu()
-        sim_ttc_t = sim_ttc_g.cpu()
-        ref_sd_t = ref_sd_g.cpu()
-        ref_coll_ind_t = ref_coll_g.cpu()
-        ref_ttc_t = ref_ttc_g.cpu()
-        sim_re_t = sim_re_g.cpu()
-        sim_off_ind_t = sim_off_g.cpu()
-        ref_re_t = ref_re_g.cpu()
-        ref_off_ind_t = ref_off_g.cpu()
-
-        dist_obj_ll = _hist_ll("distance_to_nearest_object", ref_sd_t, sim_sd_t)
-        ttc_ll = _hist_ll("time_to_collision", ref_ttc_t, sim_ttc_t)
-        dist_re_ll = _hist_ll("distance_to_road_edge", ref_re_t, sim_re_t)
-
-        speed_log_ll = metrics._reduce_average_with_validity(linear_speed_ll, speed_validity[:, 0, :], axis=1)
-        accel_log_ll = metrics._reduce_average_with_validity(linear_accel_ll, acceleration_validity[:, 0, :], axis=1)
-        angular_speed_log_ll = metrics._reduce_average_with_validity(angular_speed_ll, speed_validity[:, 0, :], axis=1)
-        angular_accel_log_ll = metrics._reduce_average_with_validity(
-            angular_accel_ll, acceleration_validity[:, 0, :], axis=1
-        )
-        distance_to_nearest_object_log_ll = metrics._reduce_average_with_validity(
-            dist_obj_ll, eval_ref_valid[:, 0, :], axis=1
-        )
-        if is_vehicle is not None:
-            eval_is_vehicle = np.asarray(is_vehicle)[eval_indices]
-            ttc_valid = eval_ref_valid & eval_is_vehicle.reshape(-1, 1, 1).astype(bool)
+            ade = out_mat_np[0]
+            min_ade = out_mat_np[1]
+            speed_log_ll = out_mat_np[2]
+            accel_log_ll = out_mat_np[3]
+            angular_speed_log_ll = out_mat_np[4]
+            angular_accel_log_ll = out_mat_np[5]
+            distance_to_nearest_object_log_ll = out_mat_np[6]
+            time_to_collision_log_ll = out_mat_np[7]
+            distance_to_road_edge_log_ll = out_mat_np[8]
+            sim_num_collisions = out_mat_np[9]
+            ref_num_collisions = out_mat_np[10]
+            collision_log_ll = out_mat_np[11]
+            sim_num_offroad = out_mat_np[12]
+            ref_num_offroad = out_mat_np[13]
+            offroad_log_ll = out_mat_np[14]
         else:
-            ttc_valid = eval_ref_valid
-        time_to_collision_log_ll = metrics._reduce_average_with_validity(ttc_ll, ttc_valid[:, 0, :], axis=1)
-        distance_to_road_edge_log_ll = metrics._reduce_average_with_validity(
-            dist_re_ll, eval_ref_valid[:, 0, :], axis=1
-        )
+            # Overlap CPU kinematics, ADE/minADE, and kinematic histograms while GPU runs interaction + map!
+            sim_ls_t, sim_la_t, sim_as_t, sim_aa_t = kinematic_mt_op(
+                sim_x_t, sim_y_t, sim_h_t, ev_idx_t, r_sim_use, 0.1, cpu_nw
+            )
+            ref_ls_t, ref_la_t, ref_as_t, ref_aa_t = kinematic_mt_op(
+                ref_x_t, ref_y_t, ref_h_t, ev_idx_t, 1, 0.1, cpu_nw
+            )
+            eval_ref_valid = ref_valid_bool[eval_indices]
+            speed_validity, acceleration_validity = metrics.compute_kinematic_validity(eval_ref_valid)
+            ade_t, min_ade_t = disp_mt_op(sim_x_t, sim_y_t, ref_x_t, ref_y_t, ref_v_t, ev_idx_t, r_sim_use, cpu_nw)
+            ade = ade_t.numpy()
+            min_ade = min_ade_t.numpy()
 
-        sim_coll_np = sim_coll_ind_t.numpy()
-        ref_coll_np = ref_coll_ind_t.numpy()
-        if identical_rollouts:
-            sim_coll_full = np.broadcast_to(sim_coll_np, (E, num_rollouts))
-            sim_num_collisions = sim_coll_np[:, 0].astype(np.float64)
-        else:
-            sim_coll_full = sim_coll_np
-            sim_num_collisions = np.mean(sim_coll_np, axis=1)
-        ref_num_collisions = np.mean(ref_coll_np, axis=1)
-        collision_log_ll = estimators.log_likelihood_estimate_scenario_level(
-            log_values=ref_coll_np[:, 0],
-            sim_values=sim_coll_full,
-            min_val=0.0,
-            max_val=1.0,
-            num_bins=2,
-            use_bernoulli=True,
-        )
+            def _hist_ll(name: str, ref_t: torch.Tensor, sim_t: torch.Tensor) -> np.ndarray:
+                min_v, max_v, n_bins, smooth, indep = self._get_histogram_params(name)
+                return hist_mt_op(
+                    ref_t, sim_t, num_rollouts,
+                    float(min_v), float(max_v), int(n_bins), float(smooth), bool(indep), cpu_nw,
+                ).numpy()
 
-        sim_off_np = sim_off_ind_t.numpy()
-        ref_off_np = ref_off_ind_t.numpy()
-        if identical_rollouts:
-            sim_off_full = np.broadcast_to(sim_off_np, (E, num_rollouts))
-            sim_num_offroad = sim_off_np[:, 0].astype(np.float64)
-        else:
-            sim_off_full = sim_off_np
-            sim_num_offroad = np.mean(sim_off_np, axis=1)
-        ref_num_offroad = np.mean(ref_off_np, axis=1)
-        offroad_log_ll = estimators.log_likelihood_estimate_scenario_level(
-            log_values=ref_off_np[:, 0],
-            sim_values=sim_off_full,
-            min_val=0.0,
-            max_val=1.0,
-            num_bins=2,
-            use_bernoulli=True,
-        )
+            linear_speed_ll = _hist_ll("linear_speed", ref_ls_t, sim_ls_t)
+            linear_accel_ll = _hist_ll("linear_acceleration", ref_la_t, sim_la_t)
+            angular_speed_ll = _hist_ll("angular_speed", ref_as_t, sim_as_t)
+            angular_accel_ll = _hist_ll("angular_acceleration", ref_aa_t, sim_aa_t)
+
+            # Retrieve compact GPU interaction & map outputs
+            sim_sd_t = sim_sd_g.cpu()
+            sim_coll_ind_t = sim_coll_g.cpu()
+            sim_ttc_t = sim_ttc_g.cpu()
+            ref_sd_t = ref_sd_g.cpu()
+            ref_coll_ind_t = ref_coll_g.cpu()
+            ref_ttc_t = ref_ttc_g.cpu()
+            sim_re_t = sim_re_g.cpu()
+            sim_off_ind_t = sim_off_g.cpu()
+            ref_re_t = ref_re_g.cpu()
+            ref_off_ind_t = ref_off_g.cpu()
+
+            dist_obj_ll = _hist_ll("distance_to_nearest_object", ref_sd_t, sim_sd_t)
+            ttc_ll = _hist_ll("time_to_collision", ref_ttc_t, sim_ttc_t)
+            dist_re_ll = _hist_ll("distance_to_road_edge", ref_re_t, sim_re_t)
+
+            speed_log_ll = metrics._reduce_average_with_validity(linear_speed_ll, speed_validity[:, 0, :], axis=1)
+            accel_log_ll = metrics._reduce_average_with_validity(linear_accel_ll, acceleration_validity[:, 0, :], axis=1)
+            angular_speed_log_ll = metrics._reduce_average_with_validity(angular_speed_ll, speed_validity[:, 0, :], axis=1)
+            angular_accel_log_ll = metrics._reduce_average_with_validity(
+                angular_accel_ll, acceleration_validity[:, 0, :], axis=1
+            )
+            distance_to_nearest_object_log_ll = metrics._reduce_average_with_validity(
+                dist_obj_ll, eval_ref_valid[:, 0, :], axis=1
+            )
+            if is_vehicle is not None:
+                eval_is_vehicle = np.asarray(is_vehicle)[eval_indices]
+                ttc_valid = eval_ref_valid & eval_is_vehicle.reshape(-1, 1, 1).astype(bool)
+            else:
+                ttc_valid = eval_ref_valid
+            time_to_collision_log_ll = metrics._reduce_average_with_validity(ttc_ll, ttc_valid[:, 0, :], axis=1)
+            distance_to_road_edge_log_ll = metrics._reduce_average_with_validity(
+                dist_re_ll, eval_ref_valid[:, 0, :], axis=1
+            )
+
+            sim_coll_np = sim_coll_ind_t.numpy()
+            ref_coll_np = ref_coll_ind_t.numpy()
+            if identical_rollouts:
+                sim_coll_full = np.broadcast_to(sim_coll_np, (E, num_rollouts))
+                sim_num_collisions = sim_coll_np[:, 0].astype(np.float64)
+            else:
+                sim_coll_full = sim_coll_np
+                sim_num_collisions = np.mean(sim_coll_np, axis=1)
+            ref_num_collisions = np.mean(ref_coll_np, axis=1)
+            collision_log_ll = estimators.log_likelihood_estimate_scenario_level(
+                log_values=ref_coll_np[:, 0],
+                sim_values=sim_coll_full,
+                min_val=0.0,
+                max_val=1.0,
+                num_bins=2,
+                use_bernoulli=True,
+            )
+
+            sim_off_np = sim_off_ind_t.numpy()
+            ref_off_np = ref_off_ind_t.numpy()
+            if identical_rollouts:
+                sim_off_full = np.broadcast_to(sim_off_np, (E, num_rollouts))
+                sim_num_offroad = sim_off_np[:, 0].astype(np.float64)
+            else:
+                sim_off_full = sim_off_np
+                sim_num_offroad = np.mean(sim_off_np, axis=1)
+            ref_num_offroad = np.mean(ref_off_np, axis=1)
+            offroad_log_ll = estimators.log_likelihood_estimate_scenario_level(
+                log_values=ref_off_np[:, 0],
+                sim_values=sim_off_full,
+                min_val=0.0,
+                max_val=1.0,
+                num_bins=2,
+                use_bernoulli=True,
+            )
 
         eval_agent_ids = np.asarray(ground_truth_trajectories["id"])[eval_indices]
         eval_scenario_ids = scenario_ids[eval_indices]

@@ -202,7 +202,7 @@ inline void cublas_bmm_nn(
 // Eliminates CUDA 13.x cuBLAS ampere_sgemm_64x64_tn heuristic cliff (~80us -> ~2.5us
 // at M=129..239, N=256) AND fuses away separate bias/ReLU & KV cache copy launches!
 // ============================================================================
-template <bool DO_RELU, bool WRITE_KV>
+template <bool DO_RELU, bool WRITE_KV, bool FUSE_LN = false>
 __global__ void gemm_nt_k64_bias_kernel(
     const float* __restrict__ X,       // (M, 64) 16B aligned
     const float* __restrict__ W,       // (N, 64) 16B aligned
@@ -214,7 +214,10 @@ __global__ void gemm_nt_k64_bias_kernel(
     int kv_col_lo,
     int kv_col_hi,
     int64_t M,
-    int N
+    int N,
+    const float* __restrict__ ln_g = nullptr,
+    const float* __restrict__ ln_b = nullptr,
+    float ln_eps = 1e-5f
 ) {
     __shared__ float sX[16][64];
     __shared__ float sW[32][65];  // +1 pad eliminates 32-way bank conflicts on sW[tx][k]
@@ -224,19 +227,43 @@ __global__ void gemm_nt_k64_bias_kernel(
     const int tid = (ty << 5) + tx;  // 0..127
     const int n0 = static_cast<int>(blockIdx.x) << 5;
     const int64_t m0 = static_cast<int64_t>(blockIdx.y) << 4;
+    const int r0 = ty << 2;
 
-    // Load sX[16][64] (256 float4s, 2 per thread)
-    #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int idx = tid + (j << 7);
-        const int r = idx >> 4;       // 0..15
-        const int c4 = idx & 15;      // 0..15
-        const int64_t m = m0 + r;
-        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (m < M) {
-            v = reinterpret_cast<const float4*>(X + m * 64)[c4];
+    if constexpr (FUSE_LN) {
+        const float g_lo = ln_g[tx], g_hi = ln_g[tx + 32];
+        const float b_lo = ln_b[tx], b_hi = ln_b[tx + 32];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int64_t m = m0 + r0 + i;
+            if (m < M) {
+                const float* __restrict__ xrow = X + m * 64;
+                const float v_lo = xrow[tx];
+                const float v_hi = xrow[tx + 32];
+                const float mean = warp_reduce_sum(v_lo + v_hi) * (1.0f / 64.0f);
+                const float d_lo = v_lo - mean;
+                const float d_hi = v_hi - mean;
+                const float inv = rsqrtf(warp_reduce_sum(d_lo * d_lo + d_hi * d_hi) * (1.0f / 64.0f) + ln_eps);
+                sX[r0 + i][tx] = fmaf(d_lo * inv, g_lo, b_lo);
+                sX[r0 + i][tx + 32] = fmaf(d_hi * inv, g_hi, b_hi);
+            } else {
+                sX[r0 + i][tx] = 0.0f;
+                sX[r0 + i][tx + 32] = 0.0f;
+            }
         }
-        reinterpret_cast<float4*>(&sX[r][0])[c4] = v;
+    } else {
+        // Load sX[16][64] (256 float4s, 2 per thread)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int idx = tid + (j << 7);
+            const int r = idx >> 4;       // 0..15
+            const int c4 = idx & 15;      // 0..15
+            const int64_t m = m0 + r;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (m < M) {
+                v = reinterpret_cast<const float4*>(X + m * 64)[c4];
+            }
+            reinterpret_cast<float4*>(&sX[r][0])[c4] = v;
+        }
     }
 
     // Load sW[32][64] (512 float4s, 4 per thread; N is a multiple of 32)
@@ -254,7 +281,6 @@ __global__ void gemm_nt_k64_bias_kernel(
     }
     __syncthreads();
 
-    const int r0 = ty << 2;
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     #pragma unroll 8
     for (int k = 0; k < 64; ++k) {
@@ -287,8 +313,770 @@ __global__ void gemm_nt_k64_bias_kernel(
 }
 
 inline bool can_use_gemm_nt_k64(int64_t M, int64_t N, int64_t K, const float* X, const float* W) {
-    return (K == 64) && (M > 0) && (M <= 4096) && (N > 0) && ((N & 31) == 0) &&
+    return (K == 64) && (M > 0) && (N > 0) && ((N & 31) == 0) &&
            (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(W)) & 15u) == 0u);
+}
+
+// Fused LayerNorm(X, ln_g, ln_b) -> NT GEMM (M, 64) @ (64, 64)^T -> Y(M, 64)
+// 64-row block tiling (8 warps x 8 rows/warp): 4x fewer W loads, 2x register reuse, 100% uniform load balance!
+__global__ void fused_ln_gemm_nt_k64_n64_kernel(
+    const float* __restrict__ X,     // (M, 64) 16B aligned
+    const float* __restrict__ ln_g,  // (64,)
+    const float* __restrict__ ln_b,  // (64,)
+    const float* __restrict__ W,     // (64, 64) 16B aligned
+    float* __restrict__ Y,           // (M, 64)
+    int64_t M,
+    float eps
+) {
+    __shared__ float sX[64][64];
+    __shared__ float sW[64][65];
+
+    const int tx = threadIdx.x;  // 0..31
+    const int ty = threadIdx.y;  // 0..7
+    const int tid = (ty << 5) + tx;  // 0..255
+    const int64_t m0 = static_cast<int64_t>(blockIdx.x) << 6;
+
+    // Load sW[64][64] (1024 float4s = 4 per thread across 256 threads)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int idx = tid + (j << 8);
+        const int r = idx >> 4;   // 0..63
+        const int c4 = idx & 15;  // 0..15
+        const float4 wv = reinterpret_cast<const float4*>(W + static_cast<int64_t>(r) * 64)[c4];
+        const int c = c4 << 2;
+        sW[r][c + 0] = wv.x;
+        sW[r][c + 1] = wv.y;
+        sW[r][c + 2] = wv.z;
+        sW[r][c + 3] = wv.w;
+    }
+
+    // Load X rows for warp ty (8 rows per warp, 2 cols per lane) and LayerNorm in registers -> sX
+    const int r0 = ty << 3;
+    const float g_lo = ln_g[tx], g_hi = ln_g[tx + 32];
+    const float b_lo = ln_b[tx], b_hi = ln_b[tx + 32];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < M) {
+            const float* __restrict__ xrow = X + m * 64;
+            const float v_lo = xrow[tx];
+            const float v_hi = xrow[tx + 32];
+            const float mean = warp_reduce_sum(v_lo + v_hi) * (1.0f / 64.0f);
+            const float d_lo = v_lo - mean;
+            const float d_hi = v_hi - mean;
+            const float inv = rsqrtf(warp_reduce_sum(d_lo * d_lo + d_hi * d_hi) * (1.0f / 64.0f) + eps);
+            sX[r0 + i][tx] = fmaf(d_lo * inv, g_lo, b_lo);
+            sX[r0 + i][tx + 32] = fmaf(d_hi * inv, g_hi, b_hi);
+        } else {
+            sX[r0 + i][tx] = 0.0f;
+            sX[r0 + i][tx + 32] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    float olo[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float ohi[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll 8
+    for (int k = 0; k < 64; ++k) {
+        const float wlo = sW[tx][k];
+        const float whi = sW[tx + 32][k];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float xv = sX[r0 + i][k];
+            olo[i] = fmaf(xv, wlo, olo[i]);
+            ohi[i] = fmaf(xv, whi, ohi[i]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < M) {
+            float* __restrict__ yrow = Y + m * 64;
+            yrow[tx] = olo[i];
+            yrow[tx + 32] = ohi[i];
+        }
+    }
+}
+
+// Fused Fourier sincosf + GEMM1 + bias + LN + ReLU + transpose h1_t(cn, D, 64) for F==64, H==64
+// 64-row block tiling (8 warps x 8 rows/warp, 2x32-freq streaming):
+// 4x fewer W0 loads, 2x higher register reuse, ~25 KB SMEM -> 3 blocks/SM (24 warps/SM)!
+__global__ void fused_fourier_sincos_gemm1_ln_relu_f64_h64_kernel(
+    const float* __restrict__ c_in,      // (cn, D)
+    const float* __restrict__ freq_2pi,  // (D, 64)
+    const float* __restrict__ w0,        // (D, feat_stride, 64) 16B aligned
+    const float* __restrict__ b0,        // (D, 64)
+    const float* __restrict__ ln_w,      // (D, 64)
+    const float* __restrict__ ln_b,      // (D, 64)
+    float* __restrict__ h1_t_out,        // (cn, D, 64)
+    int64_t cn,
+    int D,
+    int feat_stride,
+    float eps
+) {
+    __shared__ float s_freq[64];
+    __shared__ float s_c[64];
+    __shared__ float s_cos[64][32];
+    __shared__ float s_sin[64][32];
+    __shared__ float sW[32][64];
+
+    const int d = static_cast<int>(blockIdx.y);
+    const int tx = threadIdx.x;  // 0..31
+    const int ty = threadIdx.y;  // 0..7
+    const int tid = (ty << 5) + tx;  // 0..255
+    const int64_t m0 = static_cast<int64_t>(blockIdx.x) << 6;  // 64 rows per block
+
+    if (tid < 64) {
+        s_freq[tid] = freq_2pi[d * 64 + tid];
+    } else if (tid < 128) {
+        const int r = tid - 64;
+        const int64_t m = m0 + r;
+        s_c[r] = (m < cn) ? c_in[m * D + d] : 0.0f;
+    }
+    __syncthreads();
+
+    const int r0 = ty << 3;  // 8 rows per warp
+    float alo[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float ahi[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const float* __restrict__ w0_d = w0 + static_cast<int64_t>(d) * feat_stride * 64;
+
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int f_base = half << 5;  // 0 or 32
+        // Compute sincosf for 64 rows x 32 freqs = 2048 elements (8 per thread)
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int idx = tid + (j << 8);
+            const int r = idx >> 5;   // 0..63
+            const int f = idx & 31;   // 0..31
+            float sv, cv;
+            sincosf(s_c[r] * s_freq[f_base + f], &sv, &cv);
+            s_cos[r][f] = cv;
+            s_sin[r][f] = sv;
+        }
+        // Load W0[f_base .. f_base+31, 0..63] (512 float4s = 2 per thread)
+        const float* __restrict__ w0_cos = w0_d + f_base * 64;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int idx = tid + (j << 8);
+            const int r = idx >> 4;   // 0..31
+            const int c4 = idx & 15;  // 0..15
+            reinterpret_cast<float4*>(&sW[r][0])[c4] = reinterpret_cast<const float4*>(w0_cos + r * 64)[c4];
+        }
+        __syncthreads();
+
+        #pragma unroll 8
+        for (int k = 0; k < 32; ++k) {
+            const float wlo = sW[k][tx];
+            const float whi = sW[k][tx + 32];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float cv = s_cos[r0 + i][k];
+                alo[i] = fmaf(cv, wlo, alo[i]);
+                ahi[i] = fmaf(cv, whi, ahi[i]);
+            }
+        }
+        __syncthreads();
+
+        // Load W0[64 + f_base .. 64 + f_base + 31, 0..63]
+        const float* __restrict__ w0_sin = w0_d + (64 + f_base) * 64;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int idx = tid + (j << 8);
+            const int r = idx >> 4;
+            const int c4 = idx & 15;
+            reinterpret_cast<float4*>(&sW[r][0])[c4] = reinterpret_cast<const float4*>(w0_sin + r * 64)[c4];
+        }
+        __syncthreads();
+
+        #pragma unroll 8
+        for (int k = 0; k < 32; ++k) {
+            const float wlo = sW[k][tx];
+            const float whi = sW[k][tx + 32];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float sv = s_sin[r0 + i][k];
+                alo[i] = fmaf(sv, wlo, alo[i]);
+                ahi[i] = fmaf(sv, whi, ahi[i]);
+            }
+        }
+        if (half == 0) __syncthreads();
+    }
+
+    // Raw feature k = 128 + b0 -> in-register FP32 LayerNorm -> ReLU -> transposed store (cn, D, 64)
+    const float w_raw_lo = w0_d[128 * 64 + tx];
+    const float w_raw_hi = w0_d[128 * 64 + tx + 32];
+    const float b0_lo = b0[d * 64 + tx], b0_hi = b0[d * 64 + tx + 32];
+    const float lw_lo = ln_w[d * 64 + tx], lw_hi = ln_w[d * 64 + tx + 32];
+    const float lb_lo = ln_b[d * 64 + tx], lb_hi = ln_b[d * 64 + tx + 32];
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < cn) {
+            const float cv = s_c[r0 + i];
+            const float v_lo = fmaf(cv, w_raw_lo, alo[i]) + b0_lo;
+            const float v_hi = fmaf(cv, w_raw_hi, ahi[i]) + b0_hi;
+            const float mean = warp_reduce_sum(v_lo + v_hi) * (1.0f / 64.0f);
+            const float d_lo = v_lo - mean;
+            const float d_hi = v_hi - mean;
+            const float inv = rsqrtf(warp_reduce_sum(d_lo * d_lo + d_hi * d_hi) * (1.0f / 64.0f) + eps);
+            float* __restrict__ dst = h1_t_out + (m * D + d) * 64;
+            dst[tx] = fmaxf(fmaf(d_lo * inv, lw_lo, lb_lo), 0.0f);
+            dst[tx + 32] = fmaxf(fmaf(d_hi * inv, lw_hi, lb_hi), 0.0f);
+        }
+    }
+}
+
+// Fused mid += b1_sum (+ optional cat_sum) -> out_LN -> ReLU -> GEMM3(64x64) + out_b
+// 64-row block tiling (8 warps x 8 rows/warp): 4x fewer out_w loads, 2x register reuse!
+__global__ void fused_fourier_mid_ln_relu_gemm3_h64_kernel(
+    const float* __restrict__ mid,       // (cn, 64)
+    const float* __restrict__ b1_sum,    // (64,)
+    const float* __restrict__ cat_sum,   // optional (cn, 64) nullable
+    const float* __restrict__ out_ln_w,  // (64,)
+    const float* __restrict__ out_ln_b,  // (64,)
+    const float* __restrict__ out_w,     // (64, 64) 16B aligned
+    const float* __restrict__ out_b,     // (64,)
+    float* __restrict__ out,             // (cn, 64)
+    int64_t cn,
+    float eps
+) {
+    __shared__ float sMid[64][64];
+    __shared__ float sW[64][65];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = (ty << 5) + tx;  // 0..255
+    const int64_t m0 = static_cast<int64_t>(blockIdx.x) << 6;
+
+    // Load sW[64][64] (1024 float4s = 4 per thread across 256 threads)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int idx = tid + (j << 8);
+        const int r = idx >> 4;
+        const int c4 = idx & 15;
+        const float4 wv = reinterpret_cast<const float4*>(out_w + static_cast<int64_t>(r) * 64)[c4];
+        const int c = c4 << 2;
+        sW[r][c + 0] = wv.x;
+        sW[r][c + 1] = wv.y;
+        sW[r][c + 2] = wv.z;
+        sW[r][c + 3] = wv.w;
+    }
+
+    const int r0 = ty << 3;
+    const float b1_lo = b1_sum[tx], b1_hi = b1_sum[tx + 32];
+    const float lw_lo = out_ln_w[tx], lw_hi = out_ln_w[tx + 32];
+    const float lb_lo = out_ln_b[tx], lb_hi = out_ln_b[tx + 32];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < cn) {
+            const float* __restrict__ mrow = mid + m * 64;
+            float v_lo = mrow[tx] + b1_lo;
+            float v_hi = mrow[tx + 32] + b1_hi;
+            if (cat_sum != nullptr) {
+                const float* __restrict__ crow = cat_sum + m * 64;
+                v_lo += crow[tx];
+                v_hi += crow[tx + 32];
+            }
+            const float mean = warp_reduce_sum(v_lo + v_hi) * (1.0f / 64.0f);
+            const float d_lo = v_lo - mean;
+            const float d_hi = v_hi - mean;
+            const float inv = rsqrtf(warp_reduce_sum(d_lo * d_lo + d_hi * d_hi) * (1.0f / 64.0f) + eps);
+            sMid[r0 + i][tx] = fmaxf(fmaf(d_lo * inv, lw_lo, lb_lo), 0.0f);
+            sMid[r0 + i][tx + 32] = fmaxf(fmaf(d_hi * inv, lw_hi, lb_hi), 0.0f);
+        } else {
+            sMid[r0 + i][tx] = 0.0f;
+            sMid[r0 + i][tx + 32] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    float olo[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float ohi[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll 8
+    for (int k = 0; k < 64; ++k) {
+        const float wlo = sW[tx][k];
+        const float whi = sW[tx + 32][k];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float xv = sMid[r0 + i][k];
+            olo[i] = fmaf(xv, wlo, olo[i]);
+            ohi[i] = fmaf(xv, whi, ohi[i]);
+        }
+    }
+    const float ob_lo = out_b[tx], ob_hi = out_b[tx + 32];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < cn) {
+            float* __restrict__ orow = out + m * 64;
+            orow[tx] = olo[i] + ob_lo;
+            orow[tx + 32] = ohi[i] + ob_hi;
+        }
+    }
+}
+
+// ============================================================================
+// Fused Rollout MLP / Argmax / Prefix-Sum Kernels for smart_decoder_rollout_cuda
+// ============================================================================
+
+// Fused Linear(64 -> 64) + bias + LayerNorm(64) + ReLU (16 rows/block)
+__global__ void fused_linear64_64_bias_ln_relu_kernel(
+    const float* __restrict__ X,     // (M, 64) 16B aligned
+    const float* __restrict__ W,     // (64, 64) 16B aligned
+    const float* __restrict__ b,     // (64,)
+    const float* __restrict__ ln_w,  // (64,)
+    const float* __restrict__ ln_b,  // (64,)
+    float* __restrict__ Y,           // (M, 64)
+    int64_t M,
+    float eps
+) {
+    __shared__ float sX[16][64];
+    __shared__ float sW[64][65];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = (ty << 5) + tx;
+    const int64_t m0 = static_cast<int64_t>(blockIdx.x) << 4;
+
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int idx = tid + (j << 7);
+        const int r = idx >> 4;
+        const int c4 = idx & 15;
+        const int64_t m = m0 + r;
+        float4 v = (m < M) ? reinterpret_cast<const float4*>(X + m * 64)[c4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        reinterpret_cast<float4*>(&sX[r][0])[c4] = v;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int idx = tid + (j << 7);
+        const int r = idx >> 4;
+        const int c4 = idx & 15;
+        const float4 wv = reinterpret_cast<const float4*>(W + static_cast<int64_t>(r) * 64)[c4];
+        const int c = c4 << 2;
+        sW[r][c + 0] = wv.x; sW[r][c + 1] = wv.y; sW[r][c + 2] = wv.z; sW[r][c + 3] = wv.w;
+    }
+    __syncthreads();
+
+    const int r0 = ty << 2;
+    float olo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float ohi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll 8
+    for (int k = 0; k < 64; ++k) {
+        const float wlo = sW[tx][k];
+        const float whi = sW[tx + 32][k];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float xv = sX[r0 + i][k];
+            olo[i] = fmaf(xv, wlo, olo[i]);
+            ohi[i] = fmaf(xv, whi, ohi[i]);
+        }
+    }
+    const float b_lo = b[tx], b_hi = b[tx + 32];
+    const float lw_lo = ln_w[tx], lw_hi = ln_w[tx + 32];
+    const float lb_lo = ln_b[tx], lb_hi = ln_b[tx + 32];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < M) {
+            const float v_lo = olo[i] + b_lo;
+            const float v_hi = ohi[i] + b_hi;
+            const float mean = warp_reduce_sum(v_lo + v_hi) * (1.0f / 64.0f);
+            const float d_lo = v_lo - mean;
+            const float d_hi = v_hi - mean;
+            const float inv = rsqrtf(warp_reduce_sum(d_lo * d_lo + d_hi * d_hi) * (1.0f / 64.0f) + eps);
+            float* __restrict__ yrow = Y + m * 64;
+            yrow[tx] = fmaxf(fmaf(d_lo * inv, lw_lo, lb_lo), 0.0f);
+            yrow[tx + 32] = fmaxf(fmaf(d_hi * inv, lw_hi, lb_hi), 0.0f);
+        }
+    }
+}
+
+// Fused add_bias + greedy argmax over V columns (1 block of 256 threads per row)
+// Exact lowest-index tie-breaking matching torch.argmax.
+__global__ void add_bias_argmax_kernel(
+    const float* __restrict__ logits,  // (N, V)
+    const float* __restrict__ bias,    // (V,)
+    int64_t* __restrict__ out_idx,     // (N,)
+    int64_t N,
+    int64_t V
+) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= N) return;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float* __restrict__ lrow = logits + row * V;
+
+    float best_v = -FLT_MAX;
+    int64_t best_i = 0;
+    bool has_val = false;
+    for (int64_t c = tid; c < V; c += 256) {
+        const float v = lrow[c] + bias[c];
+        if (!has_val || v > best_v || (v == best_v && c < best_i)) {
+            best_v = v;
+            best_i = c;
+            has_val = true;
+        }
+    }
+    if (!has_val) {
+        best_v = -INFINITY;
+        best_i = V;
+    }
+
+    // Warp reduce
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+        const int64_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ float s_val[8];
+    __shared__ int64_t s_idx[8];
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = best_i;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float bv = (lane < 8) ? s_val[lane] : -INFINITY;
+        int64_t bi = (lane < 8) ? s_idx[lane] : V;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int64_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            out_idx[row] = (bi < V) ? bi : 0;
+        }
+    }
+}
+
+// Fused gather(all_token_embs[type, tok]) + concat(x_a_nxt) + Linear(128->128) + bias + LN(128) + ReLU
+__global__ void fused_gather_linear128_128_ln_relu_kernel(
+    const float* __restrict__ all_token_embs,  // (3, V, 64)
+    const int64_t* __restrict__ agent_types,   // (N,)
+    const int64_t* __restrict__ next_tok_idx,  // (N,)
+    const float* __restrict__ x_a_nxt,         // (N, 64)
+    const float* __restrict__ W,               // (128, 128) 16B aligned
+    const float* __restrict__ b,               // (128,)
+    const float* __restrict__ ln_w,            // (128,)
+    const float* __restrict__ ln_b,            // (128,)
+    float* __restrict__ out,                   // (N, 128)
+    int64_t N,
+    int64_t V,
+    float eps
+) {
+    __shared__ float sX[16][128];
+    __shared__ float sW[32][65];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = (ty << 5) + tx;
+    const int64_t m0 = static_cast<int64_t>(blockIdx.x) << 4;
+    const int r0 = ty << 2;
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < N) {
+            const int64_t atype = agent_types[m];
+            const int64_t tidx = next_tok_idx[m];
+            const float* __restrict__ tok = all_token_embs + (atype * V + tidx) * 64;
+            const float* __restrict__ xa = x_a_nxt + m * 64;
+            sX[r0 + i][tx] = tok[tx];
+            sX[r0 + i][tx + 32] = tok[tx + 32];
+            sX[r0 + i][tx + 64] = xa[tx];
+            sX[r0 + i][tx + 96] = xa[tx + 32];
+        } else {
+            sX[r0 + i][tx] = 0.0f;
+            sX[r0 + i][tx + 32] = 0.0f;
+            sX[r0 + i][tx + 64] = 0.0f;
+            sX[r0 + i][tx + 96] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    float v_out[4][4];
+    #pragma unroll
+    for (int nb = 0; nb < 4; ++nb) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            // Load W[nb*32 .. nb*32+31, kh*64 .. kh*64+63] (512 float4s = 4 per thread)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = tid + (j << 7);
+                const int r = idx >> 4;
+                const int c4 = idx & 15;
+                const float4 wv = reinterpret_cast<const float4*>(
+                    W + static_cast<int64_t>(nb * 32 + r) * 128 + kh * 64
+                )[c4];
+                const int c = c4 << 2;
+                sW[r][c + 0] = wv.x; sW[r][c + 1] = wv.y; sW[r][c + 2] = wv.z; sW[r][c + 3] = wv.w;
+            }
+            __syncthreads();
+
+            const int k_base = kh << 6;
+            #pragma unroll 8
+            for (int k = 0; k < 64; ++k) {
+                const float wv = sW[tx][k];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    acc[i] = fmaf(sX[r0 + i][k_base + k], wv, acc[i]);
+                }
+            }
+            __syncthreads();
+        }
+        const float bv = b[nb * 32 + tx];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v_out[nb][i] = acc[i] + bv;
+        }
+    }
+
+    const float lw0 = ln_w[tx], lw1 = ln_w[tx + 32], lw2 = ln_w[tx + 64], lw3 = ln_w[tx + 96];
+    const float lb0 = ln_b[tx], lb1 = ln_b[tx + 32], lb2 = ln_b[tx + 64], lb3 = ln_b[tx + 96];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < N) {
+            const float x0 = v_out[0][i], x1 = v_out[1][i], x2 = v_out[2][i], x3 = v_out[3][i];
+            const float mean = warp_reduce_sum((x0 + x1) + (x2 + x3)) * (1.0f / 128.0f);
+            const float d0 = x0 - mean, d1 = x1 - mean, d2 = x2 - mean, d3 = x3 - mean;
+            const float inv = rsqrtf(
+                warp_reduce_sum(fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)))) * (1.0f / 128.0f) + eps
+            );
+            float* __restrict__ orow = out + m * 128;
+            orow[tx] = fmaxf(fmaf(d0 * inv, lw0, lb0), 0.0f);
+            orow[tx + 32] = fmaxf(fmaf(d1 * inv, lw1, lb1), 0.0f);
+            orow[tx + 64] = fmaxf(fmaf(d2 * inv, lw2, lb2), 0.0f);
+            orow[tx + 96] = fmaxf(fmaf(d3 * inv, lw3, lb3), 0.0f);
+        }
+    }
+}
+
+// Fused Linear(128 -> 64) + bias + LN(64) + ReLU
+__global__ void fused_linear128_64_bias_ln_relu_kernel(
+    const float* __restrict__ X,     // (M, 128) 16B aligned
+    const float* __restrict__ W,     // (64, 128) 16B aligned
+    const float* __restrict__ b,     // (64,)
+    const float* __restrict__ ln_w,  // (64,)
+    const float* __restrict__ ln_b,  // (64,)
+    float* __restrict__ Y,           // (M, 64)
+    int64_t M,
+    float eps
+) {
+    __shared__ float sX[16][128];
+    __shared__ float sW[64][65];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = (ty << 5) + tx;
+    const int64_t m0 = static_cast<int64_t>(blockIdx.x) << 4;
+
+    // Load sX[16][128] (512 float4s = 4 per thread)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int idx = tid + (j << 7);
+        const int r = idx >> 5;
+        const int c4 = idx & 31;
+        const int64_t m = m0 + r;
+        float4 v = (m < M) ? reinterpret_cast<const float4*>(X + m * 128)[c4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        reinterpret_cast<float4*>(&sX[r][0])[c4] = v;
+    }
+
+    const int r0 = ty << 2;
+    float olo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float ohi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int idx = tid + (j << 7);
+            const int r = idx >> 4;
+            const int c4 = idx & 15;
+            const float4 wv = reinterpret_cast<const float4*>(
+                W + static_cast<int64_t>(r) * 128 + kh * 64
+            )[c4];
+            const int c = c4 << 2;
+            sW[r][c + 0] = wv.x; sW[r][c + 1] = wv.y; sW[r][c + 2] = wv.z; sW[r][c + 3] = wv.w;
+        }
+        __syncthreads();
+
+        const int k_base = kh << 6;
+        #pragma unroll 8
+        for (int k = 0; k < 64; ++k) {
+            const float wlo = sW[tx][k];
+            const float whi = sW[tx + 32][k];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float xv = sX[r0 + i][k_base + k];
+                olo[i] = fmaf(xv, wlo, olo[i]);
+                ohi[i] = fmaf(xv, whi, ohi[i]);
+            }
+        }
+        if (kh == 0) __syncthreads();
+    }
+
+    const float b_lo = b[tx], b_hi = b[tx + 32];
+    const float lw_lo = ln_w[tx], lw_hi = ln_w[tx + 32];
+    const float lb_lo = ln_b[tx], lb_hi = ln_b[tx + 32];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t m = m0 + r0 + i;
+        if (m < M) {
+            const float v_lo = olo[i] + b_lo;
+            const float v_hi = ohi[i] + b_hi;
+            const float mean = warp_reduce_sum(v_lo + v_hi) * (1.0f / 64.0f);
+            const float d_lo = v_lo - mean;
+            const float d_hi = v_hi - mean;
+            const float inv = rsqrtf(warp_reduce_sum(d_lo * d_lo + d_hi * d_hi) * (1.0f / 64.0f) + eps);
+            float* __restrict__ yrow = Y + m * 64;
+            yrow[tx] = fmaxf(fmaf(d_lo * inv, lw_lo, lb_lo), 0.0f);
+            yrow[tx + 32] = fmaxf(fmaf(d_hi * inv, lw_hi, lb_hi), 0.0f);
+        }
+    }
+}
+
+// Single-launch 3-block exclusive prefix sum for (temporal, a2a, pl2a) CSR dst_ptrs + d_totals[3]!
+__global__ void prefix_sum_3_i32_kernel(
+    const int32_t* __restrict__ c0, int32_t* __restrict__ p0, bool act0,
+    const int32_t* __restrict__ c1, int32_t* __restrict__ p1, bool act1,
+    const int32_t* __restrict__ c2, int32_t* __restrict__ p2, bool act2,
+    int32_t* __restrict__ d_totals,
+    int64_t N
+) {
+    __shared__ int32_t s_warp_sum[8];
+    __shared__ int32_t s_warp_off[8];
+
+    const int b = static_cast<int>(blockIdx.x);
+    const int32_t* counts = (b == 0) ? c0 : ((b == 1) ? c1 : c2);
+    int32_t* dst_ptr = (b == 0) ? p0 : ((b == 1) ? p1 : p2);
+    const bool active = (b == 0) ? act0 : ((b == 1) ? act1 : act2);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    if (tid == 0) dst_ptr[0] = 0;
+    if (!active) {
+        for (int64_t i = tid; i < N; i += 256) dst_ptr[i + 1] = 0;
+        if (tid == 0) d_totals[b] = 0;
+        return;
+    }
+
+    int32_t carry = 0;
+    for (int64_t base = 0; base < N; base += 256) {
+        int32_t v = (base + tid < N) ? counts[base + tid] : 0;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int32_t nv = __shfl_up_sync(0xffffffffu, v, off);
+            if (lane >= off) v += nv;
+        }
+        if (lane == 31) s_warp_sum[warp] = v;
+        __syncthreads();
+        if (tid < 8) {
+            int32_t ex = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (j < tid) ex += s_warp_sum[j];
+            }
+            s_warp_off[tid] = ex;
+        }
+        __syncthreads();
+        if (base + tid < N) {
+            dst_ptr[base + tid + 1] = carry + s_warp_off[warp] + v;
+        }
+        carry += s_warp_off[7] + s_warp_sum[7];
+        __syncthreads();
+    }
+    if (tid == 0) d_totals[b] = carry;
+}
+
+// Strided temporal mask count & fill (reads mask(N, T) directly without slicing/copying!)
+__global__ void temporal_count_strided_kernel(
+    const bool* __restrict__ mask,
+    int32_t* __restrict__ counts,
+    int64_t num_agents,
+    int T_stride,
+    int r_start,
+    int win_len
+) {
+    const int64_t a = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (a >= num_agents) return;
+    const bool* row = mask + a * T_stride + r_start;
+    int cnt = 0;
+    for (int r = 0; r < win_len; ++r) {
+        cnt += row[r] ? 1 : 0;
+    }
+    counts[a] = cnt;
+}
+
+__global__ void temporal_csr_rel_feat_fill_strided_kernel(
+    const bool* __restrict__ mask,
+    const float* __restrict__ pos_a,       // (N, T, 2)
+    const float* __restrict__ head_a,      // (N, T)
+    const float* __restrict__ head_vec_q,  // (N, 2)
+    const int32_t* __restrict__ dst_ptr,
+    int32_t* __restrict__ out_src,
+    float* __restrict__ out_feat,
+    int64_t num_agents,
+    int num_tokens,
+    int r_start,
+    int q,
+    int win_len
+) {
+    const int64_t a = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (a >= num_agents) return;
+
+    const int32_t start = dst_ptr[a];
+    const int32_t end = dst_ptr[a + 1];
+    if (start == end) return;
+
+    const bool* mrow = mask + a * num_tokens + r_start;
+    const float* prow = pos_a + a * num_tokens * 2;
+    const float* hrow = head_a + a * num_tokens;
+
+    const float qx = prow[q * 2 + 0];
+    const float qy = prow[q * 2 + 1];
+    const float hq = hrow[q];
+    const float hvx = head_vec_q[a * 2 + 0];
+    const float hvy = head_vec_q[a * 2 + 1];
+
+    int32_t pos = start;
+    for (int rel_r = 0; rel_r < win_len; ++rel_r) {
+        if (!mrow[rel_r]) continue;
+        const int abs_r = r_start + rel_r;
+        const float dx = prow[abs_r * 2 + 0] - qx;
+        const float dy = prow[abs_r * 2 + 1] - qy;
+        const float dist = sqrtf(__fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy)));
+        const float cross = __fsub_rn(__fmul_rn(hvx, dy), __fmul_rn(hvy, dx));
+        const float dot = __fadd_rn(__fadd_rn(0.0f, __fmul_rn(hvx, dx)), __fmul_rn(hvy, dy));
+        const float bearing = atan2f(cross, dot);
+        const float rel_h = wrap_angle_f32(hrow[abs_r] - hq);
+        out_src[pos] = static_cast<int32_t>(a * win_len + rel_r);
+        const int64_t foff = static_cast<int64_t>(pos) * 4;
+        out_feat[foff + 0] = dist;
+        out_feat[foff + 1] = bearing;
+        out_feat[foff + 2] = rel_h;
+        out_feat[foff + 3] = static_cast<float>(abs_r - q);
+        ++pos;
+    }
 }
 
 // Fused gate projection + sigmoid blend + output projection for hd == 32, hidden == 64:
@@ -2100,26 +2888,6 @@ torch::Tensor fourier_embed_eval_cuda(
     auto ow_c = ensure_f32_contig(out_w);
     auto ob_c = ensure_f32_contig(out_b);
 
-    // Tile N so peak active working set fits inside RTX 4090's 72 MB L2 (~55-72 MB) while
-    // cutting tile-loop launch count in half and preserving ~3x VRAM reduction vs un-tiled.
-    const int64_t feat_slot_w = std::max<int64_t>(feat_stride, H);
-    const int64_t elems_per_row = std::max<int64_t>(1, D * (feat_slot_w + H) + H);
-    const int64_t max_chunk_l2 = std::max<int64_t>(1024, (18LL * 1024 * 1024) / elems_per_row);
-    const int64_t chunk_n = std::min<int64_t>(N, std::min<int64_t>(32768, max_chunk_l2));
-
-    const int64_t sz_feat = D * chunk_n * feat_slot_w;
-    const int64_t sz_h1 = D * chunk_n * H;
-    const int64_t sz_mid = chunk_n * H;
-
-    auto ws = torch::empty({sz_feat + sz_h1 + sz_mid}, opts_f32);
-    float* feat_ptr = ws.data_ptr<float>();
-    float* h1_ptr = feat_ptr + sz_feat;
-    float* mid_ptr = h1_ptr + sz_h1;
-
-    auto out = torch::empty({N, H}, opts_f32);
-    auto stream = at::cuda::getCurrentCUDAStream();
-    auto handle = at::cuda::getCurrentCUDABlasHandle();
-
     const float* c_ptr = c_c.data_ptr<float>();
     const float* freq_ptr = freq_c.data_ptr<float>();
     const float* w0_ptr = w0_c.data_ptr<float>();
@@ -2132,6 +2900,31 @@ torch::Tensor fourier_embed_eval_cuda(
     const float* olnb_ptr = olnb_c.data_ptr<float>();
     const float* ow_ptr = ow_c.data_ptr<float>();
     const float* ob_ptr = ob_c.data_ptr<float>();
+
+    const bool use_fused_f64_h64 = (F == 64) && (H == 64) &&
+        (((reinterpret_cast<uintptr_t>(w0_ptr) | reinterpret_cast<uintptr_t>(ow_ptr)) & 15u) == 0u);
+
+    // Tile N so peak active working set fits inside RTX 4090's 72 MB L2 (~55-72 MB) while
+    // cutting tile-loop launch count in half and preserving ~3x VRAM reduction vs un-tiled.
+    const int64_t feat_slot_w = use_fused_f64_h64 ? H : std::max<int64_t>(feat_stride, H);
+    const int64_t elems_per_row = use_fused_f64_h64
+        ? std::max<int64_t>(1, D * H + H)
+        : std::max<int64_t>(1, D * (feat_slot_w + H) + H);
+    const int64_t max_chunk_l2 = std::max<int64_t>(1024, (18LL * 1024 * 1024) / elems_per_row);
+    const int64_t chunk_n = std::min<int64_t>(N, std::min<int64_t>(use_fused_f64_h64 ? 65536 : 32768, max_chunk_l2));
+
+    const int64_t sz_feat = D * chunk_n * feat_slot_w;
+    const int64_t sz_h1 = use_fused_f64_h64 ? 0 : (D * chunk_n * H);
+    const int64_t sz_mid = chunk_n * H;
+
+    auto ws = torch::empty({sz_feat + sz_h1 + sz_mid}, opts_f32);
+    float* feat_ptr = ws.data_ptr<float>();
+    float* h1_ptr = feat_ptr + sz_feat;
+    float* mid_ptr = h1_ptr + sz_h1;
+
+    auto out = torch::empty({N, H}, opts_f32);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    auto handle = at::cuda::getCurrentCUDABlasHandle();
     float* out_ptr = out.data_ptr<float>();
 
     const bool use_smem = (F <= 2048);
@@ -2140,6 +2933,34 @@ torch::Tensor fourier_embed_eval_cuda(
 
     for (int64_t n0 = 0; n0 < N; n0 += chunk_n) {
         const int64_t cn = std::min<int64_t>(chunk_n, N - n0);
+        float* out_chunk = out_ptr + n0 * H;
+
+        if (use_fused_f64_h64) {
+            // 1. Fused sincosf + GEMM1 + bias + LN + ReLU + transpose directly into feat_ptr(cn, D, 64)
+            // 64 rows/block (8 warps x 8 rows/warp) — eliminates BOTH feat and h1 HBM roundtrips!
+            {
+                dim3 block(32, 8);
+                dim3 grid(static_cast<unsigned int>((cn + 63) >> 6), static_cast<unsigned int>(D));
+                fused_fourier_sincos_gemm1_ln_relu_f64_h64_kernel<<<grid, block, 0, stream>>>(
+                    c_ptr + n0 * D, freq_ptr, w0_ptr, b0_ptr, lnw_ptr, lnb_ptr, feat_ptr,
+                    cn, static_cast<int>(D), static_cast<int>(feat_stride), static_cast<float>(ln_eps)
+                );
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+            }
+            // 2. Concatenated GEMM2: h1_t(cn, D*64) @ w1(D*64, 64) -> mid(cn, 64)
+            cublas_gemm_nn_beta(handle, cn, 64, D * 64, feat_ptr, w1_ptr, mid_ptr, 0.0f);
+            // 3. Fused mid += b1_sum -> out_LN -> ReLU -> GEMM3(64x64) + out_b -> out_chunk
+            {
+                dim3 block(32, 8);
+                dim3 grid(static_cast<unsigned int>((cn + 63) >> 6));
+                fused_fourier_mid_ln_relu_gemm3_h64_kernel<<<grid, block, 0, stream>>>(
+                    mid_ptr, b1_ptr, nullptr, olnw_ptr, olnb_ptr, ow_ptr, ob_ptr, out_chunk,
+                    cn, static_cast<float>(out_ln_eps)
+                );
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+            }
+            continue;
+        }
 
         // 1. Build (D, cn, feat_stride) Fourier features (16B aligned when padded)
         {
@@ -2202,7 +3023,6 @@ torch::Tensor fourier_embed_eval_cuda(
         }
 
         // 6. Final Linear: out_chunk(cn, H) = mid(cn, H) @ out_w(H, H)^T + out_b
-        float* out_chunk = out_ptr + n0 * H;
         if (can_use_gemm_nt_k64(cn, H, H, mid_ptr, ow_ptr)) {
             dim3 gblock(32, 4);
             dim3 ggrid(static_cast<unsigned int>(H >> 5), static_cast<unsigned int>((cn + 15) >> 4));
@@ -2688,11 +3508,9 @@ static void run_attn_layer_fast(
     int64_t ff_dim = w[19].size(0);
     constexpr int WARPS = 4;
 
-    // 1. Pre-LayerNorm on x_dst -> ws.x_dst_n
-    launch_layernorm_f32(
-        x_dst_ptr, w[2].data_ptr<float>(), w[3].data_ptr<float>(),
-        ws.x_dst_n, n_dst, static_cast<int>(hidden), 1e-5f, stream
-    );
+    // 1. Pre-LayerNorm + Q/K/V/G2/S projection (fused when hidden == 64 -> eliminates 194 LN launches!)
+    const float* ln_dst_g = w[2].data_ptr<float>();
+    const float* ln_dst_b = w[3].data_ptr<float>();
 
     int64_t qgs_stride = 0;
     int64_t g2_off = 0;
@@ -2705,20 +3523,20 @@ static void run_attn_layer_fast(
 
     if (has_kv_pre) {
         if (kv_cache_slice_ptr != nullptr) {
-            // Fused ONE 5*HD GEMM for [q, k_new, v_new, g2, s] (+ bias + direct KV cache write when K==64!)
             const float* w25_p = w[25].data_ptr<float>();
             const float* b26_p = w[26].data_ptr<float>();
-            if (can_use_gemm_nt_k64(n_dst, 5 * hd, hidden, ws.x_dst_n, w25_p)) {
+            if (can_use_gemm_nt_k64(n_dst, 5 * hd, hidden, x_dst_ptr, w25_p)) {
                 dim3 gblock(32, 4);
                 dim3 ggrid(static_cast<unsigned int>((5 * hd) >> 5), static_cast<unsigned int>((n_dst + 15) >> 4));
-                gemm_nt_k64_bias_kernel<false, true><<<ggrid, gblock, 0, stream>>>(
-                    ws.x_dst_n, w25_p, b26_p, ws.qgs_buf,
+                gemm_nt_k64_bias_kernel<false, true, true><<<ggrid, gblock, 0, stream>>>(
+                    x_dst_ptr, w25_p, b26_p, ws.qgs_buf,
                     kv_cache_slice_ptr, kv_cache_agent_stride, kv_cache_q_off,
                     static_cast<int>(hd), static_cast<int>(3 * hd),
-                    n_dst, static_cast<int>(5 * hd)
+                    n_dst, static_cast<int>(5 * hd), ln_dst_g, ln_dst_b, 1e-5f
                 );
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             } else {
+                launch_layernorm_f32(x_dst_ptr, ln_dst_g, ln_dst_b, ws.x_dst_n, n_dst, static_cast<int>(hidden), 1e-5f, stream);
                 cublas_gemm_nt(handle, n_dst, 5 * hd, hidden, ws.x_dst_n, w25_p, ws.qgs_buf);
                 launch_add_bias_opt_relu(ws.qgs_buf, b26_p, n_dst, static_cast<int>(5 * hd), false, stream);
                 dim3 block(64, 4);
@@ -2734,15 +3552,16 @@ static void run_attn_layer_fast(
         } else {
             const float* w6_p = w[6].data_ptr<float>();
             const float* b7_p = w[7].data_ptr<float>();
-            if (can_use_gemm_nt_k64(n_dst, 3 * hd, hidden, ws.x_dst_n, w6_p)) {
+            if (can_use_gemm_nt_k64(n_dst, 3 * hd, hidden, x_dst_ptr, w6_p)) {
                 dim3 gblock(32, 4);
                 dim3 ggrid(static_cast<unsigned int>((3 * hd) >> 5), static_cast<unsigned int>((n_dst + 15) >> 4));
-                gemm_nt_k64_bias_kernel<false, false><<<ggrid, gblock, 0, stream>>>(
-                    ws.x_dst_n, w6_p, b7_p, ws.qgs_buf,
-                    nullptr, 0, 0, 0, 0, n_dst, static_cast<int>(3 * hd)
+                gemm_nt_k64_bias_kernel<false, false, true><<<ggrid, gblock, 0, stream>>>(
+                    x_dst_ptr, w6_p, b7_p, ws.qgs_buf,
+                    nullptr, 0, 0, 0, 0, n_dst, static_cast<int>(3 * hd), ln_dst_g, ln_dst_b, 1e-5f
                 );
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             } else {
+                launch_layernorm_f32(x_dst_ptr, ln_dst_g, ln_dst_b, ws.x_dst_n, n_dst, static_cast<int>(hidden), 1e-5f, stream);
                 cublas_gemm_nt(handle, n_dst, 3 * hd, hidden, ws.x_dst_n, w6_p, ws.qgs_buf);
                 launch_add_bias_opt_relu(ws.qgs_buf, b7_p, n_dst, static_cast<int>(3 * hd), false, stream);
             }
@@ -2757,24 +3576,25 @@ static void run_attn_layer_fast(
     } else if (is_self_attn) {
         const float* w25_p = w[25].data_ptr<float>();
         const float* b26_p = w[26].data_ptr<float>();
-        if (can_use_gemm_nt_k64(n_dst, 5 * hd, hidden, ws.x_dst_n, w25_p)) {
+        if (can_use_gemm_nt_k64(n_dst, 5 * hd, hidden, x_dst_ptr, w25_p)) {
             dim3 gblock(32, 4);
             dim3 ggrid(static_cast<unsigned int>((5 * hd) >> 5), static_cast<unsigned int>((n_dst + 15) >> 4));
             if (kv_cache_slice_ptr != nullptr) {
-                gemm_nt_k64_bias_kernel<false, true><<<ggrid, gblock, 0, stream>>>(
-                    ws.x_dst_n, w25_p, b26_p, ws.qgs_buf,
+                gemm_nt_k64_bias_kernel<false, true, true><<<ggrid, gblock, 0, stream>>>(
+                    x_dst_ptr, w25_p, b26_p, ws.qgs_buf,
                     kv_cache_slice_ptr, kv_cache_agent_stride, kv_cache_q_off,
                     static_cast<int>(hd), static_cast<int>(3 * hd),
-                    n_dst, static_cast<int>(5 * hd)
+                    n_dst, static_cast<int>(5 * hd), ln_dst_g, ln_dst_b, 1e-5f
                 );
             } else {
-                gemm_nt_k64_bias_kernel<false, false><<<ggrid, gblock, 0, stream>>>(
-                    ws.x_dst_n, w25_p, b26_p, ws.qgs_buf,
-                    nullptr, 0, 0, 0, 0, n_dst, static_cast<int>(5 * hd)
+                gemm_nt_k64_bias_kernel<false, false, true><<<ggrid, gblock, 0, stream>>>(
+                    x_dst_ptr, w25_p, b26_p, ws.qgs_buf,
+                    nullptr, 0, 0, 0, 0, n_dst, static_cast<int>(5 * hd), ln_dst_g, ln_dst_b, 1e-5f
                 );
             }
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         } else {
+            launch_layernorm_f32(x_dst_ptr, ln_dst_g, ln_dst_b, ws.x_dst_n, n_dst, static_cast<int>(hidden), 1e-5f, stream);
             cublas_gemm_nt(handle, n_dst, 5 * hd, hidden, ws.x_dst_n, w25_p, ws.qgs_buf);
             launch_add_bias_opt_relu(ws.qgs_buf, b26_p, n_dst, static_cast<int>(5 * hd), false, stream);
             if (kv_cache_slice_ptr != nullptr) {
@@ -2794,15 +3614,16 @@ static void run_attn_layer_fast(
     } else {
         const float* w6_p = w[6].data_ptr<float>();
         const float* b7_p = w[7].data_ptr<float>();
-        if (can_use_gemm_nt_k64(n_dst, 3 * hd, hidden, ws.x_dst_n, w6_p)) {
+        if (can_use_gemm_nt_k64(n_dst, 3 * hd, hidden, x_dst_ptr, w6_p)) {
             dim3 gblock(32, 4);
             dim3 ggrid(static_cast<unsigned int>((3 * hd) >> 5), static_cast<unsigned int>((n_dst + 15) >> 4));
-            gemm_nt_k64_bias_kernel<false, false><<<ggrid, gblock, 0, stream>>>(
-                ws.x_dst_n, w6_p, b7_p, ws.qgs_buf,
-                nullptr, 0, 0, 0, 0, n_dst, static_cast<int>(3 * hd)
+            gemm_nt_k64_bias_kernel<false, false, true><<<ggrid, gblock, 0, stream>>>(
+                x_dst_ptr, w6_p, b7_p, ws.qgs_buf,
+                nullptr, 0, 0, 0, 0, n_dst, static_cast<int>(3 * hd), ln_dst_g, ln_dst_b, 1e-5f
             );
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         } else {
+            launch_layernorm_f32(x_dst_ptr, ln_dst_g, ln_dst_b, ws.x_dst_n, n_dst, static_cast<int>(hidden), 1e-5f, stream);
             cublas_gemm_nt(handle, n_dst, 3 * hd, hidden, ws.x_dst_n, w6_p, ws.qgs_buf);
             launch_add_bias_opt_relu(ws.qgs_buf, b7_p, n_dst, static_cast<int>(3 * hd), false, stream);
         }
@@ -2824,33 +3645,45 @@ static void run_attn_layer_fast(
         kv_stride = 2 * hd;
     }
 
-    // 2. Sparse CSR graph attention (b_krvr fused directly in registers — ZERO bias pass on ws.krvr!)
+    // 2. Sparse CSR graph attention (64-row fused LN(r) + W_krvr GEMM + subwarp CSR attention)
     if (num_edges == 0) {
         cudaMemsetAsync(ws.agg, 0, static_cast<size_t>(n_dst * hd) * sizeof(float), stream);
     } else {
+        TORCH_CHECK(head_dim <= 32, "csr_graph_attn_warp_kernel requires head_dim <= 32");
+        TORCH_CHECK(kv_data_ptr != nullptr, "csr_graph_attn_warp_kernel requires non-null KV buffer when num_edges > 0");
         const float* krvr_ptr = nullptr;
         const float* b_krvr_ptr = nullptr;
         if (has_pos_emb && r_sorted_ptr != nullptr) {
-            launch_layernorm_f32(
-                r_sorted_ptr, w[4].data_ptr<float>(), w[5].data_ptr<float>(),
-                ws.r_n, num_edges, static_cast<int>(hidden), 1e-5f, stream
-            );
             const float* w10_p = w[10].data_ptr<float>();
-            if (can_use_gemm_nt_k64(num_edges, 2 * hd, hidden, ws.r_n, w10_p)) {
-                dim3 gblock(32, 4);
-                dim3 ggrid(static_cast<unsigned int>((2 * hd) >> 5), static_cast<unsigned int>((num_edges + 15) >> 4));
-                gemm_nt_k64_bias_kernel<false, false><<<ggrid, gblock, 0, stream>>>(
-                    ws.r_n, w10_p, nullptr, ws.krvr, nullptr, 0, 0, 0, 0, num_edges, static_cast<int>(2 * hd)
+            const bool can_fuse_ln_krvr = (hidden == 64) && (2 * hd == 64) &&
+                (((reinterpret_cast<uintptr_t>(r_sorted_ptr) | reinterpret_cast<uintptr_t>(w10_p)) & 15u) == 0u);
+            if (can_fuse_ln_krvr) {
+                dim3 gblock(32, 8);
+                dim3 ggrid(static_cast<unsigned int>((num_edges + 63) >> 6));
+                fused_ln_gemm_nt_k64_n64_kernel<<<ggrid, gblock, 0, stream>>>(
+                    r_sorted_ptr, w[4].data_ptr<float>(), w[5].data_ptr<float>(),
+                    w10_p, ws.krvr, num_edges, 1e-5f
                 );
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             } else {
-                cublas_gemm_nt(handle, num_edges, 2 * hd, hidden, ws.r_n, w10_p, ws.krvr);
+                launch_layernorm_f32(
+                    r_sorted_ptr, w[4].data_ptr<float>(), w[5].data_ptr<float>(),
+                    ws.r_n, num_edges, static_cast<int>(hidden), 1e-5f, stream
+                );
+                if (can_use_gemm_nt_k64(num_edges, 2 * hd, hidden, ws.r_n, w10_p)) {
+                    dim3 gblock(32, 4);
+                    dim3 ggrid(static_cast<unsigned int>((2 * hd) >> 5), static_cast<unsigned int>((num_edges + 15) >> 4));
+                    gemm_nt_k64_bias_kernel<false, false><<<ggrid, gblock, 0, stream>>>(
+                        ws.r_n, w10_p, nullptr, ws.krvr, nullptr, 0, 0, 0, 0, num_edges, static_cast<int>(2 * hd)
+                    );
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
+                } else {
+                    cublas_gemm_nt(handle, num_edges, 2 * hd, hidden, ws.r_n, w10_p, ws.krvr);
+                }
             }
             krvr_ptr = ws.krvr;
             b_krvr_ptr = (w[11].numel() > 0) ? w[11].data_ptr<float>() : nullptr;
         }
-        TORCH_CHECK(head_dim <= 32, "csr_graph_attn_warp_kernel requires head_dim <= 32");
-        TORCH_CHECK(kv_data_ptr != nullptr, "csr_graph_attn_warp_kernel requires non-null KV buffer when num_edges > 0");
         if (head_dim <= 8 && (num_heads & 3) == 0) {
             const int64_t total_wps = n_dst * (num_heads >> 2);
             constexpr int ATTN_WARPS = 8;
@@ -2895,7 +3728,7 @@ static void run_attn_layer_fast(
         const float* w12_p = w[12].data_ptr<float>();
         const float* w13_p = w[13].data_ptr<float>();
         const bool can_fuse_gate_out =
-            (hd == 32) && (hidden == 64) && (n_dst <= 4096) &&
+            (hd == 32) && (hidden == 64) &&
             (((reinterpret_cast<uintptr_t>(ws.agg) | reinterpret_cast<uintptr_t>(w12_p) |
                reinterpret_cast<uintptr_t>(w13_p)) & 15u) == 0u);
         if (can_fuse_gate_out) {
@@ -2968,7 +3801,7 @@ static void run_attn_layer_fast(
     }
     {
         const float* w21_p = w[21].data_ptr<float>();
-        const bool can_ff2 = (ff_dim == 256) && (hidden > 0) && ((hidden & 31) == 0) && (n_dst <= 4096) &&
+        const bool can_ff2 = (ff_dim == 256) && (hidden > 0) && ((hidden & 31) == 0) &&
             (((reinterpret_cast<uintptr_t>(ws.ff_mid) | reinterpret_cast<uintptr_t>(w21_p)) & 15u) == 0u);
         if (can_ff2) {
             dim3 gblock(32, 4);
@@ -3550,6 +4383,608 @@ void smart_step_postprocess_cuda(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// ============================================================================
+// 7. Single-Dispatch Fused Autoregressive SMART Rollout (t = 0..num_recurrent-1)
+// Eliminates ALL per-step Python/ATen dispatches (~750 aten::empty, ~114 addmm,
+// ~170 cat, ~93 layer_norm, ~51 cumsum, ~40 index, ~16 argmax) in 100% pure FP32!
+// ============================================================================
+
+__global__ void smart_step_postprocess_rollout_kernel(
+    const float* __restrict__ traj_all_buf,   // (3, V, shift+1, 4, 2)
+    const int64_t* __restrict__ agent_types,  // (N,)
+    const int64_t* __restrict__ next_tok_idx, // (N,)
+    float* __restrict__ pos_a,                // (N, T, 2)
+    float* __restrict__ head_a,               // (N, T)
+    float* __restrict__ head_vector_a,        // (N, T, 2)
+    float* __restrict__ pred_traj,            // (N, num_future, 2)
+    float* __restrict__ pred_head,            // (N, num_future)
+    int64_t* __restrict__ next_tok_out,       // (N, num_recurrent)
+    float* __restrict__ feat_nxt_in,          // (N, 2)
+    float* __restrict__ pos_q_nxt,            // (N, 2) contiguous for next step!
+    float* __restrict__ head_q_nxt,           // (N,) contiguous for next step!
+    float* __restrict__ head_vec_q_nxt,       // (N, 2) contiguous for next step!
+    int64_t N,
+    int64_t V,
+    int64_t T,
+    int64_t num_future,
+    int64_t num_recurrent,
+    int64_t q,
+    int64_t nxt,
+    int64_t t_step,
+    int shift,
+    bool compute_next_feat
+) {
+    const int64_t a = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (a >= N) return;
+
+    const int64_t atype = agent_types[a];
+    const int64_t tidx = next_tok_idx[a];
+    next_tok_out[a * num_recurrent + t_step] = tidx;
+
+    const float ox = pos_a[(a * T + q) * 2 + 0];
+    const float oy = pos_a[(a * T + q) * 2 + 1];
+    const float cos_t = head_vector_a[(a * T + q) * 2 + 0];
+    const float sin_t = head_vector_a[(a * T + q) * 2 + 1];
+
+    const float* __restrict__ tok_base =
+        traj_all_buf + (atype * V + tidx) * static_cast<int64_t>(shift + 1) * 8;
+
+    float last_mx = 0.0f;
+    float last_my = 0.0f;
+    float last_head = 0.0f;
+
+    for (int s = 1; s <= shift; ++s) {
+        const float* __restrict__ seg = tok_base + static_cast<int64_t>(s) * 8;
+        float sum_x = 0.0f;
+        float sum_y = 0.0f;
+        float wx0 = 0.0f, wy0 = 0.0f, wx3 = 0.0f, wy3 = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float tx = seg[c * 2 + 0];
+            const float ty = seg[c * 2 + 1];
+            const float wx = __fadd_rn(__fsub_rn(__fmul_rn(tx, cos_t), __fmul_rn(ty, sin_t)), ox);
+            const float wy = __fadd_rn(__fadd_rn(__fmul_rn(tx, sin_t), __fmul_rn(ty, cos_t)), oy);
+            sum_x = __fadd_rn(sum_x, wx);
+            sum_y = __fadd_rn(sum_y, wy);
+            if (c == 0) { wx0 = wx; wy0 = wy; }
+            if (c == 3) { wx3 = wx; wy3 = wy; }
+        }
+        const float mx = sum_x * 0.25f;
+        const float my = sum_y * 0.25f;
+        const float hd = atan2f(__fsub_rn(wy0, wy3), __fsub_rn(wx0, wx3));
+        const int64_t out_t = t_step * shift + (s - 1);
+        pred_traj[(a * num_future + out_t) * 2 + 0] = mx;
+        pred_traj[(a * num_future + out_t) * 2 + 1] = my;
+        pred_head[a * num_future + out_t] = hd;
+        if (s == shift) {
+            last_mx = mx;
+            last_my = my;
+            last_head = hd;
+        }
+    }
+
+    pos_a[(a * T + nxt) * 2 + 0] = last_mx;
+    pos_a[(a * T + nxt) * 2 + 1] = last_my;
+    head_a[a * T + nxt] = last_head;
+
+    if (compute_next_feat) {
+        const float hvx = cosf(last_head);
+        const float hvy = sinf(last_head);
+        head_vector_a[(a * T + nxt) * 2 + 0] = hvx;
+        head_vector_a[(a * T + nxt) * 2 + 1] = hvy;
+        pos_q_nxt[a * 2 + 0] = last_mx;
+        pos_q_nxt[a * 2 + 1] = last_my;
+        head_q_nxt[a] = last_head;
+        head_vec_q_nxt[a * 2 + 0] = hvx;
+        head_vec_q_nxt[a * 2 + 1] = hvy;
+
+        const float dx = __fsub_rn(last_mx, ox);
+        const float dy = __fsub_rn(last_my, oy);
+        const float dist = sqrtf(__fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy)));
+        const float cross = __fsub_rn(__fmul_rn(hvx, dy), __fmul_rn(hvy, dx));
+        const float dot = __fadd_rn(__fadd_rn(0.0f, __fmul_rn(hvx, dx)), __fmul_rn(hvy, dy));
+        feat_nxt_in[a * 2 + 0] = dist;
+        feat_nxt_in[a * 2 + 1] = atan2f(cross, dot);
+    }
+}
+
+struct FourierPackedPtrs {
+    const float* freq = nullptr;
+    const float* w0 = nullptr;
+    const float* b0 = nullptr;
+    const float* lnw = nullptr;
+    const float* lnb = nullptr;
+    const float* w1 = nullptr;
+    const float* b1 = nullptr;
+    const float* olnw = nullptr;
+    const float* olnb = nullptr;
+    const float* ow = nullptr;
+    const float* ob = nullptr;
+    int D = 0;
+    int feat_stride = 0;
+    float ln_eps = 1e-5f;
+    float out_ln_eps = 1e-5f;
+};
+
+static FourierPackedPtrs unpack_fourier_f64_h64(
+    const std::vector<torch::Tensor>& wt, double ln_eps, double out_ln_eps
+) {
+    TORCH_CHECK(wt.size() == 11, "Expected 11 Fourier tensors");
+    TORCH_CHECK(wt[0].size(1) == 64 && wt[1].size(2) == 64, "Rollout Fourier fast path requires F==64, H==64");
+    FourierPackedPtrs p;
+    p.freq = wt[0].data_ptr<float>();
+    p.w0 = wt[1].data_ptr<float>();
+    p.b0 = wt[2].data_ptr<float>();
+    p.lnw = wt[3].data_ptr<float>();
+    p.lnb = wt[4].data_ptr<float>();
+    p.w1 = wt[5].data_ptr<float>();
+    p.b1 = wt[6].data_ptr<float>();
+    p.olnw = wt[7].data_ptr<float>();
+    p.olnb = wt[8].data_ptr<float>();
+    p.ow = wt[9].data_ptr<float>();
+    p.ob = wt[10].data_ptr<float>();
+    p.D = static_cast<int>(wt[0].size(0));
+    p.feat_stride = static_cast<int>(wt[1].size(1));
+    p.ln_eps = static_cast<float>(ln_eps);
+    p.out_ln_eps = static_cast<float>(out_ln_eps);
+    return p;
+}
+
+static void run_fourier_f64_h64_ws(
+    const float* c_ptr,
+    int64_t N,
+    const FourierPackedPtrs& fp,
+    const float* cat_sum_ptr,
+    float* out_ptr,
+    torch::Tensor& fws,
+    int64_t& fws_cap,
+    const torch::TensorOptions& opts_f32,
+    cublasHandle_t handle,
+    cudaStream_t stream
+) {
+    if (N <= 0) return;
+    const int D = fp.D;
+    const int64_t elems_per_row = static_cast<int64_t>(D + 1) * 64;
+    const int64_t max_chunk_l2 = std::max<int64_t>(1024, (18LL * 1024 * 1024) / elems_per_row);
+    const int64_t chunk_n = std::min<int64_t>(N, std::min<int64_t>(65536, max_chunk_l2));
+    const int64_t need = chunk_n * elems_per_row;
+    if (need > fws_cap) {
+        fws_cap = std::max<int64_t>(need, need + (need >> 2));
+        fws = torch::empty({fws_cap}, opts_f32);
+    }
+    float* feat_ptr = fws.data_ptr<float>();
+    float* mid_ptr = feat_ptr + chunk_n * D * 64;
+
+    for (int64_t n0 = 0; n0 < N; n0 += chunk_n) {
+        const int64_t cn = std::min<int64_t>(chunk_n, N - n0);
+        {
+            dim3 block(32, 8);
+            dim3 grid(static_cast<unsigned int>((cn + 63) >> 6), static_cast<unsigned int>(D));
+            fused_fourier_sincos_gemm1_ln_relu_f64_h64_kernel<<<grid, block, 0, stream>>>(
+                c_ptr + n0 * D, fp.freq, fp.w0, fp.b0, fp.lnw, fp.lnb, feat_ptr,
+                cn, D, fp.feat_stride, fp.ln_eps
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+        cublas_gemm_nn_beta(handle, cn, 64, D * 64, feat_ptr, fp.w1, mid_ptr, 0.0f);
+        {
+            dim3 block(32, 8);
+            dim3 grid(static_cast<unsigned int>((cn + 63) >> 6));
+            fused_fourier_mid_ln_relu_gemm3_h64_kernel<<<grid, block, 0, stream>>>(
+                mid_ptr, fp.b1, (cat_sum_ptr != nullptr) ? (cat_sum_ptr + n0 * 64) : nullptr,
+                fp.olnw, fp.olnb, fp.ow, fp.ob, out_ptr + n0 * 64,
+                cn, fp.out_ln_eps
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+    }
+}
+
+void smart_decoder_rollout_cuda(
+    torch::Tensor h_query_0,
+    std::vector<torch::Tensor> kv_t_caches,
+    std::vector<torch::Tensor> pt2a_kv_caches,
+    torch::Tensor traj_all_buf,
+    torch::Tensor all_token_embs,
+    torch::Tensor agent_types,
+    torch::Tensor static_cat_sum_1,
+    torch::Tensor mask,
+    torch::Tensor pos_a,
+    torch::Tensor head_a,
+    torch::Tensor head_vector_a,
+    torch::Tensor pos_pl,
+    torch::Tensor orient_pl,
+    torch::Tensor ptr_agent,
+    torch::Tensor ptr_pl,
+    torch::Tensor pred_traj,
+    torch::Tensor pred_head,
+    torch::Tensor next_token_out,
+    std::vector<torch::Tensor> all_attn_weights,
+    std::vector<torch::Tensor> r_t_weights,
+    std::vector<torch::Tensor> r_a2a_weights,
+    std::vector<torch::Tensor> r_pt2a_weights,
+    std::vector<torch::Tensor> x_a_weights,
+    std::vector<double> fourier_eps,
+    std::vector<torch::Tensor> head_fusion_weights,
+    std::vector<double> head_fusion_eps,
+    int64_t H_tok,
+    int64_t num_recurrent,
+    int64_t shift,
+    int64_t t_window,
+    int64_t num_layers,
+    int64_t num_heads,
+    int64_t head_dim,
+    double scale,
+    double a2a_radius,
+    int64_t a2a_max_neighbors,
+    double pl2a_radius,
+    int64_t pl2a_max_neighbors
+) {
+    TORCH_CHECK(h_query_0.is_cuda(), "smart_decoder_rollout_cuda requires CUDA tensors");
+    c10::cuda::CUDAGuard device_guard(h_query_0.device());
+
+    const int64_t N = h_query_0.size(0);
+    const int64_t hidden = h_query_0.size(1);
+    if (N == 0 || num_recurrent <= 0) return;
+
+    TORCH_CHECK(hidden == 64, "smart_decoder_rollout_cuda requires hidden_dim == 64");
+    TORCH_CHECK(fourier_eps.size() == 8, "Expected 8 fourier_eps");
+    TORCH_CHECK(head_fusion_weights.size() == 16 && head_fusion_eps.size() == 3, "Expected 16 head_fusion_weights and 3 eps");
+    TORCH_CHECK(pos_a.is_contiguous() && head_a.is_contiguous() && head_vector_a.is_contiguous() &&
+                pred_traj.is_contiguous() && pred_head.is_contiguous() && next_token_out.is_contiguous(),
+                "In-place rollout state/output tensors must be contiguous");
+
+    auto hq0_c = ensure_f32_contig(h_query_0);
+    auto tb_c = ensure_f32_contig(traj_all_buf);
+    auto ate_c = ensure_f32_contig(all_token_embs);
+    auto at_c = ensure_i64_contig(agent_types);
+    auto cat_c = ensure_f32_contig(static_cat_sum_1);
+    auto mask_c = (mask.scalar_type() == torch::kBool && mask.is_contiguous()) ? mask : mask.to(torch::kBool).contiguous();
+    auto ppl_c = ensure_f32_contig(pos_pl);
+    auto opl_c = ensure_f32_contig(orient_pl);
+    auto ptra_c = ensure_i64_contig(ptr_agent);
+    auto ptrp_c = ensure_i64_contig(ptr_pl);
+
+    std::vector<torch::Tensor> rt_c(11), ra_c(11), rp_c(11), xa_c(11), hfw_c(16);
+    for (int i = 0; i < 11; ++i) {
+        rt_c[i] = ensure_f32_contig(r_t_weights[i]);
+        ra_c[i] = ensure_f32_contig(r_a2a_weights[i]);
+        rp_c[i] = ensure_f32_contig(r_pt2a_weights[i]);
+        xa_c[i] = ensure_f32_contig(x_a_weights[i]);
+    }
+    for (int i = 0; i < 16; ++i) {
+        hfw_c[i] = ensure_f32_contig(head_fusion_weights[i]);
+    }
+
+    const FourierPackedPtrs fp_t = unpack_fourier_f64_h64(rt_c, fourier_eps[0], fourier_eps[1]);
+    const FourierPackedPtrs fp_a = unpack_fourier_f64_h64(ra_c, fourier_eps[2], fourier_eps[3]);
+    const FourierPackedPtrs fp_p = unpack_fourier_f64_h64(rp_c, fourier_eps[4], fourier_eps[5]);
+    const FourierPackedPtrs fp_x = unpack_fourier_f64_h64(xa_c, fourier_eps[6], fourier_eps[7]);
+
+    const int64_t V = tb_c.size(1);
+    const int64_t T = pos_a.size(1);
+    const int64_t M = ppl_c.size(0);
+    const int64_t num_future = pred_traj.size(1);
+    const int num_graphs = static_cast<int>(ptra_c.size(0) - 1);
+    const int pos_dim_pl = static_cast<int>(ppl_c.size(1));
+    const int64_t hd = num_heads * head_dim;
+    const int64_t hd2 = 2 * hd;
+    const int64_t num_pt2a = static_cast<int64_t>(pt2a_kv_caches.size());
+    constexpr int64_t W_PER_LAYER = 27;
+
+    int64_t max_ff_dim = all_attn_weights[19].size(0);
+    for (int64_t i = 0; i < num_layers * 3; ++i) {
+        max_ff_dim = std::max(max_ff_dim, all_attn_weights[i * W_PER_LAYER + 19].size(0));
+    }
+
+    auto opts_f32 = hq0_c.options().dtype(torch::kFloat32);
+    auto opts_i32 = hq0_c.options().dtype(torch::kInt32);
+    auto opts_i64 = hq0_c.options().dtype(torch::kInt64);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    auto handle = at::cuda::getCurrentCUDABlasHandle();
+
+    // Persistent rollout state buffers (allocated ONCE for all num_recurrent steps!)
+    auto h_cur_buf = torch::empty({N, 64}, opts_f32);
+    auto head_mid_buf = torch::empty({N, 64}, opts_f32);
+    auto logits_buf = torch::empty({N, V}, opts_f32);
+    auto next_tok_buf = torch::empty({N}, opts_i64);
+    auto feat_nxt_buf = torch::empty({N, 2}, opts_f32);
+    auto x_a_nxt_buf = torch::empty({N, 64}, opts_f32);
+    auto fus_mid128_buf = torch::empty({N, 128}, opts_f32);
+    auto fus_mid64_buf = torch::empty({N, 64}, opts_f32);
+    auto pos_q_buf = torch::empty({N, 2}, opts_f32);
+    auto head_q_buf = torch::empty({N}, opts_f32);
+    auto head_vec_q_buf = torch::empty({N, 2}, opts_f32);
+
+    // Persistent CSR count / ptr / totals buffers + pinned host staging
+    auto counts_t = torch::empty({N}, opts_i32);
+    auto counts_a = torch::empty({N}, opts_i32);
+    auto counts_p = torch::empty({N}, opts_i32);
+    auto dst_ptr_t = torch::empty({N + 1}, opts_i32);
+    auto dst_ptr_a = torch::empty({N + 1}, opts_i32);
+    auto dst_ptr_p = torch::empty({N + 1}, opts_i32);
+    auto d_totals = torch::empty({3}, opts_i32);
+    auto h_totals_t = torch::empty({3}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+    int32_t* h_totals = h_totals_t.data_ptr<int32_t>();
+
+    // Grow-only dynamic edge & Fourier & Attention workspaces (zero realloc after warmup step!)
+    torch::Tensor src_t_buf, rel_t_buf, emb_t_buf;
+    torch::Tensor src_a_buf, rel_a_buf, emb_a_buf;
+    torch::Tensor src_p_buf, rel_p_buf, emb_p_buf;
+    int64_t cap_t = 0, cap_a = 0, cap_p = 0;
+
+    torch::Tensor fws_buf;
+    int64_t fws_cap = 0;
+
+    AttnWorkspace attn_ws;
+    int64_t attn_ws_edge_cap = -1;
+
+    // Pointers to live head & fusion weights
+    const float* hw0 = hfw_c[0].data_ptr<float>();
+    const float* hb0 = hfw_c[1].data_ptr<float>();
+    const float* hlnw = hfw_c[2].data_ptr<float>();
+    const float* hlnb = hfw_c[3].data_ptr<float>();
+    const float* hw1 = hfw_c[4].data_ptr<float>();
+    const float* hb1 = hfw_c[5].data_ptr<float>();
+    const float head_ln_eps = static_cast<float>(head_fusion_eps[0]);
+
+    const float* fw0 = hfw_c[6].data_ptr<float>();
+    const float* fb0 = hfw_c[7].data_ptr<float>();
+    const float* fln0w = hfw_c[8].data_ptr<float>();
+    const float* fln0b = hfw_c[9].data_ptr<float>();
+    const float* fw1 = hfw_c[10].data_ptr<float>();
+    const float* fb1 = hfw_c[11].data_ptr<float>();
+    const float* fln1w = hfw_c[12].data_ptr<float>();
+    const float* fln1b = hfw_c[13].data_ptr<float>();
+    const float* fw2 = hfw_c[14].data_ptr<float>();
+    const float* fb2 = hfw_c[15].data_ptr<float>();
+    const float fus_ln0_eps = static_cast<float>(head_fusion_eps[1]);
+    const float fus_ln1_eps = static_cast<float>(head_fusion_eps[2]);
+
+    const float r_a2a_sq = static_cast<float>(a2a_radius) * static_cast<float>(a2a_radius);
+    const float r_pl2a_sq = static_cast<float>(pl2a_radius) * static_cast<float>(pl2a_radius);
+    const int threads_n = 256;
+    const int blocks_n = static_cast<int>((N + threads_n - 1) / threads_n);
+    constexpr int R_WARPS = 4;
+    dim3 rblock(32, R_WARPS);
+    dim3 rgrid(static_cast<unsigned int>((N + R_WARPS - 1) / R_WARPS));
+    dim3 b16(32, 4);
+    dim3 g16(static_cast<unsigned int>((N + 15) >> 4));
+
+    const torch::Tensor* w_base = all_attn_weights.data();
+
+    // Helper lambda: token_predict_head(h_in) + argmax + postprocess + (if compute_nxt: x_a_emb + gather_fusion_emb -> h_cur_buf)
+    auto run_head_post_embed = [&](const float* h_in_ptr, int64_t q, int64_t nxt, int64_t t_step, bool compute_nxt) {
+        // 1) token_predict_head: Linear(64->64)+b+LN+ReLU -> Linear(64->V) -> fused bias+argmax
+        fused_linear64_64_bias_ln_relu_kernel<<<g16, b16, 0, stream>>>(
+            h_in_ptr, hw0, hb0, hlnw, hlnb, head_mid_buf.data_ptr<float>(), N, head_ln_eps
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        cublas_gemm_nt(handle, N, V, 64, head_mid_buf.data_ptr<float>(), hw1, logits_buf.data_ptr<float>());
+        add_bias_argmax_kernel<<<static_cast<unsigned int>(N), 256, 0, stream>>>(
+            logits_buf.data_ptr<float>(), hb1, next_tok_buf.data_ptr<int64_t>(), N, V
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        // 2) postprocess: update pos_a, head_a, head_vector_a, pred_traj, pred_head, next_token_out,
+        //    feat_nxt_buf, AND contiguous (pos_q_buf, head_q_buf, head_vec_q_buf) for next step!
+        smart_step_postprocess_rollout_kernel<<<blocks_n, threads_n, 0, stream>>>(
+            tb_c.data_ptr<float>(), at_c.data_ptr<int64_t>(), next_tok_buf.data_ptr<int64_t>(),
+            pos_a.data_ptr<float>(), head_a.data_ptr<float>(), head_vector_a.data_ptr<float>(),
+            pred_traj.data_ptr<float>(), pred_head.data_ptr<float>(), next_token_out.data_ptr<int64_t>(),
+            feat_nxt_buf.data_ptr<float>(),
+            pos_q_buf.data_ptr<float>(), head_q_buf.data_ptr<float>(), head_vec_q_buf.data_ptr<float>(),
+            N, V, T, num_future, num_recurrent, q, nxt, t_step, static_cast<int>(shift), compute_nxt
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        if (compute_nxt) {
+            // 3) x_a_emb(feat_nxt_buf, cat_sum=static_cat_sum_1) -> x_a_nxt_buf
+            run_fourier_f64_h64_ws(
+                feat_nxt_buf.data_ptr<float>(), N, fp_x, cat_c.data_ptr<float>(),
+                x_a_nxt_buf.data_ptr<float>(), fws_buf, fws_cap, opts_f32, handle, stream
+            );
+            // 4) Fused gather(all_token_embs[type, tok]) + concat(x_a_nxt) + fusion_emb(128->128->64->64) -> h_cur_buf
+            fused_gather_linear128_128_ln_relu_kernel<<<g16, b16, 0, stream>>>(
+                ate_c.data_ptr<float>(), at_c.data_ptr<int64_t>(), next_tok_buf.data_ptr<int64_t>(),
+                x_a_nxt_buf.data_ptr<float>(), fw0, fb0, fln0w, fln0b,
+                fus_mid128_buf.data_ptr<float>(), N, V, fus_ln0_eps
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            fused_linear128_64_bias_ln_relu_kernel<<<g16, b16, 0, stream>>>(
+                fus_mid128_buf.data_ptr<float>(), fw1, fb1, fln1w, fln1b,
+                fus_mid64_buf.data_ptr<float>(), N, fus_ln1_eps
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            dim3 ggrid2(2, static_cast<unsigned int>((N + 15) >> 4));
+            gemm_nt_k64_bias_kernel<false, false, false><<<ggrid2, b16, 0, stream>>>(
+                fus_mid64_buf.data_ptr<float>(), fw2, fb2, h_cur_buf.data_ptr<float>(),
+                nullptr, 0, 0, 0, 0, N, 64
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+    };
+
+    // Step t = 0: head + postprocess + embed next token (from h_query_0)
+    run_head_post_embed(hq0_c.data_ptr<float>(), H_tok - 1, H_tok, 0, num_recurrent > 1);
+
+    // Steps t = 1 .. num_recurrent - 1
+    for (int64_t t = 1; t < num_recurrent; ++t) {
+        const int64_t q = H_tok - 1 + t;
+        const int64_t nxt = H_tok + t;
+        const int64_t r_start = std::max<int64_t>(0, q - t_window);
+        const int64_t win_len = q - r_start;
+        const bool compute_nxt = (t + 1 < num_recurrent);
+
+        // 1. Edge count kernels + single 3-block prefix-sum+totals kernel -> ONE 12-byte D2H sync
+        if (win_len > 0) {
+            temporal_count_strided_kernel<<<blocks_n, threads_n, 0, stream>>>(
+                mask_c.data_ptr<bool>(), counts_t.data_ptr<int32_t>(), N,
+                static_cast<int>(T), static_cast<int>(r_start), static_cast<int>(win_len)
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+        radius_2d_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
+            pos_q_buf.data_ptr<float>(), pos_q_buf.data_ptr<float>(),
+            ptra_c.data_ptr<int64_t>(), ptra_c.data_ptr<int64_t>(),
+            counts_a.data_ptr<int32_t>(), N, num_graphs, 2, 2,
+            r_a2a_sq, static_cast<int>(a2a_max_neighbors), true
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        if (M > 0) {
+            radius_2d_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
+                ppl_c.data_ptr<float>(), pos_q_buf.data_ptr<float>(),
+                ptrp_c.data_ptr<int64_t>(), ptra_c.data_ptr<int64_t>(),
+                counts_p.data_ptr<int32_t>(), N, num_graphs, pos_dim_pl, 2,
+                r_pl2a_sq, static_cast<int>(pl2a_max_neighbors), false
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+        prefix_sum_3_i32_kernel<<<3, 256, 0, stream>>>(
+            counts_t.data_ptr<int32_t>(), dst_ptr_t.data_ptr<int32_t>(), win_len > 0,
+            counts_a.data_ptr<int32_t>(), dst_ptr_a.data_ptr<int32_t>(), true,
+            counts_p.data_ptr<int32_t>(), dst_ptr_p.data_ptr<int32_t>(), M > 0,
+            d_totals.data_ptr<int32_t>(), N
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        C10_CUDA_CHECK(cudaMemcpyAsync(h_totals, d_totals.data_ptr<int32_t>(), 3 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        const int64_t e_t = static_cast<int64_t>(h_totals[0]);
+        const int64_t e_a = static_cast<int64_t>(h_totals[1]);
+        const int64_t e_p = static_cast<int64_t>(h_totals[2]);
+
+        // Ensure grow-only edge & Fourier output capacities
+        if (e_t > cap_t) {
+            cap_t = std::max<int64_t>(e_t, e_t + (e_t >> 2) + 64);
+            src_t_buf = torch::empty({cap_t}, opts_i32);
+            rel_t_buf = torch::empty({cap_t, 4}, opts_f32);
+            emb_t_buf = torch::empty({cap_t, 64}, opts_f32);
+        }
+        if (e_a > cap_a) {
+            cap_a = std::max<int64_t>(e_a, e_a + (e_a >> 2) + 64);
+            src_a_buf = torch::empty({cap_a}, opts_i32);
+            rel_a_buf = torch::empty({cap_a, 3}, opts_f32);
+            emb_a_buf = torch::empty({cap_a, 64}, opts_f32);
+        }
+        if (e_p > cap_p) {
+            cap_p = std::max<int64_t>(e_p, e_p + (e_p >> 2) + 64);
+            src_p_buf = torch::empty({cap_p}, opts_i32);
+            rel_p_buf = torch::empty({cap_p, 3}, opts_f32);
+            emb_p_buf = torch::empty({cap_p, 64}, opts_f32);
+        }
+
+        // 2. Fill CSR edges & relative features + run 3x fused Fourier embeddings
+        if (e_t > 0) {
+            temporal_csr_rel_feat_fill_strided_kernel<<<blocks_n, threads_n, 0, stream>>>(
+                mask_c.data_ptr<bool>(), pos_a.data_ptr<float>(), head_a.data_ptr<float>(),
+                head_vec_q_buf.data_ptr<float>(), dst_ptr_t.data_ptr<int32_t>(),
+                src_t_buf.data_ptr<int32_t>(), rel_t_buf.data_ptr<float>(),
+                N, static_cast<int>(T), static_cast<int>(r_start), static_cast<int>(q), static_cast<int>(win_len)
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            run_fourier_f64_h64_ws(
+                rel_t_buf.data_ptr<float>(), e_t, fp_t, nullptr,
+                emb_t_buf.data_ptr<float>(), fws_buf, fws_cap, opts_f32, handle, stream
+            );
+        }
+        if (e_a > 0) {
+            radius_2d_csr_rel_feat_fill_warp_kernel<<<rgrid, rblock, 0, stream>>>(
+                pos_q_buf.data_ptr<float>(), head_q_buf.data_ptr<float>(),
+                pos_q_buf.data_ptr<float>(), head_q_buf.data_ptr<float>(), head_vec_q_buf.data_ptr<float>(),
+                ptra_c.data_ptr<int64_t>(), ptra_c.data_ptr<int64_t>(),
+                dst_ptr_a.data_ptr<int32_t>(), src_a_buf.data_ptr<int32_t>(), rel_a_buf.data_ptr<float>(),
+                N, num_graphs, 2, 2, r_a2a_sq, true
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            run_fourier_f64_h64_ws(
+                rel_a_buf.data_ptr<float>(), e_a, fp_a, nullptr,
+                emb_a_buf.data_ptr<float>(), fws_buf, fws_cap, opts_f32, handle, stream
+            );
+        }
+        if (e_p > 0) {
+            radius_2d_csr_rel_feat_fill_warp_kernel<<<rgrid, rblock, 0, stream>>>(
+                ppl_c.data_ptr<float>(), opl_c.data_ptr<float>(),
+                pos_q_buf.data_ptr<float>(), head_q_buf.data_ptr<float>(), head_vec_q_buf.data_ptr<float>(),
+                ptrp_c.data_ptr<int64_t>(), ptra_c.data_ptr<int64_t>(),
+                dst_ptr_p.data_ptr<int32_t>(), src_p_buf.data_ptr<int32_t>(), rel_p_buf.data_ptr<float>(),
+                N, num_graphs, pos_dim_pl, 2, r_pl2a_sq, false
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            run_fourier_f64_h64_ws(
+                rel_p_buf.data_ptr<float>(), e_p, fp_p, nullptr,
+                emb_p_buf.data_ptr<float>(), fws_buf, fws_cap, opts_f32, handle, stream
+            );
+        }
+
+        // 3. Ensure grow-only AttnWorkspace capacity & run all num_layers x 3 attention layers
+        const int64_t max_edges = std::max({e_t, e_a, e_p});
+        if (max_edges > attn_ws_edge_cap) {
+            attn_ws_edge_cap = std::max<int64_t>(max_edges, max_edges + (max_edges >> 2) + 64);
+            attn_ws.allocate(N, hidden, hd, max_ff_dim, attn_ws_edge_cap, opts_f32);
+        }
+
+        const float* cur_in = h_cur_buf.data_ptr<float>();
+        for (int64_t i = 0; i < num_layers; ++i) {
+            const int64_t base = i * 3 * W_PER_LAYER;
+            const torch::Tensor* w_t = w_base + base;
+            const torch::Tensor* w_p = w_base + base + W_PER_LAYER;
+            const torch::Tensor* w_a = w_base + base + 2 * W_PER_LAYER;
+
+            const int64_t T_cap = kv_t_caches[i].size(1);
+            float* cache_ptr = kv_t_caches[i].data_ptr<float>();
+
+            run_attn_layer_fast(
+                cur_in, N, hidden,
+                nullptr, 0,
+                /*has_kv_pre=*/true,
+                win_len > 0 ? cache_ptr : nullptr,
+                hd2,
+                win_len > 0 ? ((T_cap - win_len) * hd2) : 0,
+                win_len > 0 ? (r_start * hd2) : 0,
+                e_t > 0 ? emb_t_buf.data_ptr<float>() : nullptr, e_t,
+                dst_ptr_t.data_ptr<int32_t>(), e_t > 0 ? src_t_buf.data_ptr<int32_t>() : nullptr,
+                w_t, num_heads, head_dim, scale, /*is_self_attn=*/false, /*has_pos_emb=*/true,
+                attn_ws.ping,
+                compute_nxt ? cache_ptr : nullptr, T_cap * hd2, q * hd2,
+                attn_ws, handle, stream
+            );
+
+            const auto& pt_kv = pt2a_kv_caches[i % num_pt2a];
+            run_attn_layer_fast(
+                attn_ws.ping, N, hidden,
+                nullptr, 0,
+                /*has_kv_pre=*/true, pt_kv.size(0) > 0 ? pt_kv.data_ptr<float>() : nullptr, pt_kv.stride(0),
+                0, 0,
+                e_p > 0 ? emb_p_buf.data_ptr<float>() : nullptr, e_p,
+                dst_ptr_p.data_ptr<int32_t>(), e_p > 0 ? src_p_buf.data_ptr<int32_t>() : nullptr,
+                w_p, num_heads, head_dim, scale, /*is_self_attn=*/false, /*has_pos_emb=*/true,
+                attn_ws.pong,
+                nullptr, 0, 0,
+                attn_ws, handle, stream
+            );
+
+            float* step_out = (i + 1 == num_layers) ? h_cur_buf.data_ptr<float>() : attn_ws.ping;
+            run_attn_layer_fast(
+                attn_ws.pong, N, hidden,
+                nullptr, 0,
+                /*has_kv_pre=*/false, nullptr, 0,
+                0, 0,
+                e_a > 0 ? emb_a_buf.data_ptr<float>() : nullptr, e_a,
+                dst_ptr_a.data_ptr<int32_t>(), e_a > 0 ? src_a_buf.data_ptr<int32_t>() : nullptr,
+                w_a, num_heads, head_dim, scale, /*is_self_attn=*/true, /*has_pos_emb=*/true,
+                step_out,
+                nullptr, 0, 0,
+                attn_ws, handle, stream
+            );
+            cur_in = step_out;
+        }
+
+        // 4. Predict next token + postprocess + embed next token
+        run_head_post_embed(h_cur_buf.data_ptr<float>(), q, nxt, t, compute_nxt);
+    }
+}
+
 TORCH_LIBRARY_IMPL(pufferlib, CUDA, m) {
     m.impl("radius_2d_cuda", &radius_2d_cuda);
     m.impl("radius_2d_csr_rel_feat_cuda", &radius_2d_csr_rel_feat_cuda);
@@ -3561,6 +4996,7 @@ TORCH_LIBRARY_IMPL(pufferlib, CUDA, m) {
     m.impl("smart_decoder_step_eval", &smart_decoder_step_eval);
     m.impl("smart_decoder_full_eval", &smart_decoder_full_eval);
     m.impl("smart_step_postprocess_cuda", &smart_step_postprocess_cuda);
+    m.impl("smart_decoder_rollout_cuda", &smart_decoder_rollout_cuda);
 }
 
 }  // namespace pufferlib

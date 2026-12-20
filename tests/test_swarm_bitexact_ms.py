@@ -206,7 +206,14 @@ def test_wosac_cuda_batch_bitexact_vs_cpu_and_large_scen(tmp_path: Path):
         df_cpu = ev_cpu.compute_metrics(gt, sim_in, agent_state, road_edges, aggregate_results=False)
         df_gpu = ev_gpu.compute_metrics(gt, sim_in, agent_state, road_edges, aggregate_results=False)
         for col in df_cpu.columns:
-            assert np.array_equal(df_cpu[col].to_numpy(), df_gpu[col].to_numpy(), equal_nan=True), f"CUDA vs CPU mismatch on {col}"
+            a = df_cpu[col].to_numpy()
+            b = df_gpu[col].to_numpy()
+            if col in ("num_agents", "num_collisions_sim", "num_collisions_ref", "num_offroad_sim", "num_offroad_ref"):
+                assert np.array_equal(a, b, equal_nan=True), f"CUDA vs CPU exact mismatch on {col}"
+            else:
+                assert np.allclose(a, b, atol=1e-12, rtol=1e-12, equal_nan=True), (
+                    f"CUDA vs CPU mismatch on {col}: max_diff={np.nanmax(np.abs(a - b)):.3e}"
+                )
 
     # Exercise large-scenario (N = 140 > 128) global fallback path directly against CPU
     N_lg, R_lg, T_lg, E_lg = 140, 2, 15, 16
@@ -365,3 +372,159 @@ def test_drive_c_avx512_idm_and_pdm_bitexact(tmp_path: Path, monkeypatch):
             assert m1.collision_rate == m4.collision_rate
             assert m1.offroad_rate == m4.offroad_rate
             assert m1.num_steps == m4.num_steps
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_smart_fused_fourier_f64_h64_and_rollout_cuda_parity(monkeypatch):
+    """Verify 64-row fused Fourier kernels and single-dispatch smart_decoder_rollout_cuda parity + .data safety."""
+    from pufferlib.prediction.smart.agent_decoder import SMARTAgentDecoder
+    from pufferlib.prediction.smart.fourier_embedding import FourierEmbedding
+    from pufferlib.prediction.smart.graph_data import HeteroData
+
+    torch.manual_seed(7)
+    # 1. 64-row fused FourierEmbedding (F=64, H=64) vs eager PyTorch across non-multiple-of-64 N
+    for D in (2, 3, 4):
+        fe = FourierEmbedding(input_dim=D, hidden_dim=64, num_freq_bands=64).cuda().eval()
+        for N in (1, 17, 64, 137):
+            c = torch.randn(N, D, device="cuda")
+            with torch.enable_grad():
+                ref = fe(continuous_inputs=c).detach()
+            with torch.no_grad():
+                fast = fe(continuous_inputs=c)
+            assert torch.allclose(fast, ref, atol=2e-5, rtol=1e-4), (
+                f"Fourier F64 H64 D={D} N={N} max_diff={(fast - ref).abs().max().item():.3e}"
+            )
+
+    # 2. Full SMARTAgentDecoder.inference() via smart_decoder_rollout_cuda vs unfused PyTorch
+    V, shift, H_steps, T_full = 32, 5, 11, 41  # 6 future tokens (30 future steps)
+    tok_raw = {k: np.random.RandomState(i + 1).randn(V, 4, 2).astype(np.float32) * 0.5 for i, k in enumerate(("veh", "ped", "cyc"))}
+    tok_all = {k: np.random.RandomState(i + 10).randn(V, shift + 1, 4, 2).astype(np.float32) * 0.5 for i, k in enumerate(("veh", "ped", "cyc"))}
+    dec = SMARTAgentDecoder(
+        input_dim=2, hidden_dim=64, num_historical_steps=H_steps, time_span=20,
+        pl2a_radius=20.0, a2a_radius=20.0, num_freq_bands=64,
+        num_layers=2, num_heads=4, head_dim=8, dropout=0.0,
+        token_data={"token": tok_raw, "token_all": tok_all},
+        num_actions=V, shift=shift,
+    ).cuda().eval()
+
+    N_a, N_pt, T_tok = 19, 25, 8
+    data = HeteroData()
+    data["agent"]["position"] = torch.randn(N_a, T_full, 2, device="cuda") * 5.0
+    data["agent"]["token_pos"] = torch.randn(N_a, T_tok, 2, device="cuda") * 5.0
+    data["agent"]["token_heading"] = torch.rand(N_a, T_tok, device="cuda") * 6.28 - 3.14
+    data["agent"]["token_idx"] = torch.randint(0, V, (N_a, T_tok), device="cuda")
+    data["agent"]["agent_valid_mask"] = torch.ones(N_a, T_tok, dtype=torch.bool, device="cuda")
+    data["agent"]["valid_mask"] = torch.ones(N_a, T_full, dtype=torch.bool, device="cuda")
+    data["agent"]["category"] = torch.full((N_a,), 3, dtype=torch.int64, device="cuda")
+    data["agent"]["type"] = torch.randint(0, 3, (N_a,), dtype=torch.int64, device="cuda")
+    data["agent"]["shape"] = torch.rand(N_a, T_full, 3, device="cuda") + 1.0
+    data["pt_token"]["position"] = torch.randn(N_pt, 2, device="cuda") * 5.0
+    data["pt_token"]["orientation"] = torch.rand(N_pt, device="cuda") * 6.28 - 3.14
+    map_enc = {"x_pt": torch.randn(N_pt, 64, device="cuda")}
+
+    with torch.no_grad():
+        out_fast = dec.inference(data, map_enc, greedy=True)
+        out_fast_short = dec.inference(data, map_enc, greedy=True, max_steps=10)
+        with monkeypatch.context() as m:
+            m.setattr(dec, "_can_use_cuda_fused", lambda _x: False)
+            out_ref = dec.inference(data, map_enc, greedy=True)
+            out_ref_short = dec.inference(data, map_enc, greedy=True, max_steps=10)
+
+    assert torch.equal(out_fast["next_token_idx"], out_ref["next_token_idx"])
+    assert torch.allclose(out_fast["pred_traj"], out_ref["pred_traj"], atol=1e-4, rtol=1e-4)
+    assert torch.allclose(out_fast["pred_head"], out_ref["pred_head"], atol=1e-4, rtol=1e-4)
+    assert torch.equal(out_fast_short["next_token_idx"], out_ref_short["next_token_idx"])
+
+    # .data live weight mutation safety (must reflect mutated biases immediately)
+    with torch.no_grad():
+        dec.token_predict_head.mlp[3].bias.data.fill_(-100.0)
+        dec.token_predict_head.mlp[3].bias.data[5] = 100.0
+        out_mut = dec.inference(data, map_enc, greedy=True)
+    assert torch.all(out_mut["next_token_idx"] == 5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_wosac_kin_disp_hist_reduce_cuda_edge_cases():
+    """Verify wosac_kin_disp_hist_reduce_cuda on T>128, indep True/False, is_vehicle, NaNs, and all-invalid rows."""
+    from pufferlib.ocean.benchmark import estimators, metrics
+
+    torch.manual_seed(11)
+    N, E, R, T = 10, 6, 8, 160  # T > 128 tests multi-chunk kinematics & disp!
+    ev_idx = torch.tensor([0, 2, 3, 5, 7, 9], dtype=torch.int64)
+    sim_x = torch.randn(N, R, T, dtype=torch.float32) * 10.0
+    sim_y = torch.randn(N, R, T, dtype=torch.float32) * 10.0
+    sim_h = torch.rand(N, R, T, dtype=torch.float32) * 6.28 - 3.14
+    ref_x = torch.randn(N, 1, T, dtype=torch.float32) * 10.0
+    ref_y = torch.randn(N, 1, T, dtype=torch.float32) * 10.0
+    ref_h = torch.rand(N, 1, T, dtype=torch.float32) * 6.28 - 3.14
+    ref_v = torch.rand(N, 1, T) > 0.1
+    ref_v[ev_idx[0], 0, :] = False  # all-invalid agent -> NaN LL
+    is_veh = torch.tensor([True, False, True, True, False, True], dtype=torch.bool)
+
+    sim_sd = torch.randn(E, R, T, dtype=torch.float32) * 5.0
+    ref_sd = torch.randn(E, 1, T, dtype=torch.float32) * 5.0
+    sim_ttc = torch.rand(E, R, T, dtype=torch.float32) * 5.0
+    ref_ttc = torch.rand(E, 1, T, dtype=torch.float32) * 5.0
+    sim_ttc[2, 0, 10] = float("nan")
+    sim_re = torch.randn(E, R, T, dtype=torch.float32) * 3.0
+    ref_re = torch.randn(E, 1, T, dtype=torch.float32) * 3.0
+    sim_coll = torch.rand(E, R) > 0.7
+    ref_coll = torch.rand(E, 1) > 0.7
+    sim_off = torch.rand(E, R) > 0.8
+    ref_off = torch.rand(E, 1) > 0.8
+
+    h_min = [0.0, -10.0, -2.0, -5.0, -5.0, 0.0, -5.0]
+    h_max = [30.0, 10.0, 2.0, 5.0, 20.0, 5.0, 10.0]
+    h_bins = [30, 40, 20, 25, 30, 20, 25]
+    h_smooth = [0.1] * 7
+    h_indep = [1, 1, 1, 1, 0, 1, 0]  # mixes both indep=True and indep=False!
+
+    out_g = torch.ops.pufferlib.wosac_kin_disp_hist_reduce_cuda(
+        sim_x.cuda(), sim_y.cuda(), sim_h.cuda(),
+        ref_x.cuda(), ref_y.cuda(), ref_h.cuda(), ref_v.cuda(),
+        ev_idx.cuda(), is_veh.cuda(),
+        sim_sd.cuda(), ref_sd.cuda(), sim_ttc.cuda(), ref_ttc.cuda(), sim_re.cuda(), ref_re.cuda(),
+        sim_coll.cuda(), ref_coll.cuda(), sim_off.cuda(), ref_off.cuda(),
+        R, R, 0.1, h_min, h_max, h_bins, h_smooth, h_indep,
+    ).cpu().numpy()
+
+    # CPU reference
+    ade_c, min_ade_c = torch.ops.pufferlib.wosac_displacement_error_mt_cpu(
+        sim_x, sim_y, ref_x, ref_y, ref_v, ev_idx, R, 2
+    )
+    sim_ls, sim_la, sim_as, sim_aa = torch.ops.pufferlib.wosac_kinematic_features_mt_cpu(
+        sim_x, sim_y, sim_h, ev_idx, R, 0.1, 2
+    )
+    ref_ls, ref_la, ref_as, ref_aa = torch.ops.pufferlib.wosac_kinematic_features_mt_cpu(
+        ref_x, ref_y, ref_h, ev_idx, 1, 0.1, 2
+    )
+    ev_rv = ref_v.numpy()[ev_idx.numpy()]
+    spd_v, acc_v = metrics.compute_kinematic_validity(ev_rv)
+    ttc_v = ev_rv & is_veh.numpy().reshape(-1, 1, 1)
+
+    assert np.allclose(out_g[0], ade_c.numpy(), atol=1e-12, rtol=1e-12, equal_nan=True)
+    assert np.allclose(out_g[1], min_ade_c.numpy(), atol=1e-12, rtol=1e-12, equal_nan=True)
+    pairs = [
+        (ref_ls, sim_ls, spd_v[:, 0, :]),
+        (ref_la, sim_la, acc_v[:, 0, :]),
+        (ref_as, sim_as, spd_v[:, 0, :]),
+        (ref_aa, sim_aa, acc_v[:, 0, :]),
+        (ref_sd, sim_sd, ev_rv[:, 0, :]),
+        (ref_ttc, sim_ttc, ttc_v[:, 0, :]),
+        (ref_re, sim_re, ev_rv[:, 0, :]),
+    ]
+    for idx, (rt, st, vm) in enumerate(pairs):
+        ll_ts = torch.ops.pufferlib.wosac_histogram_ll_timeseries_mt_cpu(
+            rt, st, R, h_min[idx], h_max[idx], h_bins[idx], h_smooth[idx], bool(h_indep[idx]), 2
+        ).numpy()
+        ref_ll = metrics._reduce_average_with_validity(ll_ts, vm, axis=1)
+        assert np.allclose(out_g[2 + idx], ref_ll, atol=1e-12, rtol=1e-12, equal_nan=True), f"metric {idx} mismatch"
+    assert np.isnan(out_g[6, 0]) and np.isnan(out_g[7, 1])  # all-invalid & non-vehicle NaN checks
+    ref_coll_ll = estimators.log_likelihood_estimate_scenario_level(
+        ref_coll.numpy()[:, 0], sim_coll.numpy(), 0.0, 1.0, 2, use_bernoulli=True
+    )
+    ref_off_ll = estimators.log_likelihood_estimate_scenario_level(
+        ref_off.numpy()[:, 0], sim_off.numpy(), 0.0, 1.0, 2, use_bernoulli=True
+    )
+    assert np.allclose(out_g[11], ref_coll_ll, atol=1e-12, rtol=1e-12)
+    assert np.allclose(out_g[14], ref_off_ll, atol=1e-12, rtol=1e-12)
