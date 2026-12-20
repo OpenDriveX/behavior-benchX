@@ -430,6 +430,7 @@ def test_probe_never_imports_torch_or_initializes_cuda_in_subprocess():
     assert res.returncode == 0, f"Subprocess failed:\n{res.stderr}"
 
 
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="os.sched_getaffinity is Linux-only")
 def test_live_taskset_affinity_probe_in_subprocess():
     """Verify real OS sched_getaffinity subset is respected on this host."""
     code = (

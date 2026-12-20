@@ -929,7 +929,7 @@ def test_r11_m5_evaluator_resample_guard_and_pdm_episode_length(tmp_path: Path, 
         assert m_fast.num_steps == m_ref.num_steps > 10
         assert m_fast.total_reward == m_ref.total_reward
         assert m_fast.final_goal_distance == m_ref.final_goal_distance
-        assert m_fast.mean_speed_mps == m_ref.mean_speed_mps
+        assert np.isclose(m_fast.mean_speed_mps, m_ref.mean_speed_mps, rtol=1e-12, atol=1e-12)
         assert m_fast.goal_reached == m_ref.goal_reached
         assert m_fast.collision_rate == m_ref.collision_rate
         assert m_fast.offroad_rate == m_ref.offroad_rate

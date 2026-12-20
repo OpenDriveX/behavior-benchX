@@ -303,6 +303,11 @@ if(BBX_BUILD_TORCH)
       BUILD_RPATH "$ORIGIN/../torch/lib;$ORIGIN/../nvidia/cu13/lib"
       INSTALL_RPATH "$ORIGIN/../torch/lib;$ORIGIN/../nvidia/cu13/lib"
     )
+  elseif(APPLE)
+    set_target_properties(_C PROPERTIES
+      BUILD_RPATH "@loader_path/../torch/lib"
+      INSTALL_RPATH "@loader_path/../torch/lib"
+    )
   endif()
 
   install(TARGETS _C LIBRARY DESTINATION pufferlib)

@@ -15,8 +15,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Check ruff lint and lockfile
         run: |
           uvx ruff check
@@ -29,8 +29,8 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install native X11/OpenGL build headers for raylib 6.2
@@ -63,3 +63,34 @@ jobs:
           print('behavior-benchX native extensions OK:', binding.__file__)
           "
           "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/"
+  test-macos:
+    name: test (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Build and install native wheel on macOS arm64
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.3"
+        run: |
+          uv venv --clear .venv --python 3.13
+          uv pip install --python .venv/bin/python "torch>=2.16.0" "torchvision>=0.29.2"             "numpy>=2.0" "scikit-build-core>=0.10" "cmake>=3.24" "ninja>=1.11" pytest
+          uv build --wheel --no-build-isolation --python .venv/bin/python --out-dir dist
+          uv pip install --python .venv/bin/python dist/behavior_benchx-*.whl
+      - name: Verify native extensions, py.typed, and lightweight macOS tests
+        env:
+          MPLBACKEND: Agg
+          TRACKIO_LOGBOOK_AUTONOTE: "0"
+        run: |
+          export TRACKIO_DIR="${RUNNER_TEMP}/trackio_ci"
+          mkdir -p "$TRACKIO_DIR"
+          cd "${RUNNER_TEMP}"
+          "${GITHUB_WORKSPACE}/.venv/bin/python" -c "
+          import pathlib, pufferlib, pufferlib._C
+          from pufferlib.ocean.drive import binding
+          assert (pathlib.Path(pufferlib.__file__).parent / 'py.typed').is_file()
+          print('macOS native extensions OK:', binding.__file__)
+          "
+          "${GITHUB_WORKSPACE}/.venv/bin/pytest" -q             "${GITHUB_WORKSPACE}/tests/test_hardware_adaptive.py"             "${GITHUB_WORKSPACE}/tests/test_import_performance.py"             "${GITHUB_WORKSPACE}/tests/test_r11_optimizations.py"
