@@ -248,7 +248,10 @@ def test_r11_smart_interp_map_and_motion_hybrid_parity():
             chunks_py.append(ch)
     ch_py = np.concatenate(chunks_py, axis=0)
     assert np.array_equal(counts_cpp.numpy(), np.array(counts_py))
-    assert np.array_equal(chunks_cpp.numpy()[:, :, :2], ch_py[:, :, :2])
+    xy_diff = np.abs(chunks_cpp.numpy()[:, :, :2] - ch_py[:, :, :2])
+    assert np.array_equal(chunks_cpp.numpy()[:, :, :2], ch_py[:, :, :2]), (
+        f"xy max_diff={float(xy_diff.max()):.3e}, nonzero={int(np.count_nonzero(xy_diff))}"
+    )
     assert float(np.max(np.abs(chunks_cpp.numpy()[:, :, 2] - ch_py[:, :, 2]))) < 1e-6
 
     # 2) Map matcher: prepare_map_codebook_cpu + match_map_tokens_local_cpu vs pure-NumPy BLAS

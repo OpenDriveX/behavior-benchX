@@ -293,7 +293,7 @@ if(BBX_BUILD_TORCH)
     )
   else()
     target_compile_options(_C PRIVATE
-      $<$<COMPILE_LANGUAGE:CXX>:-O3 ${BBX_TORCH_PREFIX_MAP_FLAGS}>
+      $<$<COMPILE_LANGUAGE:CXX>:-O3 -ffp-contract=off ${BBX_TORCH_PREFIX_MAP_FLAGS}>
       $<$<COMPILE_LANGUAGE:CUDA>:-O3 ${BBX_CUDA_PREFIX_MAP_FLAGS}>
     )
   endif()
