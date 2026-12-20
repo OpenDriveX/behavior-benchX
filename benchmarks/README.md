@@ -2,7 +2,32 @@
 
 Full-scale validation speed, memory, and parity comparison between unmodified upstream [`boschresearch/behavior-bench`](https://github.com/boschresearch/behavior-bench) and `behavior-benchX` across all official benchmark splits (`interactive1k`, `random1k`, WOMD validation, and nuPlan Val14).
 
-## Setup
+## Full 2,000-Map Benchmarks (`interactive1k` + `random1k`, Hardware-Adaptive Auto Defaults)
+
+Measured on dual Intel Xeon Platinum 8352V (64 physical cores pinned for CPU runs) and an exclusive NVIDIA GeForce RTX 4090 (24 GiB, zero co-resident GPU processes) in `algo_exact` mode with zero manual tuning of workers, devices, or batch sizes:
+
+### CPU Closed-Loop & WOSAC 32-Rollout (Full 2,000 Official Maps)
+
+| Workload | Auto Config | Upstream (32-core / 1-core sum) | `behavior-benchX` | Speedup vs. 32c (vs. 1c) | Parity vs. Upstream |
+|---|---|---:|---:|---:|---|
+| Closed-loop `idm_vs_idm` (2,000 maps) | `24w` in-process C threads | 165.71 s / 4,264.56 s | **0.866 s** | **191.37× (4,925×)** | Exact behavior counts, `0.0` drift |
+| Closed-loop `pdm_vs_idm` (2,000 maps) | `48w` in-process C threads | 512.91 s / 14,338.67 s | **2.517 s** | **203.76× (5,696×)** | Exact behavior counts, `0.0` drift |
+| WOSAC 32-rollout CPU det (1,828 unique sc / 85,889 agents) | `24w` CPU C++ kernels | 4,248.67 s / 58,727.5 s | **2.087 s** | **2,036.3× (28,146×)** | `0` NaN mismatches, max ADE diff `1.20e-05` |
+| WOSAC 32-rollout CPU stoch (1,828 unique sc / 85,889 agents) | `24w` CPU C++ kernels | 3,051.94 s / 62,131.8 s | **3.245 s** | **940.59× (19,149×)** | Max meta diff `4.17e-05`, max ADE diff `1.20e-05` |
+
+### GPU SMART Prediction & WOSAC 32-Rollout (Full 2,000 Official Maps, Exclusive RTX 4090)
+
+| Workload | Upstream | `behavior-benchX` (`auto`) | Speedup | Peak VRAM (orig → X) | Parity vs. Upstream |
+|---|---|---:|---:|---:|---|
+| SMART 16-step GPU (`interactive1k`, 1,000 maps) | `CHUNK_SIZE=50` default: **OOM** at chunk 18/20 (`>24 GiB`) | **3.135 s** infer (`bs=128`, `0` retries) | PASS vs. OOM | OOM (`>23.5 GiB`) → **7,363 MiB** | `0.0` L2 diff (`bs=128` vs. `bs=4`) |
+| SMART 16-step GPU (`random1k`, 1,000 maps) | `CHUNK_SIZE=50`: 35.08 s infer (35.48 s w/ collate) | **2.391 s** infer (`2.784 s` w/ collate) | **14.67×** infer (**12.75×** w/ collate) | 13,710 → **6,142 MiB** (**2.23×** lower) | `ΔADE 1.08e-05`, `ΔFDE 4.70e-05` |
+| SMART 16-step GPU (full 2,000 maps, 91,399 agents) | `bs=1`: 714.28 s / `bs=4`: 194.76 s infer | **5.526 s** infer (**12.55 s** E2E w/ prep+collate) | **129.27×** (`bs=1`) / **35.25×** (`bs=4`) | — | `ΔADE 9.13e-07`, `ΔFDE 3.18e-05` |
+| WOSAC 32-rollout GPU det (1,828 unique sc) | 2,848.15 s total (1 OOM scenario) | **51.71 s** total (`0` OOM) | **55.08×** (metrics **33.48×**) | 18,044 → **194.5 MiB** | Max ADE diff `1.24e-05` |
+| WOSAC 32-rollout GPU stoch (1,828 unique sc) | 2,785.43 s total (1 OOM scenario) | **74.89 s** total (`0` OOM) | **37.20×** (metrics **17.64×**) | 18,044 → **2,183 MiB** | Max ADE diff `1.20e-05` |
+
+## Single-Threaded Subsystem & Historical Paired Breakdown
+
+### Setup
 
 - CPU workloads: single-threaded (`OMP_NUM_THREADS=1`), median and `[min, max]` of 3 back-to-back paired repetitions
 - GPU workloads: single NVIDIA GeForce RTX 4090 (`OMP_NUM_THREADS=1`), pure PyTorch `max_memory_allocated()` peak VRAM

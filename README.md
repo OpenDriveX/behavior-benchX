@@ -14,16 +14,15 @@
 </p>
 
 <p align="center">
-  <img alt="BehaviorBenchX interactive1k closed-loop speed comparison" src="docs/assets/benchmark.png" width="680">
+  <img alt="behavior-benchX full 2,000-map closed-loop speed comparison" src="docs/assets/benchmark.png" width="680">
 </p>
 
 ## BehaviorBenchX: Accelerated Autonomous Driving Behavior Benchmark
 
-`BehaviorBenchX` is a drop-in fork of [`boschresearch/behavior-bench`](https://github.com/boschresearch/behavior-bench) and [`Emerge-Lab/PufferDrive`](https://github.com/Emerge-Lab/PufferDrive) for closed-loop planning, WOSAC distributional realism, SMART trajectory prediction, and RL training. Key features are:
+`BehaviorBenchX` is a drop-in fork of [`boschresearch/behavior-bench`](https://github.com/boschresearch/behavior-bench) and [`Emerge-Lab/PufferDrive`](https://github.com/Emerge-Lab/PufferDrive) for closed-loop planning, WOSAC distributional realism, SMART trajectory prediction, and RL training.
 
-- **Fast**: [7.5-76.6x faster closed-loop evaluation](benchmarks/README.md), 3.8-4.9x faster C simulation, 45-86x faster GPU WOSAC scoring (up to 19.6x lower VRAM), and 84-163x faster SMART end-to-end prediction
-- **Drop-in compatible**: keeps `import pufferlib`, built-in planners (`PDM`, `SMART`, `PPO`, `IDM`, constant-velocity), and bundled checkpoints in [weights/](weights/) (`simple_ppo.pt`, `conditioned_ppo.pt`, `SMART_epoch_030.pt`)
-- **Verified parity**: zero discrete mismatch against upstream in `algo_exact` across official `interactive1k`, `random1k`, and WOMD validation splits
+- **Fast**: [up to 204x faster closed-loop evaluation](benchmarks/README.md), accelerated WOSAC realism scoring, and faster SMART prediction
+- **Drop-in compatible**: keeps `import pufferlib` and built-in planners (`PDM`, `SMART`, `PPO`, `IDM`, constant-velocity)
 - **nuPlan support**: runs closed-loop nuPlan evaluation through `nuplan-devkitX`
 
 See [Getting Started](docs/src/getting-started.md) and the guides in [docs/guides/](docs/guides/).
@@ -32,13 +31,13 @@ See [Getting Started](docs/src/getting-started.md) and the guides in [docs/guide
 
 ```bash
 # With uv
-uv pip install behavior-benchx
+uv pip install behavior-benchX
 
 # Or pip
-pip install behavior-benchx
+pip install behavior-benchX
 
 # With optional nuPlan integration
-pip install "behavior-benchx[nuplan]"
+pip install "behavior-benchX[nuplan]"
 ```
 
 Because the repository retains full upstream git history (~445 MiB), use a blobless clone when installing from source:
