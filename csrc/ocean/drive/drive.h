@@ -3184,7 +3184,6 @@ static void map_asset_build_grid_locked(MapAsset *asset) {
     init_grid_map(&tmp);
     tmp.grid_map->vision_range = 21;
     if (tmp.map_corners) {
-        memcpy(asset->map_corners, tmp.map_corners, 4 * sizeof(float));
         free(tmp.map_corners);
     }
 

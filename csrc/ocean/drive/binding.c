@@ -2956,6 +2956,7 @@ static void bbx_rollout_pdm_core(
                          ? e0->active_agent_indices[ego_action_idx] : -1;
     if (N >= 2 && effective_H > 0 && effective_H <= 128 &&
         other_mode == MOVEMENT_DYNAMICS &&
+        e0->action_type == 1 &&
         bg_idm_soa != NULL && bg_coll_soa != NULL &&
         bg_ego_ent_idx >= 0 &&
         (e0->active_agent_count > 1 || e0->termination_mode != 1) &&
@@ -3238,7 +3239,7 @@ static void bbx_rollout_pdm_core(
                         if (ci < 0) continue;
                         float ax1 = csoa->x[ci], ay1 = csoa->y[ci], r1 = csoa->r[ci];
                         int hit_ent = -1;
-                        if (!full_coll_step && bg_stat_clean[a]) {
+                        if (!full_coll_step && bg_stat_clean[a] && cur->vx == 0.0f && cur->vy == 0.0f) {
                             if (nmov == 0) continue;
                             float rpad = r1 + mov_maxr + 1e-3f;
                             if (rpad > 15.0f) rpad = 15.0f;
@@ -3299,7 +3300,7 @@ static void bbx_rollout_pdm_core(
                         int ci = act_coll_pos[a];
                         if (ci < 0) continue;
                         float ax1 = csoa->x[ci], ay1 = csoa->y[ci], r1 = csoa->r[ci];
-                        if (!full_coll_step && bg_stat_clean[a]) {
+                        if (!full_coll_step && bg_stat_clean[a] && cur->vx == 0.0f && cur->vy == 0.0f) {
                             if (nmov == 0) continue;
                             float rpad = r1 + mov_maxr + 1e-3f;
                             if (rpad > 15.0f) rpad = 15.0f;

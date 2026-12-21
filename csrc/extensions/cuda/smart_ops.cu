@@ -3077,7 +3077,35 @@ std::vector<torch::Tensor> smart_t0_edges_cuda(
     TORCH_CHECK(mask_h.is_cuda() && pos_h.is_cuda() && head_h.is_cuda() && head_vec_h.is_cuda() &&
                 pos_pl.is_cuda() && orient_pl.is_cuda() && ptr_agent.is_cuda() && ptr_pl.is_cuda(),
                 "smart_t0_edges_cuda requires CUDA tensors");
-    c10::cuda::CUDAGuard device_guard(pos_h.device());
+    const auto dev = pos_h.device();
+    TORCH_CHECK(mask_h.device() == dev && head_h.device() == dev && head_vec_h.device() == dev &&
+                pos_pl.device() == dev && orient_pl.device() == dev &&
+                ptr_agent.device() == dev && ptr_pl.device() == dev,
+                "smart_t0_edges_cuda requires all tensors on the same CUDA device");
+    TORCH_CHECK(pos_h.dim() == 3 && pos_h.size(2) >= 2,
+                "pos_h must have shape (N, H_tok, >=2)");
+    const int64_t N_in = pos_h.size(0);
+    const int64_t H_tok_in = pos_h.size(1);
+    TORCH_CHECK(mask_h.dim() == 2 && mask_h.size(0) == N_in && mask_h.size(1) == H_tok_in,
+                "mask_h must have shape (N, H_tok)");
+    TORCH_CHECK(head_h.dim() == 2 && head_h.size(0) == N_in && head_h.size(1) == H_tok_in,
+                "head_h must have shape (N, H_tok)");
+    TORCH_CHECK(head_vec_h.dim() == 3 && head_vec_h.size(0) == N_in && head_vec_h.size(1) == H_tok_in &&
+                head_vec_h.size(2) == 2,
+                "head_vec_h must have shape (N, H_tok, 2)");
+    TORCH_CHECK(pos_pl.dim() == 2 && pos_pl.size(1) >= 2,
+                "pos_pl must have shape (M, >=2)");
+    const int64_t M_in = pos_pl.size(0);
+    TORCH_CHECK(orient_pl.dim() == 1 && orient_pl.size(0) == M_in,
+                "orient_pl must have shape (M,)");
+    TORCH_CHECK(ptr_agent.dim() == 1 && ptr_agent.size(0) >= 1,
+                "ptr_agent must be 1D with length >= 1");
+    TORCH_CHECK(ptr_pl.dim() == 1 && ptr_pl.size(0) == ptr_agent.size(0),
+                "ptr_pl must be 1D with same length as ptr_agent");
+    TORCH_CHECK(t_window >= 0 && a2a_max_neighbors >= 0 && pl2a_max_neighbors >= 0 &&
+                a2a_radius >= 0.0 && pl2a_radius >= 0.0,
+                "smart_t0_edges_cuda requires non-negative window, radius, and max_neighbors");
+    c10::cuda::CUDAGuard device_guard(dev);
 
     auto mh = (mask_h.scalar_type() == torch::kBool && mask_h.is_contiguous())
         ? mask_h : mask_h.to(torch::kBool).contiguous();
@@ -3569,13 +3597,22 @@ torch::Tensor fourier_embed_eval_cuda(
     const float* ow_ptr = ow_c.data_ptr<float>();
     const float* ob_ptr = ob_c.data_ptr<float>();
 
-    const bool use_fused_f64_h64 = (F == 64) && (H == 64) &&
-        (((reinterpret_cast<uintptr_t>(w0_ptr) | reinterpret_cast<uintptr_t>(w1_ptr) |
-           reinterpret_cast<uintptr_t>(ow_ptr)) & 15u) == 0u);
-
     auto out = torch::empty({N, H}, opts_f32);
     auto stream = at::cuda::getCurrentCUDAStream();
     float* out_ptr = out.data_ptr<float>();
+
+    const bool use_fused_f64_h64 = (F == 64) && (H == 64) &&
+        (((reinterpret_cast<uintptr_t>(w0_ptr) |
+           reinterpret_cast<uintptr_t>(b0_ptr) |
+           reinterpret_cast<uintptr_t>(lnw_ptr) |
+           reinterpret_cast<uintptr_t>(lnb_ptr) |
+           reinterpret_cast<uintptr_t>(w1_ptr) |
+           reinterpret_cast<uintptr_t>(b1_ptr) |
+           reinterpret_cast<uintptr_t>(olnw_ptr) |
+           reinterpret_cast<uintptr_t>(olnb_ptr) |
+           reinterpret_cast<uintptr_t>(ow_ptr) |
+           reinterpret_cast<uintptr_t>(ob_ptr) |
+           reinterpret_cast<uintptr_t>(out_ptr)) & 15u) == 0u);
 
     if (use_fused_f64_h64) {
         dim3 block(32, 8);
@@ -5421,6 +5458,14 @@ static FourierPackedPtrs unpack_fourier_f64_h64(
     return p;
 }
 
+static inline torch::Tensor ensure_f32_contig_aligned16(const torch::Tensor& t) {
+    auto c = ensure_f32_contig(t);
+    if (c.numel() > 0 && ((reinterpret_cast<uintptr_t>(c.data_ptr<float>()) & 15u) != 0u)) {
+        return c.clone();
+    }
+    return c;
+}
+
 static void run_fourier_f64_h64_ws(
     const float* c_ptr,
     int64_t N,
@@ -5438,6 +5483,20 @@ static void run_fourier_f64_h64_ws(
     (void)fws_cap;
     (void)opts_f32;
     (void)handle;
+    const uintptr_t align_or =
+        reinterpret_cast<uintptr_t>(fp.w0) |
+        reinterpret_cast<uintptr_t>(fp.b0) |
+        reinterpret_cast<uintptr_t>(fp.lnw) |
+        reinterpret_cast<uintptr_t>(fp.lnb) |
+        reinterpret_cast<uintptr_t>(fp.w1) |
+        reinterpret_cast<uintptr_t>(fp.b1) |
+        reinterpret_cast<uintptr_t>(fp.olnw) |
+        reinterpret_cast<uintptr_t>(fp.olnb) |
+        reinterpret_cast<uintptr_t>(fp.ow) |
+        reinterpret_cast<uintptr_t>(fp.ob) |
+        reinterpret_cast<uintptr_t>(cat_sum_ptr) |
+        reinterpret_cast<uintptr_t>(out_ptr);
+    TORCH_CHECK((align_or & 15u) == 0u, "run_fourier_f64_h64_ws requires 16-byte aligned Fourier buffers");
     dim3 block(32, 8);
     dim3 grid(static_cast<unsigned int>((N + 63) >> 6));
     fused_fourier_all_f64_h64_kernel<<<grid, block, 0, stream>>>(
@@ -5502,11 +5561,11 @@ void smart_decoder_rollout_cuda(
                 pred_traj.is_contiguous() && pred_head.is_contiguous() && next_token_out.is_contiguous(),
                 "In-place rollout state/output tensors must be contiguous");
 
-    auto hq0_c = ensure_f32_contig(h_query_0);
+    auto hq0_c = ensure_f32_contig_aligned16(h_query_0);
     auto tb_c = ensure_f32_contig(traj_all_buf);
     auto ate_c = ensure_f32_contig(all_token_embs);
     auto at_c = ensure_i64_contig(agent_types);
-    auto cat_c = ensure_f32_contig(static_cat_sum_1);
+    auto cat_c = ensure_f32_contig_aligned16(static_cat_sum_1);
     auto mask_c = (mask.scalar_type() == torch::kBool && mask.is_contiguous()) ? mask : mask.to(torch::kBool).contiguous();
     auto ppl_c = ensure_f32_contig(pos_pl);
     auto opl_c = ensure_f32_contig(orient_pl);
@@ -5515,13 +5574,13 @@ void smart_decoder_rollout_cuda(
 
     std::vector<torch::Tensor> rt_c(11), ra_c(11), rp_c(11), xa_c(11), hfw_c(16);
     for (int i = 0; i < 11; ++i) {
-        rt_c[i] = ensure_f32_contig(r_t_weights[i]);
-        ra_c[i] = ensure_f32_contig(r_a2a_weights[i]);
-        rp_c[i] = ensure_f32_contig(r_pt2a_weights[i]);
-        xa_c[i] = ensure_f32_contig(x_a_weights[i]);
+        rt_c[i] = ensure_f32_contig_aligned16(r_t_weights[i]);
+        ra_c[i] = ensure_f32_contig_aligned16(r_a2a_weights[i]);
+        rp_c[i] = ensure_f32_contig_aligned16(r_pt2a_weights[i]);
+        xa_c[i] = ensure_f32_contig_aligned16(x_a_weights[i]);
     }
     for (int i = 0; i < 16; ++i) {
-        hfw_c[i] = ensure_f32_contig(head_fusion_weights[i]);
+        hfw_c[i] = ensure_f32_contig_aligned16(head_fusion_weights[i]);
     }
 
     const FourierPackedPtrs fp_t = unpack_fourier_f64_h64(rt_c, fourier_eps[0], fourier_eps[1]);

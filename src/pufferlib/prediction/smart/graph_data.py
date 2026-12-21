@@ -225,11 +225,13 @@ class Batch(HeteroData):
                         use_3slab
                         and v0.device.type == "cpu"
                         and v0.dtype in _SLAB_DTYPES
+                        and not v0.requires_grad
                         and all(
                             torch.is_tensor(v)
                             and v.device.type == "cpu"
                             and v.dtype == v0.dtype
                             and v.ndim == v0.ndim
+                            and not v.requires_grad
                             for v in vals
                         )
                     )
@@ -327,7 +329,7 @@ class Batch(HeteroData):
             for k, v in list(store.items()):
                 if torch.is_tensor(v):
                     ns = ptr_map.get(v.untyped_storage().data_ptr())
-                    if ns is not None and v.is_contiguous() and v.dtype == ns.dtype:
+                    if ns is not None and not v.requires_grad and v.is_contiguous() and v.dtype == ns.dtype:
                         store[k] = ns.narrow(0, v.storage_offset(), v.numel()).view(v.shape)
                     else:
                         store[k] = fallback_fn(v)
@@ -353,6 +355,7 @@ class Batch(HeteroData):
                     target_dev.type == "cuda"
                     and s.device.type == "cpu"
                     and not s.is_pinned()
+                    and not s.requires_grad
                     and s.nbytes >= 4 * 1024 * 1024
                     and h2d_op is not None
                 ):
@@ -417,7 +420,7 @@ class Batch(HeteroData):
             for k, v in store.items():
                 if torch.is_tensor(v):
                     ns = ptr_map.get(v.untyped_storage().data_ptr())
-                    if ns is not None and v.is_contiguous() and v.dtype == ns.dtype:
+                    if ns is not None and not v.requires_grad and v.is_contiguous() and v.dtype == ns.dtype:
                         ns_store[k] = ns.narrow(0, v.storage_offset(), v.numel()).view(v.shape)
                     else:
                         ns_store[k] = v.clone()

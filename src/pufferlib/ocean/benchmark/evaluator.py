@@ -198,9 +198,17 @@ def _unwrap_rollout_array(arr: np.ndarray, dtype=None) -> tuple[np.ndarray, bool
             not a1.flags.writeable
             and isinstance(base, np.ndarray)
             and base.shape == a1.shape
+            and base.dtype == a1.dtype
             and (dtype is None or base.dtype == np.dtype(dtype))
             and base.flags.c_contiguous
             and base.flags.writeable
+            and a1.flags.c_contiguous
+            and a1.__array_interface__["data"][0] == base.__array_interface__["data"][0]
+            and all(
+                s1 == s2
+                for sh, s1, s2 in zip(a1.shape, a1.strides, base.strides)
+                if sh > 1
+            )
         ):
             return base, True
         if (

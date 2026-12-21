@@ -3464,8 +3464,16 @@ BBX_NO_FMA void match_tokens_multi_type_step_update_cpu(
     constexpr float hw = 1.0f;
 
     for (int64_t n = 0; n < N; ++n) {
-        const int64_t ty = at_ptr[n];
-        if (ty < 0 || ty > 2) continue;
+        const int64_t raw_ty = at_ptr[n];
+        const int64_t slot = n * num_tokens + step_idx;
+        if (raw_ty > 2) {
+            tidx_ptr[slot] = 0;
+            tpos_ptr[slot * 2 + 0] = 0.0f;
+            tpos_ptr[slot * 2 + 1] = 0.0f;
+            thead_ptr[slot] = 0.0f;
+            continue;
+        }
+        const int64_t ty = (raw_ty < 0) ? 0 : raw_ty;
         const MotionKdTree& tree = *trees[ty];
 
         // Exact float32 NEP-50 corner coordinates matching NumPy 2.x (cur_x + 2.4*cos_cur - 1.0*sin_cur)
@@ -3474,7 +3482,6 @@ BBX_NO_FMA void match_tokens_multi_type_step_update_cpu(
         const float cy = cury_ptr[n];
         const float cc = cosc_ptr[n];
         const float sc = sinc_ptr[n];
-        const int64_t slot = n * num_tokens + step_idx;
 
         // Bit-exact step-repeat fast path: when step s-1 did not advance prev_pos/prev_heading
         // (!vp_prev[n]) and (cx, cy, cc, sc) are identical to step s-1, all 8 query corners
@@ -3642,7 +3649,11 @@ std::tuple<torch::Tensor, torch::Tensor> finalize_agent_metadata_cpu(
         }
         if (max_pred_agents > 0) {
             std::stable_sort(dists.begin(), dists.end(),
-                [](const auto& a, const auto& b) { return a.first < b.first; });
+                [](const auto& a, const auto& b) {
+                    if (std::isnan(a.first)) return false;
+                    if (std::isnan(b.first)) return true;
+                    return a.first < b.first;
+                });
             const int64_t keep = std::min<int64_t>(max_pred_agents, pred_cnt);
             for (int64_t k = 0; k < keep; ++k) {
                 cat_p[dists[static_cast<size_t>(k)].second] = 3;
@@ -10717,15 +10728,22 @@ BBX_NO_FMA void match_tokens_multi_type_step_update_mt_cpu(
     const int64_t eff_w = std::max<int64_t>(1, std::min<int64_t>(num_workers, 24));
     bbx_parallel_for_chunks(N, eff_w, 256, [&](int64_t n0, int64_t n1, int64_t) {
         for (int64_t n = n0; n < n1; ++n) {
-            const int64_t ty = at_ptr[n];
-            if (ty < 0 || ty > 2) continue;
+            const int64_t raw_ty = at_ptr[n];
+            const int64_t slot = n * num_tokens + step_idx;
+            if (raw_ty > 2) {
+                tidx_ptr[slot] = 0;
+                tpos_ptr[slot * 2 + 0] = has_center ? -cp_ptr[n * 2 + 0] : 0.0f;
+                tpos_ptr[slot * 2 + 1] = has_center ? -cp_ptr[n * 2 + 1] : 0.0f;
+                thead_ptr[slot] = 0.0f;
+                continue;
+            }
+            const int64_t ty = (raw_ty < 0) ? 0 : raw_ty;
             const MotionKdTree& tree = *trees[ty];
 
             const float cx = curx_ptr[n];
             const float cy = cury_ptr[n];
             const float cc = cosc_ptr[n];
             const float sc = sinc_ptr[n];
-            const int64_t slot = n * num_tokens + step_idx;
 
             if (can_skip_repeat && !vp_prev[n] &&
                 cx == curx_prev[n] && cy == cury_prev[n] &&
@@ -11204,7 +11222,11 @@ BBX_NO_FMA std::vector<torch::Tensor> prepare_scenarios_stage1_cpu(
                 out.cat[static_cast<size_t>(n)] = 0;
             }
             std::stable_sort(dists.begin(), dists.end(),
-                [](const auto& a, const auto& b) { return a.first < b.first; });
+                [](const auto& a, const auto& b) {
+                    if (std::isnan(a.first)) return false;
+                    if (std::isnan(b.first)) return true;
+                    return a.first < b.first;
+                });
             for (int64_t k = 0; k < kMaxPredAgents; ++k) {
                 out.cat[static_cast<size_t>(dists[static_cast<size_t>(k)].second)] = 3;
             }

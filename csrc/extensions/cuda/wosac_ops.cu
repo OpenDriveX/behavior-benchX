@@ -1000,14 +1000,25 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interaction_batch_
     double seconds_per_step,
     bool has_large_scen
 ) {
-    TORCH_CHECK(center_x.is_cuda() && center_y.is_cuda() && heading.is_cuda(),
+    TORCH_CHECK(center_x.is_cuda() && center_y.is_cuda() && heading.is_cuda() &&
+                length.is_cuda() && width.is_cuda() && agent_order.is_cuda() &&
+                scen_ag_starts.is_cuda() && scen_ag_ends.is_cuda() &&
+                eval_to_result.is_cuda() && ref_valid.is_cuda(),
                 "wosac_interaction_batch_cuda requires CUDA tensors");
-    c10::cuda::CUDAGuard device_guard(center_x.device());
+    const auto dev = center_x.device();
+    const bool has_valid = (valid.numel() > 0);
+    TORCH_CHECK(center_y.device() == dev && heading.device() == dev &&
+                (!has_valid || valid.device() == dev) &&
+                length.device() == dev && width.device() == dev &&
+                agent_order.device() == dev && scen_ag_starts.device() == dev &&
+                scen_ag_ends.device() == dev && eval_to_result.device() == dev &&
+                ref_valid.device() == dev,
+                "wosac_interaction_batch_cuda requires all tensors on the same CUDA device");
+    c10::cuda::CUDAGuard device_guard(dev);
 
     auto cx_c = center_x.to(torch::kFloat32).contiguous();
     auto cy_c = center_y.to(torch::kFloat32).contiguous();
     auto h_c = heading.to(torch::kFloat32).contiguous();
-    const bool has_valid = (valid.numel() > 0);
     auto v_c = has_valid ? valid.to(torch::kBool).contiguous() : valid;
     auto len_c = length.to(torch::kFloat32).contiguous();
     auto wid_c = width.to(torch::kFloat32).contiguous();
@@ -1017,10 +1028,35 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> wosac_interaction_batch_
     auto ev2res_c = eval_to_result.to(torch::kInt64).contiguous();
     auto rv_c = ref_valid.to(torch::kBool).contiguous();
 
+    TORCH_CHECK(cx_c.dim() == 3 && cy_c.sizes() == cx_c.sizes(),
+                "center_x and center_y must be 3D (N, R, T) with matching shapes");
+    const int64_t N = cx_c.size(0);
     const int64_t R_full = cx_c.size(1);
-    const int64_t R_h_full = h_c.size(1);
     const int64_t T = cx_c.size(2);
+    TORCH_CHECK(h_c.dim() == 3 && h_c.size(0) == N && h_c.size(2) == T &&
+                (h_c.size(1) == R_full || h_c.size(1) == 1),
+                "heading must have shape (N, R, T) or (N, 1, T)");
+    const int64_t R_h_full = h_c.size(1);
+    if (has_valid) {
+        TORCH_CHECK(v_c.sizes() == cx_c.sizes(), "valid must have shape (N, R, T) when non-empty");
+    }
+    TORCH_CHECK((len_c.dim() == 1 && len_c.size(0) == N) ||
+                (len_c.dim() == 2 && len_c.size(0) == N && len_c.size(1) == 1),
+                "length must have shape (N,) or (N, 1)");
+    TORCH_CHECK((wid_c.dim() == 1 && wid_c.size(0) == N) ||
+                (wid_c.dim() == 2 && wid_c.size(0) == N && wid_c.size(1) == 1),
+                "width must have shape (N,) or (N, 1)");
+    TORCH_CHECK(ag_ord_c.dim() == 1, "agent_order must be 1D");
+    TORCH_CHECK(sag_s_c.dim() == 1 && sag_e_c.dim() == 1 && sag_s_c.size(0) == sag_e_c.size(0),
+                "scen_ag_starts and scen_ag_ends must be 1D with equal length");
     const int64_t S = sag_s_c.size(0);
+    TORCH_CHECK(ev2res_c.dim() == 1 && ev2res_c.size(0) == N, "eval_to_result must have shape (N,)");
+    const bool rv_ok = (rv_c.dim() == 3 && rv_c.size(0) == N && rv_c.size(1) == 1 && rv_c.size(2) == T) ||
+                       (rv_c.dim() == 2 && rv_c.size(0) == N && rv_c.size(1) == T);
+    TORCH_CHECK(rv_ok, "ref_valid must have shape (N, 1, T) or (N, T)");
+    TORCH_CHECK(E >= 0, "E must be non-negative");
+    TORCH_CHECK(R_use >= 0 && R_use <= R_full, "Invalid R_use: must satisfy 0 <= R_use <= R_full");
+    TORCH_CHECK(seconds_per_step > 0.0, "seconds_per_step must be positive");
 
     auto fopts = cx_c.options().dtype(torch::kFloat32);
     auto u8opts = cx_c.options().dtype(torch::kUInt8);
@@ -1089,8 +1125,28 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> wosac_map
     int64_t R_sim_use,
     double offroad_threshold
 ) {
-    TORCH_CHECK(sim_x.is_cuda() && ref_x.is_cuda(), "wosac_map_batch_cuda requires CUDA tensors");
-    c10::cuda::CUDAGuard device_guard(sim_x.device());
+    TORCH_CHECK(sim_x.is_cuda() && sim_y.is_cuda() && sim_heading.is_cuda() &&
+                ref_x.is_cuda() && ref_y.is_cuda() && ref_heading.is_cuda() &&
+                ref_valid.is_cuda() && length.is_cuda() && width.is_cuda() &&
+                eval_indices.is_cuda() && eval_scen_ids.is_cuda() &&
+                scen_seg_starts.is_cuda() && scen_seg_ends.is_cuda() &&
+                scen_chk_starts.is_cuda() && scen_chk_ends.is_cuda() &&
+                st_x.is_cuda() && st_y.is_cuda() && ste_x.is_cuda() && ste_y.is_cuda() &&
+                invd.is_cuda() && pidx.is_cuda() && nidx.is_cuda() &&
+                flags.is_cuda() && chk_aabb.is_cuda(),
+                "wosac_map_batch_cuda requires CUDA tensors");
+    const auto dev = sim_x.device();
+    TORCH_CHECK(sim_y.device() == dev && sim_heading.device() == dev &&
+                ref_x.device() == dev && ref_y.device() == dev && ref_heading.device() == dev &&
+                ref_valid.device() == dev && length.device() == dev && width.device() == dev &&
+                eval_indices.device() == dev && eval_scen_ids.device() == dev &&
+                scen_seg_starts.device() == dev && scen_seg_ends.device() == dev &&
+                scen_chk_starts.device() == dev && scen_chk_ends.device() == dev &&
+                st_x.device() == dev && st_y.device() == dev && ste_x.device() == dev &&
+                ste_y.device() == dev && invd.device() == dev && pidx.device() == dev &&
+                nidx.device() == dev && flags.device() == dev && chk_aabb.device() == dev,
+                "wosac_map_batch_cuda requires all tensors on the same CUDA device");
+    c10::cuda::CUDAGuard device_guard(dev);
 
     auto sx_c = sim_x.to(torch::kFloat32).contiguous();
     auto sy_c = sim_y.to(torch::kFloat32).contiguous();
@@ -1117,10 +1173,47 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> wosac_map
     auto fl_c = flags.to(torch::kUInt8).contiguous();
     auto aabb_c = chk_aabb.to(torch::kFloat32).contiguous();
 
+    TORCH_CHECK(sx_c.dim() == 3 && sy_c.sizes() == sx_c.sizes(),
+                "sim_x and sim_y must be 3D (N, R, T) with matching shapes");
+    const int64_t N = sx_c.size(0);
     const int64_t R_sim_full = sx_c.size(1);
-    const int64_t R_h_full = sh_c.size(1);
     const int64_t T = sx_c.size(2);
+    TORCH_CHECK(sh_c.dim() == 3 && sh_c.size(0) == N && sh_c.size(2) == T &&
+                (sh_c.size(1) == R_sim_full || sh_c.size(1) == 1),
+                "sim_heading must have shape (N, R, T) or (N, 1, T)");
+    const int64_t R_h_full = sh_c.size(1);
+    auto check_ref_shape = [&](const torch::Tensor& t, const char* name) {
+        const bool ok = (t.dim() == 3 && t.size(0) == N && t.size(1) == 1 && t.size(2) == T) ||
+                        (t.dim() == 2 && t.size(0) == N && t.size(1) == T);
+        TORCH_CHECK(ok, name, " must have shape (N, 1, T) or (N, T)");
+    };
+    check_ref_shape(rx_c, "ref_x");
+    check_ref_shape(ry_c, "ref_y");
+    check_ref_shape(rh_c, "ref_heading");
+    check_ref_shape(rv_c, "ref_valid");
+    TORCH_CHECK((len_c.dim() == 1 && len_c.size(0) == N) ||
+                (len_c.dim() == 2 && len_c.size(0) == N && len_c.size(1) == 1),
+                "length must have shape (N,) or (N, 1)");
+    TORCH_CHECK((wid_c.dim() == 1 && wid_c.size(0) == N) ||
+                (wid_c.dim() == 2 && wid_c.size(0) == N && wid_c.size(1) == 1),
+                "width must have shape (N,) or (N, 1)");
+    TORCH_CHECK(ev_idx_c.dim() == 1, "eval_indices must be 1D");
     const int64_t E = ev_idx_c.size(0);
+    TORCH_CHECK(ev_scen_c.dim() == 1 && ev_scen_c.size(0) == E, "eval_scen_ids must have shape (E,)");
+    TORCH_CHECK(ss_s_c.dim() == 1 && ss_e_c.dim() == 1 && sc_s_c.dim() == 1 && sc_e_c.dim() == 1 &&
+                ss_e_c.size(0) == ss_s_c.size(0) && sc_s_c.size(0) == ss_s_c.size(0) &&
+                sc_e_c.size(0) == ss_s_c.size(0),
+                "scen_seg/chk start/end tensors must be 1D with equal length");
+    const int64_t n_segs = stx_c.size(0);
+    TORCH_CHECK(stx_c.dim() == 1 && sty_c.dim() == 1 && stex_c.dim() == 1 && stey_c.dim() == 1 &&
+                invd_c.dim() == 1 && pidx_c.dim() == 1 && nidx_c.dim() == 1 && fl_c.dim() == 1 &&
+                sty_c.size(0) == n_segs && stex_c.size(0) == n_segs && stey_c.size(0) == n_segs &&
+                invd_c.size(0) == n_segs && pidx_c.size(0) == n_segs && nidx_c.size(0) == n_segs &&
+                fl_c.size(0) == n_segs,
+                "packed road segment arrays must be 1D with equal length");
+    TORCH_CHECK(aabb_c.dim() == 2 && aabb_c.size(1) == 4, "chk_aabb must have shape (C, 4)");
+    TORCH_CHECK(R_sim_use >= 0 && R_sim_use <= R_sim_full,
+                "Invalid R_sim_use: must satisfy 0 <= R_sim_use <= R_sim_full");
 
     auto fopts = sx_c.options().dtype(torch::kFloat32);
     auto u8opts = sx_c.options().dtype(torch::kUInt8);
@@ -1129,7 +1222,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> wosac_map
     auto ref_dist = torch::empty({E, 1, T}, fopts);
     auto ref_off = torch::zeros({E, 1}, u8opts);
 
-    if (E == 0 || T == 0) {
+    if (E == 0 || R_sim_use == 0 || T == 0) {
         return std::make_tuple(sim_dist, sim_off.to(torch::kBool), ref_dist, ref_off.to(torch::kBool));
     }
 
@@ -1787,11 +1880,29 @@ torch::Tensor wosac_kin_disp_hist_reduce_cuda(
     std::vector<double> hist_smooth,
     std::vector<int64_t> hist_indep
 ) {
-    TORCH_CHECK(sim_x.is_cuda() && ref_x.is_cuda(), "wosac_kin_disp_hist_reduce_cuda requires CUDA tensors");
+    TORCH_CHECK(sim_x.is_cuda() && sim_y.is_cuda() && sim_heading.is_cuda() &&
+                ref_x.is_cuda() && ref_y.is_cuda() && ref_heading.is_cuda() &&
+                ref_valid.is_cuda() && eval_indices.is_cuda() &&
+                sim_sd.is_cuda() && ref_sd.is_cuda() && sim_ttc.is_cuda() && ref_ttc.is_cuda() &&
+                sim_re.is_cuda() && ref_re.is_cuda() && sim_coll.is_cuda() && ref_coll.is_cuda() &&
+                sim_off.is_cuda() && ref_off.is_cuda(),
+                "wosac_kin_disp_hist_reduce_cuda requires CUDA tensors");
+    const auto dev = sim_x.device();
+    const bool has_veh = (eval_is_vehicle.numel() > 0);
+    TORCH_CHECK(sim_y.device() == dev && sim_heading.device() == dev &&
+                ref_x.device() == dev && ref_y.device() == dev && ref_heading.device() == dev &&
+                ref_valid.device() == dev && eval_indices.device() == dev &&
+                (!has_veh || eval_is_vehicle.device() == dev) &&
+                sim_sd.device() == dev && ref_sd.device() == dev &&
+                sim_ttc.device() == dev && ref_ttc.device() == dev &&
+                sim_re.device() == dev && ref_re.device() == dev &&
+                sim_coll.device() == dev && ref_coll.device() == dev &&
+                sim_off.device() == dev && ref_off.device() == dev,
+                "wosac_kin_disp_hist_reduce_cuda requires all tensors on the same CUDA device");
     TORCH_CHECK(hist_min.size() == 7 && hist_max.size() == 7 && hist_bins.size() == 7 &&
                 hist_smooth.size() == 7 && hist_indep.size() == 7,
                 "Expected 7 histogram metric configs");
-    c10::cuda::CUDAGuard device_guard(sim_x.device());
+    c10::cuda::CUDAGuard device_guard(dev);
 
     auto sx_c = sim_x.to(torch::kFloat32).contiguous();
     auto sy_c = sim_y.to(torch::kFloat32).contiguous();
@@ -1801,7 +1912,6 @@ torch::Tensor wosac_kin_disp_hist_reduce_cuda(
     auto rh_c = ref_heading.to(torch::kFloat32).contiguous();
     auto rv_c = ref_valid.to(torch::kBool).contiguous();
     auto ev_c = eval_indices.to(torch::kInt64).contiguous();
-    const bool has_veh = (eval_is_vehicle.numel() > 0);
     auto veh_c = has_veh ? eval_is_vehicle.to(torch::kBool).contiguous() : eval_is_vehicle;
 
     auto ssd_c = sim_sd.to(torch::kFloat32).contiguous();
@@ -1815,11 +1925,58 @@ torch::Tensor wosac_kin_disp_hist_reduce_cuda(
     auto so_c = sim_off.to(torch::kBool).contiguous();
     auto ro_c = ref_off.to(torch::kBool).contiguous();
 
+    TORCH_CHECK(sx_c.dim() == 3 && sy_c.sizes() == sx_c.sizes(),
+                "sim_x and sim_y must be 3D (N, R, T) with matching shapes");
+    const int64_t N = sx_c.size(0);
     const int64_t R_full = sx_c.size(1);
-    const int64_t R_h_full = sh_c.size(1);
-    const int64_t R_h_use = (R_h_full == 1) ? 1 : R_use;
     const int64_t T = sx_c.size(2);
+    TORCH_CHECK(sh_c.dim() == 3 && sh_c.size(0) == N && sh_c.size(2) == T &&
+                (sh_c.size(1) == R_full || sh_c.size(1) == 1),
+                "sim_heading must have shape (N, R, T) or (N, 1, T)");
+    const int64_t R_h_full = sh_c.size(1);
+    auto check_ref_shape = [&](const torch::Tensor& t, const char* name) {
+        const bool ok = (t.dim() == 3 && t.size(0) == N && t.size(1) == 1 && t.size(2) == T) ||
+                        (t.dim() == 2 && t.size(0) == N && t.size(1) == T);
+        TORCH_CHECK(ok, name, " must have shape (N, 1, T) or (N, T)");
+    };
+    check_ref_shape(rx_c, "ref_x");
+    check_ref_shape(ry_c, "ref_y");
+    check_ref_shape(rh_c, "ref_heading");
+    check_ref_shape(rv_c, "ref_valid");
+    TORCH_CHECK(ev_c.dim() == 1, "eval_indices must be 1D");
     const int64_t E = ev_c.size(0);
+    if (has_veh) {
+        TORCH_CHECK(veh_c.dim() == 1 && veh_c.size(0) == E, "eval_is_vehicle must have shape (E,)");
+    }
+    TORCH_CHECK(R_use >= 1 && R_use <= R_full, "Invalid R_use: must satisfy 1 <= R_use <= R_full");
+    TORCH_CHECK(R_effective >= 1 && seconds_per_step > 0.0,
+                "R_effective must be >= 1 and seconds_per_step must be positive");
+    const int64_t R_h_use = (R_h_full == 1) ? 1 : R_use;
+    TORCH_CHECK(ssd_c.dim() == 3 && ssd_c.size(0) == E && ssd_c.size(1) == R_use && ssd_c.size(2) == T,
+                "sim_sd must have shape (E, R_use, T)");
+    TORCH_CHECK(sttc_c.dim() == 3 && sttc_c.size(0) == E && sttc_c.size(1) == R_use && sttc_c.size(2) == T,
+                "sim_ttc must have shape (E, R_use, T)");
+    TORCH_CHECK(sre_c.dim() == 3 && sre_c.size(0) == E && sre_c.size(1) == R_use && sre_c.size(2) == T,
+                "sim_re must have shape (E, R_use, T)");
+    auto check_eval_ref3 = [&](const torch::Tensor& t, const char* name) {
+        const bool ok = (t.dim() == 3 && t.size(0) == E && t.size(1) == 1 && t.size(2) == T) ||
+                        (t.dim() == 2 && t.size(0) == E && t.size(1) == T);
+        TORCH_CHECK(ok, name, " must have shape (E, 1, T) or (E, T)");
+    };
+    check_eval_ref3(rsd_c, "ref_sd");
+    check_eval_ref3(rttc_c, "ref_ttc");
+    check_eval_ref3(rre_c, "ref_re");
+    TORCH_CHECK(sc_c.dim() == 2 && sc_c.size(0) == E && sc_c.size(1) == R_use,
+                "sim_coll must have shape (E, R_use)");
+    TORCH_CHECK(so_c.dim() == 2 && so_c.size(0) == E && so_c.size(1) == R_use,
+                "sim_off must have shape (E, R_use)");
+    auto check_eval_ref2 = [&](const torch::Tensor& t, const char* name) {
+        const bool ok = (t.dim() == 2 && t.size(0) == E && t.size(1) == 1) ||
+                        (t.dim() == 1 && t.size(0) == E);
+        TORCH_CHECK(ok, name, " must have shape (E, 1) or (E,)");
+    };
+    check_eval_ref2(rc_c, "ref_coll");
+    check_eval_ref2(ro_c, "ref_off");
 
     auto f64opts = sx_c.options().dtype(torch::kFloat64);
     auto bopts = sx_c.options().dtype(torch::kBool);

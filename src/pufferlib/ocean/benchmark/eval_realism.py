@@ -1252,6 +1252,13 @@ def _compute_and_collect(evaluator, gt, sim, sim_valid, agent_state, road_edges,
                     and base.dtype == sv_eff.dtype
                     and base.flags.c_contiguous
                     and base.flags.writeable
+                    and sv_eff.flags.c_contiguous
+                    and sv_eff.__array_interface__["data"][0] == base.__array_interface__["data"][0]
+                    and all(
+                        s1 == s2
+                        for sh, s1, s2 in zip(sv_eff.shape, sv_eff.strides, base.strides)
+                        if sh > 1
+                    )
                 ):
                     sv_eff = base
                 else:
