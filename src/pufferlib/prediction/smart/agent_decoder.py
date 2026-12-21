@@ -586,6 +586,7 @@ class SMARTAgentDecoder(nn.Module):
             radius_csr_feat_op = torch.ops.pufferlib.radius_2d_csr_rel_feat_cuda
             temporal_csr_feat_op = torch.ops.pufferlib.temporal_csr_rel_feat_cuda
             step_edges_op = getattr(torch.ops.pufferlib, "smart_step_edges_cuda", None)
+            t0_edges_op = getattr(torch.ops.pufferlib, "smart_t0_edges_cuda", None)
             fourier_cuda_op = getattr(torch.ops.pufferlib, "fourier_embed_eval_cuda", None)
             rollout_op = getattr(torch.ops.pufferlib, "smart_decoder_rollout_cuda", None)
             postprocess_op = (
@@ -693,23 +694,31 @@ class SMARTAgentDecoder(nn.Module):
                 head_vec_h = head_vector_a[:, :H_tok]
                 mask_h = mask[:, :H_tok]
 
-                edge_index_t, r_t = self.build_temporal_edge(
-                    pos_h, head_h, head_vec_h, num_agent, mask_h, mask_h)
-                mask_s_h = mask_h.transpose(0, 1).reshape(-1)
-                edge_index_a2a, r_a2a = self.build_interaction_edge(
-                    pos_h, head_h, head_vec_h, batch_s_h, mask_s_h, ptr_s=ptr_agent_h)
-                edge_index_pl2a, r_pl2a = self.build_map2agent_edge(
-                    data, H_tok, pos_h, head_h, head_vec_h, mask_h, batch_s_h, batch_pl_h,
-                    ptr_s=ptr_agent_h, ptr_pl=ptr_pl_h)
-
-                if use_cuda_fused:
-                    n_flat_h = num_agent * H_tok
-                    dst_ptr_t, src_t, perm_t = build_csr(edge_index_t, n_flat_h)
-                    r_t_s = r_t.index_select(0, perm_t) if r_t.size(0) > 0 else r_t
-                    dst_ptr_p, src_p, perm_p = build_csr(edge_index_pl2a, n_flat_h)
-                    r_p_s = r_pl2a.index_select(0, perm_p) if r_pl2a.size(0) > 0 else r_pl2a
-                    dst_ptr_a, src_a, perm_a = build_csr(edge_index_a2a, n_flat_h)
-                    r_a_s = r_a2a.index_select(0, perm_a) if r_a2a.size(0) > 0 else r_a2a
+                if use_cuda_fused and t0_edges_op is not None and ptr_agent_1 is not None and self.input_dim == 2:
+                    (
+                        dst_ptr_t, src_t, rel_t,
+                        dst_ptr_a, src_a, rel_a,
+                        dst_ptr_p, src_p, rel_p,
+                    ) = t0_edges_op(
+                        mask_h, pos_h, head_h, head_vec_h,
+                        pos_pl_base, orient_pl_base,
+                        ptr_agent_1, ptr_pl_1,
+                        t_window,
+                        self.a2a_radius, 300,
+                        self.pl2a_radius, 300,
+                    )
+                    r_t_s = (
+                        self.r_t_emb(continuous_inputs=rel_t, categorical_embs=None)
+                        if rel_t.size(0) > 0 else pos_h.new_empty((0, self.hidden_dim))
+                    )
+                    r_a_s = (
+                        self.r_a2a_emb(continuous_inputs=rel_a, categorical_embs=None)
+                        if rel_a.size(0) > 0 else pos_h.new_empty((0, self.hidden_dim))
+                    )
+                    r_p_s = (
+                        self.r_pt2a_emb(continuous_inputs=rel_p, categorical_embs=None)
+                        if rel_p.size(0) > 0 else pos_h.new_empty((0, self.hidden_dim))
+                    )
                     h_cur = full_eval_op(
                         feat_hist, pt2a_kv_packed, kv_t_caches,
                         r_t_s, dst_ptr_t, src_t,
@@ -719,22 +728,48 @@ class SMARTAgentDecoder(nn.Module):
                         self.num_layers, self.num_heads, self.head_dim, scale_val,
                     )
                 else:
-                    h_cur = feat_hist
-                    for i in range(self.num_layers):
-                        t_layer = self.t_attn_layers[i % self.num_t_layers]
-                        h_flat, (k_h, v_h) = t_layer(
-                            h_cur.reshape(-1, self.hidden_dim), r_t, edge_index_t, return_kv=True
-                        )
-                        k_t_cache[i][:, :H_tok] = k_h.view(num_agent, H_tok, self.num_heads, self.head_dim)
-                        v_t_cache[i][:, :H_tok] = v_h.view(num_agent, H_tok, self.num_heads, self.head_dim)
+                    edge_index_t, r_t = self.build_temporal_edge(
+                        pos_h, head_h, head_vec_h, num_agent, mask_h, mask_h)
+                    mask_s_h = mask_h.transpose(0, 1).reshape(-1)
+                    edge_index_a2a, r_a2a = self.build_interaction_edge(
+                        pos_h, head_h, head_vec_h, batch_s_h, mask_s_h, ptr_s=ptr_agent_h)
+                    edge_index_pl2a, r_pl2a = self.build_map2agent_edge(
+                        data, H_tok, pos_h, head_h, head_vec_h, mask_h, batch_s_h, batch_pl_h,
+                        ptr_s=ptr_agent_h, ptr_pl=ptr_pl_h)
 
-                        h_s = h_flat.view(num_agent, H_tok, self.hidden_dim).transpose(0, 1).reshape(-1, self.hidden_dim)
-                        pt2a_idx = i % self.num_pt2a_layers
-                        h_s = self.pt2a_attn_layers[pt2a_idx](
-                            h_s, r_pl2a, edge_index_pl2a, precomputed_kv=pt2a_kv_cache[pt2a_idx]
+                    if use_cuda_fused:
+                        n_flat_h = num_agent * H_tok
+                        dst_ptr_t, src_t, perm_t = build_csr(edge_index_t, n_flat_h)
+                        r_t_s = r_t.index_select(0, perm_t) if r_t.size(0) > 0 else r_t
+                        dst_ptr_p, src_p, perm_p = build_csr(edge_index_pl2a, n_flat_h)
+                        r_p_s = r_pl2a.index_select(0, perm_p) if r_pl2a.size(0) > 0 else r_pl2a
+                        dst_ptr_a, src_a, perm_a = build_csr(edge_index_a2a, n_flat_h)
+                        r_a_s = r_a2a.index_select(0, perm_a) if r_a2a.size(0) > 0 else r_a2a
+                        h_cur = full_eval_op(
+                            feat_hist, pt2a_kv_packed, kv_t_caches,
+                            r_t_s, dst_ptr_t, src_t,
+                            r_p_s, dst_ptr_p, src_p,
+                            r_a_s, dst_ptr_a, src_a,
+                            all_weights,
+                            self.num_layers, self.num_heads, self.head_dim, scale_val,
                         )
-                        h_s = self.a2a_attn_layers[i % self.num_a2a_layers](h_s, r_a2a, edge_index_a2a)
-                        h_cur = h_s.view(H_tok, num_agent, self.hidden_dim).transpose(0, 1)
+                    else:
+                        h_cur = feat_hist
+                        for i in range(self.num_layers):
+                            t_layer = self.t_attn_layers[i % self.num_t_layers]
+                            h_flat, (k_h, v_h) = t_layer(
+                                h_cur.reshape(-1, self.hidden_dim), r_t, edge_index_t, return_kv=True
+                            )
+                            k_t_cache[i][:, :H_tok] = k_h.view(num_agent, H_tok, self.num_heads, self.head_dim)
+                            v_t_cache[i][:, :H_tok] = v_h.view(num_agent, H_tok, self.num_heads, self.head_dim)
+
+                            h_s = h_flat.view(num_agent, H_tok, self.hidden_dim).transpose(0, 1).reshape(-1, self.hidden_dim)
+                            pt2a_idx = i % self.num_pt2a_layers
+                            h_s = self.pt2a_attn_layers[pt2a_idx](
+                                h_s, r_pl2a, edge_index_pl2a, precomputed_kv=pt2a_kv_cache[pt2a_idx]
+                            )
+                            h_s = self.a2a_attn_layers[i % self.num_a2a_layers](h_s, r_a2a, edge_index_a2a)
+                            h_cur = h_s.view(H_tok, num_agent, self.hidden_dim).transpose(0, 1)
 
                 h_query_out = h_cur[:, H_tok - 1]
 

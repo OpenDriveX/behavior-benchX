@@ -16,6 +16,46 @@ from typing import Any
 import torch
 
 
+_GRAPH_CPP_PROBED = False
+_COLLATE_3SLAB_OP = None
+_H2D_COPY_OP = None
+_COLLATE_WORKERS: int | None = None
+_SLAB_DTYPES = frozenset((torch.float32, torch.int64, torch.bool))
+
+
+def _get_graph_cpp_ops():
+    global _GRAPH_CPP_PROBED, _COLLATE_3SLAB_OP, _H2D_COPY_OP
+    if not _GRAPH_CPP_PROBED:
+        _GRAPH_CPP_PROBED = True
+        try:
+            import pufferlib._C  # noqa: F401
+
+            _COLLATE_3SLAB_OP = getattr(torch.ops.pufferlib, "collate_tensors_3slab_cpu", None)
+            _H2D_COPY_OP = getattr(torch.ops.pufferlib, "wosac_h2d_copy_cuda", None)
+        except (ImportError, AttributeError):
+            pass
+    return _COLLATE_3SLAB_OP, _H2D_COPY_OP
+
+
+def _get_collate_workers() -> int:
+    global _COLLATE_WORKERS
+    if _COLLATE_WORKERS is None:
+        try:
+            from pufferlib.hardware import conservative_cpu_workers
+
+            _COLLATE_WORKERS = conservative_cpu_workers(max_workers=16)
+        except Exception:
+            _COLLATE_WORKERS = 4
+    return _COLLATE_WORKERS
+
+
+def _normalize_target_device(device: torch.device | str) -> torch.device:
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        dev = torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
 class NodeStore(dict[str, Any]):
     """Dictionary-backed per-node-type tensor store with attribute access."""
 
@@ -127,11 +167,13 @@ class Batch(HeteroData):
         num_graphs: int = 0,
         slice_dict: dict[str, dict[str, torch.Tensor]] | None = None,
         max_graph_nodes: dict[str, int] | None = None,
+        slabs: tuple[torch.Tensor, ...] | None = None,
     ) -> None:
         super().__init__(stores)
         self.num_graphs = num_graphs
         self._slice_dict: dict[str, dict[str, torch.Tensor]] = slice_dict or {}
         self._max_graph_nodes: dict[str, int] = max_graph_nodes or {}
+        self._slabs: tuple[torch.Tensor, ...] | None = slabs
 
     @classmethod
     def from_data_list(cls, data_list: Sequence[HeteroData]) -> Batch:
@@ -143,6 +185,14 @@ class Batch(HeteroData):
         stores: dict[str, NodeStore] = {}
         slice_dict: dict[str, dict[str, torch.Tensor]] = {}
         max_graph_nodes: dict[str, int] = {}
+
+        collate_op, _ = _get_graph_cpp_ops()
+        use_3slab = collate_op is not None and num_graphs >= 2
+
+        flat_tensors: list[torch.Tensor] = []
+        group_lens: list[int] = []
+        group_modes: list[int] = []
+        group_targets: list[tuple[str, str]] = []
 
         for ntype in node_types:
             out_store = NodeStore()
@@ -163,13 +213,43 @@ class Batch(HeteroData):
                 vals = [d[ntype][key] for d in data_list]
                 v0 = vals[0]
                 if key == "num_nodes":
-                    out_store[key] = counts.clone()
-                elif torch.is_tensor(v0):
-                    if v0.ndim == 0:
-                        out_store[key] = torch.stack(vals, dim=0)
+                    if use_3slab:
+                        flat_tensors.append(counts)
+                        group_lens.append(1)
+                        group_modes.append(2)
+                        group_targets.append((ntype, key))
                     else:
-                        out_store[key] = torch.cat(vals, dim=0)
-                        k_counts_list = [int(v.shape[0]) for v in vals]
+                        out_store[key] = counts.clone()
+                elif torch.is_tensor(v0):
+                    can_slab = (
+                        use_3slab
+                        and v0.device.type == "cpu"
+                        and v0.dtype in _SLAB_DTYPES
+                        and all(
+                            torch.is_tensor(v)
+                            and v.device.type == "cpu"
+                            and v.dtype == v0.dtype
+                            and v.ndim == v0.ndim
+                            for v in vals
+                        )
+                    )
+                    if v0.ndim == 0:
+                        if can_slab:
+                            flat_tensors.extend(vals)
+                            group_lens.append(num_graphs)
+                            group_modes.append(1)
+                            group_targets.append((ntype, key))
+                        else:
+                            out_store[key] = torch.stack(vals, dim=0)
+                    else:
+                        if can_slab:
+                            flat_tensors.extend(vals)
+                            group_lens.append(num_graphs)
+                            group_modes.append(0)
+                            group_targets.append((ntype, key))
+                        else:
+                            out_store[key] = torch.cat(vals, dim=0)
+                        k_counts_list = [v.shape[0] for v in vals]
                         if k_counts_list == counts_list:
                             ntype_slices[key] = ptr
                         else:
@@ -178,35 +258,181 @@ class Batch(HeteroData):
                             torch.cumsum(k_counts, dim=0, out=k_ptr[1:])
                             ntype_slices[key] = k_ptr
                 elif isinstance(v0, (int, bool)):
-                    out_store[key] = torch.tensor(vals, dtype=torch.long)
+                    t_val = torch.tensor(vals, dtype=torch.long)
+                    if use_3slab:
+                        flat_tensors.append(t_val)
+                        group_lens.append(1)
+                        group_modes.append(2)
+                        group_targets.append((ntype, key))
+                    else:
+                        out_store[key] = t_val
                 elif isinstance(v0, float):
-                    out_store[key] = torch.tensor(vals, dtype=torch.float32)
+                    t_val = torch.tensor(vals, dtype=torch.float32)
+                    if use_3slab:
+                        flat_tensors.append(t_val)
+                        group_lens.append(1)
+                        group_modes.append(2)
+                        group_targets.append((ntype, key))
+                    else:
+                        out_store[key] = t_val
                 else:
                     out_store[key] = vals
 
-            if "num_nodes" not in out_store:
-                out_store["num_nodes"] = counts.clone()
-            out_store["batch"] = batch_vec
-            out_store["ptr"] = ptr
+            if "num_nodes" not in out_store and not (use_3slab and (ntype, "num_nodes") in group_targets):
+                if use_3slab:
+                    flat_tensors.append(counts)
+                    group_lens.append(1)
+                    group_modes.append(2)
+                    group_targets.append((ntype, "num_nodes"))
+                else:
+                    out_store["num_nodes"] = counts.clone()
+
+            if use_3slab:
+                flat_tensors.append(batch_vec)
+                group_lens.append(1)
+                group_modes.append(2)
+                group_targets.append((ntype, "batch"))
+                flat_tensors.append(ptr)
+                group_lens.append(1)
+                group_modes.append(2)
+                group_targets.append((ntype, "ptr"))
+            else:
+                out_store["batch"] = batch_vec
+                out_store["ptr"] = ptr
             stores[ntype] = out_store
             slice_dict[ntype] = ntype_slices
+
+        slabs_tuple: tuple[torch.Tensor, ...] | None = None
+        if use_3slab and group_targets:
+            res = collate_op(flat_tensors, group_lens, group_modes, _get_collate_workers())
+            slabs_tuple = (res[0], res[1], res[2])
+            for (ntype, key), view_t in zip(group_targets, res[3:]):
+                stores[ntype][key] = view_t
 
         return cls(
             stores=stores,
             num_graphs=num_graphs,
             slice_dict=slice_dict,
             max_graph_nodes=max_graph_nodes,
+            slabs=slabs_tuple,
         )
 
+    def _rebind_slabs(
+        self,
+        new_slabs: tuple[torch.Tensor, ...],
+        ptr_map: dict[int, torch.Tensor],
+        fallback_fn,
+    ) -> None:
+        for store in self._stores.values():
+            for k, v in list(store.items()):
+                if torch.is_tensor(v):
+                    ns = ptr_map.get(v.untyped_storage().data_ptr())
+                    if ns is not None and v.is_contiguous() and v.dtype == ns.dtype:
+                        store[k] = ns.narrow(0, v.storage_offset(), v.numel()).view(v.shape)
+                    else:
+                        store[k] = fallback_fn(v)
+        self._slabs = new_slabs
+
+    def to(self, device: torch.device | str, non_blocking: bool = False) -> Batch:
+        if self._slabs is None:
+            super().to(device=device, non_blocking=non_blocking)
+            return self
+        target_dev = _normalize_target_device(device)
+        _, h2d_op = _get_graph_cpp_ops()
+        ptr_map: dict[int, torch.Tensor] = {}
+        new_slabs: list[torch.Tensor] = []
+        all_same_dev = True
+        for s in self._slabs:
+            if s.numel() == 0:
+                ns = s.to(device=target_dev, non_blocking=non_blocking)
+            elif s.device == target_dev:
+                ns = s
+            else:
+                all_same_dev = False
+                if (
+                    target_dev.type == "cuda"
+                    and s.device.type == "cpu"
+                    and not s.is_pinned()
+                    and s.nbytes >= 4 * 1024 * 1024
+                    and h2d_op is not None
+                ):
+                    ns = h2d_op(s, int(target_dev.index or 0), 4)
+                else:
+                    ns = s.to(device=target_dev, non_blocking=non_blocking)
+            if s.numel() > 0:
+                ptr_map[s.untyped_storage().data_ptr()] = ns
+            new_slabs.append(ns)
+        if all_same_dev:
+            for store in self._stores.values():
+                for k, v in list(store.items()):
+                    if torch.is_tensor(v) and v.device != target_dev:
+                        store[k] = v.to(device=target_dev, non_blocking=non_blocking)
+            return self
+        self._rebind_slabs(
+            tuple(new_slabs),
+            ptr_map,
+            lambda v: v.to(device=target_dev, non_blocking=non_blocking),
+        )
+        return self
+
+    def pin_memory(self) -> Batch:
+        if self._slabs is None:
+            super().pin_memory()
+            return self
+        ptr_map: dict[int, torch.Tensor] = {}
+        new_slabs: list[torch.Tensor] = []
+        for s in self._slabs:
+            ns = s.pin_memory() if (s.numel() > 0 and not s.is_cuda and not s.is_pinned()) else s
+            if s.numel() > 0:
+                ptr_map[s.untyped_storage().data_ptr()] = ns
+            new_slabs.append(ns)
+        self._rebind_slabs(
+            tuple(new_slabs),
+            ptr_map,
+            lambda v: v.pin_memory() if not v.is_cuda else v,
+        )
+        return self
+
     def clone(self) -> Batch:
+        if self._slabs is None:
+            return Batch(
+                stores={k: v.clone() for k, v in self._stores.items()},
+                num_graphs=self.num_graphs,
+                slice_dict={
+                    nt: {k: t.clone() for k, t in sd.items()}
+                    for nt, sd in self._slice_dict.items()
+                },
+                max_graph_nodes=dict(self._max_graph_nodes),
+            )
+        ptr_map: dict[int, torch.Tensor] = {}
+        new_slabs: list[torch.Tensor] = []
+        for s in self._slabs:
+            ns = s.clone()
+            if s.numel() > 0:
+                ptr_map[s.untyped_storage().data_ptr()] = ns
+            new_slabs.append(ns)
+        new_stores: dict[str, NodeStore] = {}
+        for nt, store in self._stores.items():
+            ns_store = NodeStore()
+            for k, v in store.items():
+                if torch.is_tensor(v):
+                    ns = ptr_map.get(v.untyped_storage().data_ptr())
+                    if ns is not None and v.is_contiguous() and v.dtype == ns.dtype:
+                        ns_store[k] = ns.narrow(0, v.storage_offset(), v.numel()).view(v.shape)
+                    else:
+                        ns_store[k] = v.clone()
+                else:
+                    ns_store[k] = v
+            new_stores[nt] = ns_store
         return Batch(
-            stores={k: v.clone() for k, v in self._stores.items()},
+            stores=new_stores,
             num_graphs=self.num_graphs,
             slice_dict={
                 nt: {k: t.clone() for k, t in sd.items()}
                 for nt, sd in self._slice_dict.items()
             },
             max_graph_nodes=dict(self._max_graph_nodes),
+            slabs=tuple(new_slabs),
         )
 
 

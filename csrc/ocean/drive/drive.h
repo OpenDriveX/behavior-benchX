@@ -589,6 +589,11 @@ typedef struct MapAsset {
     float world_mean_x;
     float world_mean_y;
     float map_corners[4];
+    void *tier0_slab;            // single aligned slab for Tier 0 arrays (tracks, entities, float/int arenas, lane tables)
+    void *grid_slab;             // single aligned slab for Tier 1 per-cell geometry/bounds/edge/lane arrays
+    void *obs_slab;              // single aligned slab for Tier 2 obs-only arrays (uniq_segs, cell_seg_*, lazy_cell_*)
+    int grid_ready;              // atomic 0/1: Tier 1 spatial grid & cell arrays built
+    int obs_ready;               // atomic 0/1: Tier 2 observation segment tables built
     float *float_arena;
     int *int_arena;
     Entity *template_entities;
@@ -743,12 +748,46 @@ struct Drive {
     // BehaviorBenchX acceleration fields (algo_exact)
     MapAsset *map_asset;         // shared ref-counted immutable map asset (NULL if unshared/placeholders)
     int skip_observations;       // 1 during C-level PDM/WOSAC rollouts when obs buffer is unread
+    int skip_metrics;            // 1 during WOSAC trajectories-only rollouts when collision/offroad/goal_continue are no-ops
     int pdm_ego_only_idx;        // >=0 during vec_rollout_pdm: non-ego agents skip unread lane/reward work
     int obs_ego_only_idx;        // >=0 during eval with C-native traffic: compute_observations only updates ego row
+    unsigned char entities_borrowed; // 1 when env->entities is borrowed from a worker arena (do not free in c_close)
 };
 
 // Forward declarations for functions defined later
 void build_lane_routes(Drive* env);
+static void map_asset_build_grid_locked(MapAsset *asset);
+static void map_asset_build_obs_locked(MapAsset *asset);
+
+static inline void map_asset_ensure_grid(Drive *env) {
+    if (__builtin_expect(env->grid_map != NULL, 1)) return;
+    MapAsset *asset = env->map_asset;
+    if (!asset) return;
+    if (__atomic_load_n(&asset->grid_ready, __ATOMIC_ACQUIRE)) {
+        env->grid_map = asset->grid_map;
+        return;
+    }
+    map_asset_build_grid_locked(asset);
+    if (__atomic_load_n(&asset->grid_ready, __ATOMIC_ACQUIRE)) {
+        env->grid_map = asset->grid_map;
+    }
+}
+
+static inline void map_asset_ensure_obs(Drive *env) {
+    MapAsset *asset = env->map_asset;
+    if (!asset) return;
+    if (__builtin_expect(__atomic_load_n(&asset->obs_ready, __ATOMIC_ACQUIRE) != 0, 1)) {
+        if (__builtin_expect(env->grid_map == NULL, 0)) env->grid_map = asset->grid_map;
+        if (__builtin_expect(env->neighbor_offsets == NULL, 0)) env->neighbor_offsets = asset->neighbor_offsets;
+        return;
+    }
+    map_asset_ensure_grid(env);
+    map_asset_build_obs_locked(asset);
+    if (__atomic_load_n(&asset->obs_ready, __ATOMIC_ACQUIRE)) {
+        env->grid_map = asset->grid_map;
+        env->neighbor_offsets = asset->neighbor_offsets;
+    }
+}
 
 void add_log(Drive *env) {
     for (int i = 0; i < env->active_agent_count; i++) {
@@ -1141,6 +1180,10 @@ void set_start_position(Drive *env) {
 }
 
 int getGridIndex(Drive *env, float x1, float y1) {
+    if (__builtin_expect(env->grid_map == NULL, 0)) {
+        map_asset_ensure_grid(env);
+        if (!env->grid_map) return -1;
+    }
     if (env->grid_map->top_left_x >= env->grid_map->bottom_right_x ||
         env->grid_map->bottom_right_y >= env->grid_map->top_left_y) {
         return -1; // Invalid grid coordinates
@@ -1394,8 +1437,10 @@ void cache_neighbor_offsets(Drive *env) {
 }
 
 int get_neighbor_cache_entities(Drive *env, int cell_idx, GridMapEntity *entities, int max_entities) {
+    map_asset_ensure_grid(env);
     GridMap *grid_map = env->grid_map;
-    if (cell_idx < 0 || cell_idx >= (grid_map->grid_cols * grid_map->grid_rows)) {
+    if (!grid_map || !grid_map->neighbor_cache_count ||
+        cell_idx < 0 || cell_idx >= (grid_map->grid_cols * grid_map->grid_rows)) {
         return 0; // Invalid cell index
     }
 
@@ -3024,16 +3069,10 @@ static void _free_grid_map(GridMap *gm) {
 static void _map_asset_destroy(MapAsset *asset) {
     if (!asset) return;
     free(asset->map_path);
-    free(asset->tracks_to_predict_indices);
-    free(asset->float_arena);
-    free(asset->int_arena);
-    free(asset->template_entities);
+    free(asset->tier0_slab);
     _free_grid_map(asset->grid_map);
     free(asset->neighbor_offsets);
-    free(asset->uniq_segs);
-    free(asset->cell_geom_segs);
-    free(asset->cell_geom_offset);
-    free(asset->cell_bounds);
+    free(asset->grid_slab);
     free(asset->cell_meta25);
     LazyMeta25Slab *mslab = asset->meta25_slabs;
     while (mslab) {
@@ -3042,13 +3081,7 @@ static void _map_asset_destroy(MapAsset *asset) {
         free(mslab);
         mslab = next;
     }
-    free(asset->cell_edge_segs);
-    free(asset->cell_lane_segs);
-    free(asset->cell_lane_meta);
-    free(asset->cell_seg_ids);
-    free(asset->cell_seg_offset);
-    free(asset->lazy_cell_count_p1);
-    free(asset->lazy_cell_soa);
+    free(asset->obs_slab);
     LazySegSlab *slab = asset->lazy_slabs;
     while (slab) {
         LazySegSlab *next = slab->next;
@@ -3059,13 +3092,6 @@ static void _map_asset_destroy(MapAsset *asset) {
     if (asset->lazy_mutex_init) {
         pthread_mutex_destroy(&asset->lazy_mutex);
     }
-    free(asset->lane_ht_keys);
-    free(asset->lane_ht_vals);
-    free(asset->lane_ent_indices);
-    free(asset->lane_aabb);
-    free(asset->lane_seg_offset);
-    free(asset->lane_seg_h);
-    free(asset->lane_start_xyh);
     free(asset);
 }
 
@@ -3135,6 +3161,315 @@ static int _hash_file_fnv1a(const char *filename, size_t expected_size, uint64_t
     return 1;
 }
 
+static inline size_t _bbx_align64(size_t n) {
+    return (n + 63u) & ~(size_t)63u;
+}
+
+static void map_asset_build_grid_locked(MapAsset *asset) {
+    pthread_mutex_lock(&asset->lazy_mutex);
+    if (__atomic_load_n(&asset->grid_ready, __ATOMIC_RELAXED)) {
+        pthread_mutex_unlock(&asset->lazy_mutex);
+        return;
+    }
+
+    Drive tmp;
+    memset(&tmp, 0, sizeof(Drive));
+    tmp.entities = asset->template_entities;
+    tmp.num_objects = asset->num_objects;
+    tmp.num_roads = asset->num_roads;
+    tmp.num_entities = asset->num_entities;
+    tmp.world_mean_x = asset->world_mean_x;
+    tmp.world_mean_y = asset->world_mean_y;
+
+    init_grid_map(&tmp);
+    tmp.grid_map->vision_range = 21;
+    if (tmp.map_corners) {
+        memcpy(asset->map_corners, tmp.map_corners, 4 * sizeof(float));
+        free(tmp.map_corners);
+    }
+
+    GridMap *gm = tmp.grid_map;
+    int cell_count = gm->grid_cols * gm->grid_rows;
+
+    size_t total_cell_segs = 0;
+    size_t total_edge_segs = 0;
+    size_t total_lane_segs = 0;
+    for (int c = 0; c < cell_count; c++) {
+        int cnt = gm->cell_entities_count[c];
+        total_cell_segs += (size_t)cnt;
+        const GridMapEntity *ents = gm->cells[c];
+        for (int k = 0; k < cnt; k++) {
+            int eidx = ents[k].entity_idx;
+            int gidx = ents[k].geometry_idx;
+            if (eidx >= 0 && eidx < asset->num_entities) {
+                Entity *ent = &asset->template_entities[eidx];
+                if (gidx >= 0 && gidx + 1 < ent->array_size) {
+                    if (ent->type == ROAD_EDGE) total_edge_segs++;
+                    else if (ent->type == ROAD_LANE) total_lane_segs++;
+                }
+            }
+        }
+    }
+
+    // Build O(1) entity_idx -> lane_seg_offset lookup (reuses Tier 0 atan2f lane_seg_h!)
+    int *ent_lane_off = (int *)malloc((size_t)(asset->num_entities > 0 ? asset->num_entities : 1) * sizeof(int));
+    if (!ent_lane_off) {
+        _free_grid_map(gm);
+        pthread_mutex_unlock(&asset->lazy_mutex);
+        return;
+    }
+    for (int i = 0; i < asset->num_entities; i++) ent_lane_off[i] = -1;
+    for (int li = 0; li < asset->num_lanes; li++) {
+        ent_lane_off[asset->lane_ent_indices[li]] = asset->lane_seg_offset[li];
+    }
+
+    size_t sz_geom_off = _bbx_align64((size_t)(cell_count + 1) * sizeof(int));
+    size_t sz_geom_segs = _bbx_align64((total_cell_segs > 0 ? total_cell_segs : 1) * sizeof(CellGeomSeg));
+    size_t sz_bounds = _bbx_align64((size_t)(cell_count > 0 ? cell_count : 1) * sizeof(CellGeomBounds));
+    size_t sz_edge = _bbx_align64((total_edge_segs > 0 ? total_edge_segs : 1) * sizeof(CellEdgeSeg));
+    size_t sz_lane = _bbx_align64((total_lane_segs > 0 ? total_lane_segs : 1) * sizeof(CellLaneSeg));
+    size_t sz_lmeta = _bbx_align64((total_lane_segs > 0 ? total_lane_segs : 1) * sizeof(CellLaneMeta));
+    size_t total_grid_slab = sz_geom_off + sz_geom_segs + sz_bounds + sz_edge + sz_lane + sz_lmeta;
+
+    unsigned char *gslab = (unsigned char *)malloc(total_grid_slab);
+    CellMeta25 *meta25 = (CellMeta25 *)calloc((size_t)(cell_count > 0 ? cell_count : 1), sizeof(CellMeta25));
+    if (!gslab || !meta25) {
+        free(gslab);
+        free(meta25);
+        free(ent_lane_off);
+        _free_grid_map(gm);
+        pthread_mutex_unlock(&asset->lazy_mutex);
+        return;
+    }
+
+    size_t off = 0;
+    int *cell_geom_offset = (int *)(gslab + off); off += sz_geom_off;
+    CellGeomSeg *cell_geom_segs = (CellGeomSeg *)(gslab + off); off += sz_geom_segs;
+    CellGeomBounds *cell_bounds = (CellGeomBounds *)(gslab + off); off += sz_bounds;
+    CellEdgeSeg *cell_edge_segs = (CellEdgeSeg *)(gslab + off); off += sz_edge;
+    CellLaneSeg *cell_lane_segs = (CellLaneSeg *)(gslab + off); off += sz_lane;
+    CellLaneMeta *cell_lane_meta = (CellLaneMeta *)(gslab + off);
+
+    const float *lane_seg_h = asset->lane_seg_h;
+    int gpos = 0;
+    int epos = 0;
+    int lpos = 0;
+    for (int c = 0; c < cell_count; c++) {
+        cell_geom_offset[c] = gpos;
+        CellGeomBounds *cb = &cell_bounds[c];
+        cb->edge_min_x = INFINITY; cb->edge_max_x = -INFINITY;
+        cb->edge_min_y = INFINITY; cb->edge_max_y = -INFINITY;
+        cb->lane_min_x = INFINITY; cb->lane_max_x = -INFINITY;
+        cb->lane_min_y = INFINITY; cb->lane_max_y = -INFINITY;
+        cb->edge_off = epos;
+        cb->lane_off = lpos;
+        int cnt = gm->cell_entities_count[c];
+        cb->total_cnt = cnt;
+        const GridMapEntity *ents = gm->cells[c];
+        for (int k = 0; k < cnt; k++) {
+            int eidx = ents[k].entity_idx;
+            int gidx = ents[k].geometry_idx;
+            CellGeomSeg *cg = &cell_geom_segs[gpos++];
+            cg->e_idx = eidx;
+            cg->g_idx = gidx;
+            if (eidx >= 0 && eidx < asset->num_entities) {
+                Entity *ent = &asset->template_entities[eidx];
+                cg->etype = ent->type;
+                if (gidx >= 0 && gidx + 1 < ent->array_size) {
+                    float sx = ent->traj_x[gidx];
+                    float sy = ent->traj_y[gidx];
+                    float ex = ent->traj_x[gidx + 1];
+                    float ey = ent->traj_y[gidx + 1];
+                    cg->sx = sx;
+                    cg->sy = sy;
+                    cg->ex = ex;
+                    cg->ey = ey;
+                    if (ent->type == ROAD_EDGE) {
+                        float minx = fminf(sx, ex), maxx = fmaxf(sx, ex);
+                        float miny = fminf(sy, ey), maxy = fmaxf(sy, ey);
+                        CellEdgeSeg *es = &cell_edge_segs[epos++];
+                        es->sx = sx; es->sy = sy; es->ex = ex; es->ey = ey;
+                        es->minx = minx; es->maxx = maxx; es->miny = miny; es->maxy = maxy;
+                        es->e_idx = eidx;
+                        if (minx < cb->edge_min_x) cb->edge_min_x = minx;
+                        if (maxx > cb->edge_max_x) cb->edge_max_x = maxx;
+                        if (miny < cb->edge_min_y) cb->edge_min_y = miny;
+                        if (maxy > cb->edge_max_y) cb->edge_max_y = maxy;
+                    } else if (ent->type == ROAD_LANE) {
+                        float minx = fminf(sx, ex), maxx = fmaxf(sx, ex);
+                        float miny = fminf(sy, ey), maxy = fmaxf(sy, ey);
+                        CellLaneSeg *ls = &cell_lane_segs[lpos];
+                        CellLaneMeta *lm = &cell_lane_meta[lpos];
+                        lpos++;
+                        ls->sx = sx; ls->sy = sy; ls->dx = ex - sx; ls->dy = ey - sy;
+                        ls->minx = minx; ls->maxx = maxx; ls->miny = miny; ls->maxy = maxy;
+                        int loff = ent_lane_off[eidx];
+                        float h2 = (loff >= 0) ? lane_seg_h[loff + gidx] : atan2f(ey - sy, ex - sx);
+                        float h1 = (gidx > 0 && loff >= 0) ? lane_seg_h[loff + gidx - 1]
+                                   : ((gidx > 0) ? atan2f(ent->traj_y[gidx] - ent->traj_y[gidx - 1],
+                                                          ent->traj_x[gidx] - ent->traj_x[gidx - 1])
+                                                 : h2);
+                        float ah = (h1 + h2) / 2.0f;
+                        if (ah > M_PI) ah -= 2.0f * M_PI;
+                        if (ah < -M_PI) ah += 2.0f * M_PI;
+                        lm->lane_h = h2;
+                        lm->lane_align_h = ah;
+                        lm->e_idx = eidx;
+                        lm->g_idx = gidx;
+                        if (minx < cb->lane_min_x) cb->lane_min_x = minx;
+                        if (maxx > cb->lane_max_x) cb->lane_max_x = maxx;
+                        if (miny < cb->lane_min_y) cb->lane_min_y = miny;
+                        if (maxy > cb->lane_max_y) cb->lane_max_y = maxy;
+                    }
+                } else {
+                    cg->sx = cg->sy = cg->ex = cg->ey = 0.0f;
+                    cg->etype = -1;
+                }
+            } else {
+                cg->sx = cg->sy = cg->ex = cg->ey = 0.0f;
+                cg->etype = -1;
+            }
+        }
+        cb->edge_cnt = epos - cb->edge_off;
+        cb->lane_cnt = lpos - cb->lane_off;
+    }
+    cell_geom_offset[cell_count] = gpos;
+    free(ent_lane_off);
+
+    asset->grid_map = gm;
+    asset->grid_slab = gslab;
+    asset->cell_geom_offset = cell_geom_offset;
+    asset->cell_geom_segs = cell_geom_segs;
+    asset->cell_bounds = cell_bounds;
+    asset->cell_edge_segs = cell_edge_segs;
+    asset->cell_lane_segs = cell_lane_segs;
+    asset->cell_lane_meta = cell_lane_meta;
+    asset->cell_meta25 = meta25;
+    __atomic_store_n(&asset->grid_ready, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&asset->lazy_mutex);
+}
+
+static void map_asset_build_obs_locked(MapAsset *asset) {
+    pthread_mutex_lock(&asset->lazy_mutex);
+    if (__atomic_load_n(&asset->obs_ready, __ATOMIC_RELAXED)) {
+        pthread_mutex_unlock(&asset->lazy_mutex);
+        return;
+    }
+    GridMap *gm = asset->grid_map;
+    if (!gm) {
+        pthread_mutex_unlock(&asset->lazy_mutex);
+        return;
+    }
+
+    Drive tmp;
+    memset(&tmp, 0, sizeof(Drive));
+    tmp.grid_map = gm;
+    init_neighbor_offsets(&tmp);
+    int *neighbor_offsets = tmp.neighbor_offsets;
+
+    int cell_count = gm->grid_cols * gm->grid_rows;
+    int *ent_seg_base = (int *)malloc((size_t)(asset->num_entities + 1) * sizeof(int));
+    if (!ent_seg_base || !neighbor_offsets) {
+        free(ent_seg_base);
+        free(neighbor_offsets);
+        pthread_mutex_unlock(&asset->lazy_mutex);
+        return;
+    }
+    int unique_segs = 0;
+    for (int i = 0; i < asset->num_entities; i++) {
+        ent_seg_base[i] = unique_segs;
+        if (asset->template_entities[i].type > 3 && asset->template_entities[i].type < 7 &&
+            asset->template_entities[i].array_size > 1) {
+            unique_segs += asset->template_entities[i].array_size - 1;
+        }
+    }
+    ent_seg_base[asset->num_entities] = unique_segs;
+
+    size_t total_cell_segs = (size_t)asset->cell_geom_offset[cell_count];
+    size_t sz_uniq = _bbx_align64((size_t)(unique_segs > 0 ? unique_segs : 1) * sizeof(PrecompRoadSeg));
+    size_t sz_soff = _bbx_align64((size_t)(cell_count + 1) * sizeof(int));
+    size_t sz_sids = _bbx_align64((total_cell_segs > 0 ? total_cell_segs : 1) * sizeof(int));
+    size_t sz_lcnt = _bbx_align64((size_t)(cell_count > 0 ? cell_count : 1) * sizeof(int));
+    size_t sz_lsoa = _bbx_align64((size_t)(cell_count > 0 ? cell_count : 1) * sizeof(float *));
+    unsigned char *oslab = (unsigned char *)malloc(sz_uniq + sz_soff + sz_sids + sz_lcnt + sz_lsoa);
+    if (!oslab) {
+        free(ent_seg_base);
+        free(neighbor_offsets);
+        pthread_mutex_unlock(&asset->lazy_mutex);
+        return;
+    }
+
+    size_t off = 0;
+    PrecompRoadSeg *uniq_segs = (PrecompRoadSeg *)(oslab + off); off += sz_uniq;
+    int *cell_seg_offset = (int *)(oslab + off); off += sz_soff;
+    int *cell_seg_ids = (int *)(oslab + off); off += sz_sids;
+    int *lazy_cell_count_p1 = (int *)(oslab + off); off += sz_lcnt;
+    float **lazy_cell_soa = (float **)(oslab + off);
+    memset(lazy_cell_count_p1, 0, (size_t)cell_count * sizeof(int));
+    memset(lazy_cell_soa, 0, (size_t)cell_count * sizeof(float *));
+
+    for (int i = 0; i < asset->num_entities; i++) {
+        Entity *ent = &asset->template_entities[i];
+        if (!(ent->type > 3 && ent->type < 7) || ent->array_size <= 1) continue;
+        int base = ent_seg_base[i];
+        float type_m4 = ent->type - 4.0f;
+        for (int g = 0; g < ent->array_size - 1; g++) {
+            float start_x = ent->traj_x[g];
+            float start_y = ent->traj_y[g];
+            float end_x = ent->traj_x[g + 1];
+            float end_y = ent->traj_y[g + 1];
+            float mid_x = (start_x + end_x) / 2.0f;
+            float mid_y = (start_y + end_y) / 2.0f;
+            float dx = end_x - mid_x;
+            float dy = end_y - mid_y;
+            float hypot_val = sqrtf(dx * dx + dy * dy);
+            float dx_norm = dx;
+            float dy_norm = dy;
+            if (hypot_val > 0.0f) {
+                dx_norm /= hypot_val;
+                dy_norm /= hypot_val;
+            }
+            PrecompRoadSeg *seg = &uniq_segs[base + g];
+            seg->mid_x = mid_x;
+            seg->mid_y = mid_y;
+            seg->len_norm = hypot_val / MAX_ROAD_SEGMENT_LENGTH;
+            seg->dx_norm = dx_norm;
+            seg->dy_norm = dy_norm;
+            seg->type_minus_4 = type_m4;
+        }
+    }
+
+    int spos = 0;
+    for (int c = 0; c < cell_count; c++) {
+        cell_seg_offset[c] = spos;
+        int cnt = gm->cell_entities_count[c];
+        const GridMapEntity *ents = gm->cells[c];
+        for (int k = 0; k < cnt; k++) {
+            int eidx = ents[k].entity_idx;
+            int gidx = ents[k].geometry_idx;
+            if (eidx >= 0 && eidx < asset->num_entities) {
+                Entity *ent = &asset->template_entities[eidx];
+                if (gidx >= 0 && gidx + 1 < ent->array_size) {
+                    cell_seg_ids[spos++] = ent_seg_base[eidx] + gidx;
+                }
+            }
+        }
+    }
+    cell_seg_offset[cell_count] = spos;
+    free(ent_seg_base);
+
+    asset->neighbor_offsets = neighbor_offsets;
+    asset->obs_slab = oslab;
+    asset->uniq_segs = uniq_segs;
+    asset->num_uniq_segs = unique_segs;
+    asset->cell_seg_offset = cell_seg_offset;
+    asset->cell_seg_ids = cell_seg_ids;
+    asset->lazy_cell_count_p1 = lazy_cell_count_p1;
+    asset->lazy_cell_soa = lazy_cell_soa;
+    __atomic_store_n(&asset->obs_ready, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&asset->lazy_mutex);
+}
+
 static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
     size_t raw_size = 0;
     unsigned char *raw = _slurp_file(filename, &raw_size);
@@ -3157,13 +3492,9 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
         (size_t)asset->num_tracks_to_predict > (size_t)(end - p) / sizeof(int)) {
         goto fail;
     }
-    if (asset->num_tracks_to_predict > 0) {
-        asset->tracks_to_predict_indices = (int *)malloc((size_t)asset->num_tracks_to_predict * sizeof(int));
-        if (!asset->tracks_to_predict_indices) goto fail;
-        if (!_read_buf(&p, end, asset->tracks_to_predict_indices, (size_t)asset->num_tracks_to_predict * sizeof(int))) {
-            goto fail;
-        }
-    }
+    const unsigned char *tracks_src = p;
+    p += (size_t)asset->num_tracks_to_predict * sizeof(int);
+
     if (!_read_buf(&p, end, &asset->num_objects, sizeof(int))) goto fail;
     if (!_read_buf(&p, end, &asset->num_roads, sizeof(int))) goto fail;
     if (asset->num_objects < 0 || asset->num_roads < 0 ||
@@ -3179,9 +3510,13 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
         }
     }
 
+    // Pass 1: validate framing and count arenas + lane tables for single-slab Tier 0 allocation
     const unsigned char *ent_start = p;
     size_t total_floats = 0;
     size_t total_ints = 0;
+    int n_lanes = 0;
+    int n_valid_lanes = 0;
+    size_t n_valid_lane_segs = 0;
     for (int i = 0; i < asset->num_entities; i++) {
         int hdr[4] = {0, 0, 0, 0};
         if (!_read_buf(&p, end, hdr, sizeof(hdr))) goto fail;
@@ -3203,6 +3538,13 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
             total_floats += (size_t)sz * 3;
             size_t skip = (size_t)sz * (3 * sizeof(float)) + 6 * sizeof(float) + sizeof(int);
             p += skip;
+            if (i >= asset->num_objects && etype == ROAD_LANE) {
+                n_lanes++;
+                if (sz >= 2) {
+                    n_valid_lanes++;
+                    n_valid_lane_segs += (size_t)(sz - 1);
+                }
+            }
         }
         int num_exit = 0;
         if (!_read_buf(&p, end, &num_exit, sizeof(int))) goto fail;
@@ -3212,10 +3554,46 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
         p += (size_t)num_exit * sizeof(int);
     }
 
-    asset->float_arena = (float *)malloc((total_floats > 0 ? total_floats : 1) * sizeof(float));
-    asset->int_arena = (int *)malloc((total_ints > 0 ? total_ints : 1) * sizeof(int));
-    asset->template_entities = (Entity *)calloc((size_t)asset->num_entities, sizeof(Entity));
-    if (!asset->float_arena || !asset->int_arena || !asset->template_entities) goto fail;
+    int ht_cap = 16;
+    while (ht_cap < n_lanes * 2 + 8) ht_cap <<= 1;
+
+    size_t sz_tracks = _bbx_align64((size_t)(asset->num_tracks_to_predict > 0 ? asset->num_tracks_to_predict : 0) * sizeof(int));
+    size_t sz_ents = _bbx_align64((size_t)asset->num_entities * sizeof(Entity));
+    size_t sz_floats = _bbx_align64((total_floats > 0 ? total_floats : 1) * sizeof(float));
+    size_t sz_ints = _bbx_align64((total_ints > 0 ? total_ints : 1) * sizeof(int));
+    size_t sz_htk = _bbx_align64((size_t)ht_cap * sizeof(int));
+    size_t sz_htv = _bbx_align64((size_t)ht_cap * sizeof(int));
+    size_t sz_le = _bbx_align64((size_t)(n_valid_lanes > 0 ? n_valid_lanes : 1) * sizeof(int));
+    size_t sz_laabb = _bbx_align64((size_t)(n_valid_lanes > 0 ? n_valid_lanes : 1) * 4 * sizeof(float));
+    size_t sz_lsoff = _bbx_align64((size_t)(n_valid_lanes + 1) * sizeof(int));
+    size_t sz_lsh = _bbx_align64((n_valid_lane_segs > 0 ? n_valid_lane_segs : 1) * sizeof(float));
+    size_t sz_lsxyh = _bbx_align64((size_t)(n_valid_lanes > 0 ? n_valid_lanes : 1) * 3 * sizeof(float));
+    size_t total_t0 = sz_tracks + sz_ents + sz_floats + sz_ints + sz_htk + sz_htv + sz_le + sz_laabb + sz_lsoff + sz_lsh + sz_lsxyh;
+
+    unsigned char *t0 = (unsigned char *)malloc(total_t0);
+    if (!t0) goto fail;
+    asset->tier0_slab = t0;
+
+    size_t off = 0;
+    if (asset->num_tracks_to_predict > 0) {
+        asset->tracks_to_predict_indices = (int *)(t0 + off);
+        memcpy(asset->tracks_to_predict_indices, tracks_src, (size_t)asset->num_tracks_to_predict * sizeof(int));
+        off += sz_tracks;
+    }
+    asset->template_entities = (Entity *)(t0 + off); off += sz_ents;
+    memset(asset->template_entities, 0, (size_t)asset->num_entities * sizeof(Entity));
+    asset->float_arena = (float *)(t0 + off); off += sz_floats;
+    asset->int_arena = (int *)(t0 + off); off += sz_ints;
+    asset->lane_ht_mask = ht_cap - 1;
+    asset->lane_ht_keys = (int *)(t0 + off); off += sz_htk;
+    asset->lane_ht_vals = (int *)(t0 + off); off += sz_htv;
+    asset->num_lanes = n_valid_lanes;
+    asset->all_lanes_ge2 = (n_lanes == n_valid_lanes) ? 1 : 0;
+    asset->lane_ent_indices = (int *)(t0 + off); off += sz_le;
+    asset->lane_aabb = (float *)(t0 + off); off += sz_laabb;
+    asset->lane_seg_offset = (int *)(t0 + off); off += sz_lsoff;
+    asset->lane_seg_h = (float *)(t0 + off); off += sz_lsh;
+    asset->lane_start_xyh = (float *)(t0 + off);
 
     p = ent_start;
     float *fp = asset->float_arena;
@@ -3293,9 +3671,8 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
     free(raw);
     raw = NULL;
 
-    // Run set_means + GridMap + spiral neighbor_offsets once on template.
-    // Neighbor segment observations are populated lazily per visited cell
-    // (typical episodes visit <5% of grid cells), avoiding O(cells * 441) eager init cost.
+    // Run set_means once on template; Tier 1 (GridMap + cell_*) and Tier 2 (obs uniq_segs + neighbor_offsets)
+    // are built lazily on first access so WOSAC trajectories-only rollouts pay zero grid/obs build cost.
     Drive tmp;
     memset(&tmp, 0, sizeof(Drive));
     tmp.entities = asset->template_entities;
@@ -3306,246 +3683,38 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
     asset->world_mean_x = tmp.world_mean_x;
     asset->world_mean_y = tmp.world_mean_y;
 
-    init_grid_map(&tmp);
-    tmp.grid_map->vision_range = 21;
-    init_neighbor_offsets(&tmp);
-
-    asset->grid_map = tmp.grid_map;
-    asset->neighbor_offsets = tmp.neighbor_offsets;
-    if (tmp.map_corners) {
-        memcpy(asset->map_corners, tmp.map_corners, 4 * sizeof(float));
-        free(tmp.map_corners);
-    }
-
-    // Precompute road segments ONCE per unique road segment (~50KB, L2-resident)
-    // plus per-unique-lane headings and compact per-cell geometry/edge/lane arrays.
-    GridMap *gm = asset->grid_map;
-    int cell_count = gm->grid_cols * gm->grid_rows;
-    int *ent_seg_base = (int *)malloc((size_t)(asset->num_entities + 1) * sizeof(int));
-    int unique_segs = 0;
+    // Compute map_corners bounding box (matches init_grid_map)
+    float top_left_x = 0.0f, top_left_y = 0.0f, bottom_right_x = 0.0f, bottom_right_y = 0.0f;
+    int first_valid_pt = 0;
     for (int i = 0; i < asset->num_entities; i++) {
-        ent_seg_base[i] = unique_segs;
-        if (asset->template_entities[i].type > 3 && asset->template_entities[i].type < 7 &&
-            asset->template_entities[i].array_size > 1) {
-            unique_segs += asset->template_entities[i].array_size - 1;
-        }
-    }
-    ent_seg_base[asset->num_entities] = unique_segs;
-    PrecompRoadSeg *uniq_segs = (PrecompRoadSeg *)malloc((size_t)(unique_segs > 0 ? unique_segs : 1) * sizeof(PrecompRoadSeg));
-    float *uniq_lane_h = (float *)malloc((size_t)(unique_segs > 0 ? unique_segs : 1) * sizeof(float));
-    float *uniq_lane_align_h = (float *)malloc((size_t)(unique_segs > 0 ? unique_segs : 1) * sizeof(float));
-    if (!uniq_segs || !uniq_lane_h || !uniq_lane_align_h) {
-        free(uniq_segs);
-        free(uniq_lane_h);
-        free(uniq_lane_align_h);
-        free(ent_seg_base);
-        goto fail;
-    }
-    for (int i = 0; i < asset->num_entities; i++) {
-        Entity *ent = &asset->template_entities[i];
-        if (!(ent->type > 3 && ent->type < 7) || ent->array_size <= 1) continue;
-        int base = ent_seg_base[i];
-        float type_m4 = ent->type - 4.0f;
-        int is_lane = (ent->type == ROAD_LANE);
-        float prev_h = 0.0f;
-        for (int g = 0; g < ent->array_size - 1; g++) {
-            float start_x = ent->traj_x[g];
-            float start_y = ent->traj_y[g];
-            float end_x = ent->traj_x[g + 1];
-            float end_y = ent->traj_y[g + 1];
-            float mid_x = (start_x + end_x) / 2.0f;
-            float mid_y = (start_y + end_y) / 2.0f;
-            float dx = end_x - mid_x;
-            float dy = end_y - mid_y;
-            float hypot_val = sqrtf(dx * dx + dy * dy);
-            float dx_norm = dx;
-            float dy_norm = dy;
-            if (hypot_val > 0.0f) {
-                dx_norm /= hypot_val;
-                dy_norm /= hypot_val;
-            }
-            PrecompRoadSeg *seg = &uniq_segs[base + g];
-            seg->mid_x = mid_x;
-            seg->mid_y = mid_y;
-            seg->len_norm = hypot_val / MAX_ROAD_SEGMENT_LENGTH;
-            seg->dx_norm = dx_norm;
-            seg->dy_norm = dy_norm;
-            seg->type_minus_4 = type_m4;
-            if (is_lane) {
-                float h2 = atan2f(end_y - start_y, end_x - start_x);
-                float h1 = (g > 0) ? prev_h : h2;
-                float ah = (h1 + h2) / 2.0f;
-                if (ah > M_PI) ah -= 2.0f * M_PI;
-                if (ah < -M_PI) ah += 2.0f * M_PI;
-                uniq_lane_h[base + g] = h2;
-                uniq_lane_align_h[base + g] = ah;
-                prev_h = h2;
-            }
-        }
-    }
-    asset->uniq_segs = uniq_segs;
-    asset->num_uniq_segs = unique_segs;
-
-    size_t total_cell_segs = 0;
-    size_t total_edge_segs = 0;
-    size_t total_lane_segs = 0;
-    for (int c = 0; c < cell_count; c++) {
-        int cnt = gm->cell_entities_count[c];
-        total_cell_segs += (size_t)cnt;
-        const GridMapEntity *ents = gm->cells[c];
-        for (int k = 0; k < cnt; k++) {
-            int eidx = ents[k].entity_idx;
-            int gidx = ents[k].geometry_idx;
-            if (eidx >= 0 && eidx < asset->num_entities) {
-                Entity *ent = &asset->template_entities[eidx];
-                if (gidx >= 0 && gidx + 1 < ent->array_size) {
-                    if (ent->type == ROAD_EDGE) total_edge_segs++;
-                    else if (ent->type == ROAD_LANE) total_lane_segs++;
-                }
-            }
-        }
-    }
-    asset->cell_geom_offset = (int *)malloc((size_t)(cell_count + 1) * sizeof(int));
-    asset->cell_geom_segs = (CellGeomSeg *)malloc((total_cell_segs > 0 ? total_cell_segs : 1) * sizeof(CellGeomSeg));
-    asset->cell_bounds = (CellGeomBounds *)malloc((size_t)(cell_count > 0 ? cell_count : 1) * sizeof(CellGeomBounds));
-    asset->cell_edge_segs = (CellEdgeSeg *)malloc((total_edge_segs > 0 ? total_edge_segs : 1) * sizeof(CellEdgeSeg));
-    asset->cell_lane_segs = (CellLaneSeg *)malloc((total_lane_segs > 0 ? total_lane_segs : 1) * sizeof(CellLaneSeg));
-    asset->cell_lane_meta = (CellLaneMeta *)malloc((total_lane_segs > 0 ? total_lane_segs : 1) * sizeof(CellLaneMeta));
-    asset->cell_seg_offset = (int *)malloc((size_t)(cell_count + 1) * sizeof(int));
-    asset->cell_seg_ids = (int *)malloc((total_cell_segs > 0 ? total_cell_segs : 1) * sizeof(int));
-    if (!asset->cell_geom_offset || !asset->cell_geom_segs || !asset->cell_bounds ||
-        !asset->cell_edge_segs || !asset->cell_lane_segs || !asset->cell_lane_meta ||
-        !asset->cell_seg_offset || !asset->cell_seg_ids) {
-        free(uniq_lane_h);
-        free(uniq_lane_align_h);
-        free(ent_seg_base);
-        goto fail;
-    }
-    int gpos = 0;
-    int spos = 0;
-    int epos = 0;
-    int lpos = 0;
-    for (int c = 0; c < cell_count; c++) {
-        asset->cell_geom_offset[c] = gpos;
-        asset->cell_seg_offset[c] = spos;
-        CellGeomBounds *cb = &asset->cell_bounds[c];
-        cb->edge_min_x = INFINITY; cb->edge_max_x = -INFINITY;
-        cb->edge_min_y = INFINITY; cb->edge_max_y = -INFINITY;
-        cb->lane_min_x = INFINITY; cb->lane_max_x = -INFINITY;
-        cb->lane_min_y = INFINITY; cb->lane_max_y = -INFINITY;
-        cb->edge_off = epos;
-        cb->lane_off = lpos;
-        int cnt = gm->cell_entities_count[c];
-        cb->total_cnt = cnt;
-        const GridMapEntity *ents = gm->cells[c];
-        for (int k = 0; k < cnt; k++) {
-            int eidx = ents[k].entity_idx;
-            int gidx = ents[k].geometry_idx;
-            CellGeomSeg *cg = &asset->cell_geom_segs[gpos++];
-            cg->e_idx = eidx;
-            cg->g_idx = gidx;
-            if (eidx >= 0 && eidx < asset->num_entities) {
-                Entity *ent = &asset->template_entities[eidx];
-                cg->etype = ent->type;
-                if (gidx >= 0 && gidx + 1 < ent->array_size) {
-                    float sx = ent->traj_x[gidx];
-                    float sy = ent->traj_y[gidx];
-                    float ex = ent->traj_x[gidx + 1];
-                    float ey = ent->traj_y[gidx + 1];
-                    cg->sx = sx;
-                    cg->sy = sy;
-                    cg->ex = ex;
-                    cg->ey = ey;
-                    int seg_id = ent_seg_base[eidx] + gidx;
-                    asset->cell_seg_ids[spos++] = seg_id;
-                    if (ent->type == ROAD_EDGE) {
-                        float minx = fminf(sx, ex), maxx = fmaxf(sx, ex);
-                        float miny = fminf(sy, ey), maxy = fmaxf(sy, ey);
-                        CellEdgeSeg *es = &asset->cell_edge_segs[epos++];
-                        es->sx = sx; es->sy = sy; es->ex = ex; es->ey = ey;
-                        es->minx = minx; es->maxx = maxx; es->miny = miny; es->maxy = maxy;
-                        es->e_idx = eidx;
-                        if (minx < cb->edge_min_x) cb->edge_min_x = minx;
-                        if (maxx > cb->edge_max_x) cb->edge_max_x = maxx;
-                        if (miny < cb->edge_min_y) cb->edge_min_y = miny;
-                        if (maxy > cb->edge_max_y) cb->edge_max_y = maxy;
-                    } else if (ent->type == ROAD_LANE) {
-                        float minx = fminf(sx, ex), maxx = fmaxf(sx, ex);
-                        float miny = fminf(sy, ey), maxy = fmaxf(sy, ey);
-                        CellLaneSeg *ls = &asset->cell_lane_segs[lpos];
-                        CellLaneMeta *lm = &asset->cell_lane_meta[lpos];
-                        lpos++;
-                        ls->sx = sx; ls->sy = sy; ls->dx = ex - sx; ls->dy = ey - sy;
-                        ls->minx = minx; ls->maxx = maxx; ls->miny = miny; ls->maxy = maxy;
-                        lm->lane_h = uniq_lane_h[seg_id];
-                        lm->lane_align_h = uniq_lane_align_h[seg_id];
-                        lm->e_idx = eidx;
-                        lm->g_idx = gidx;
-                        if (minx < cb->lane_min_x) cb->lane_min_x = minx;
-                        if (maxx > cb->lane_max_x) cb->lane_max_x = maxx;
-                        if (miny < cb->lane_min_y) cb->lane_min_y = miny;
-                        if (maxy > cb->lane_max_y) cb->lane_max_y = maxy;
-                    }
+        Entity *e = &asset->template_entities[i];
+        if (e->type > 3 && e->type < 7) {
+            for (int j = 0; j < e->array_size; j++) {
+                float px = e->traj_x[j], py = e->traj_y[j];
+                if (px == INVALID_POSITION || py == INVALID_POSITION) continue;
+                if (!first_valid_pt) {
+                    top_left_x = bottom_right_x = px;
+                    top_left_y = bottom_right_y = py;
+                    first_valid_pt = 1;
                 } else {
-                    cg->sx = cg->sy = cg->ex = cg->ey = 0.0f;
-                    cg->etype = -1;
+                    if (px < top_left_x) top_left_x = px;
+                    if (px > bottom_right_x) bottom_right_x = px;
+                    if (py > top_left_y) top_left_y = py;
+                    if (py < bottom_right_y) bottom_right_y = py;
                 }
-            } else {
-                cg->sx = cg->sy = cg->ex = cg->ey = 0.0f;
-                cg->etype = -1;
             }
         }
-        cb->edge_cnt = epos - cb->edge_off;
-        cb->lane_cnt = lpos - cb->lane_off;
     }
-    asset->cell_geom_offset[cell_count] = gpos;
-    asset->cell_seg_offset[cell_count] = spos;
-    free(uniq_lane_align_h);
-    uniq_lane_align_h = NULL;
+    asset->map_corners[0] = top_left_x;
+    asset->map_corners[1] = top_left_y;
+    asset->map_corners[2] = bottom_right_x;
+    asset->map_corners[3] = bottom_right_y;
 
-    asset->cell_meta25 = (CellMeta25 *)calloc((size_t)(cell_count > 0 ? cell_count : 1), sizeof(CellMeta25));
-    asset->lazy_cell_count_p1 = (int *)calloc((size_t)cell_count, sizeof(int));
-    asset->lazy_cell_soa = (float **)calloc((size_t)cell_count, sizeof(float *));
-    if (!asset->cell_meta25 || !asset->lazy_cell_count_p1 || !asset->lazy_cell_soa) {
-        free(uniq_lane_h);
-        free(ent_seg_base);
-        goto fail;
-    }
     pthread_mutex_init(&asset->lazy_mutex, NULL);
     asset->lazy_mutex_init = 1;
 
     // Build O(1) lane ID -> entity_idx open-addressing hash table (first-match order)
     // and compact per-lane AABB + precomputed segment heading tables for fast build_route_for_agent.
-    int n_lanes = 0;
-    int n_valid_lanes = 0;
-    size_t n_valid_lane_segs = 0;
-    for (int i = asset->num_objects; i < asset->num_entities; i++) {
-        if (asset->template_entities[i].type == ROAD_LANE) {
-            n_lanes++;
-            if (asset->template_entities[i].array_size >= 2) {
-                n_valid_lanes++;
-                n_valid_lane_segs += (size_t)(asset->template_entities[i].array_size - 1);
-            }
-        }
-    }
-    int ht_cap = 16;
-    while (ht_cap < n_lanes * 2 + 8) ht_cap <<= 1;
-    asset->lane_ht_mask = ht_cap - 1;
-    asset->lane_ht_keys = (int *)malloc((size_t)ht_cap * sizeof(int));
-    asset->lane_ht_vals = (int *)malloc((size_t)ht_cap * sizeof(int));
-    asset->num_lanes = n_valid_lanes;
-    asset->all_lanes_ge2 = (n_lanes == n_valid_lanes) ? 1 : 0;
-    asset->lane_ent_indices = (int *)malloc((size_t)(n_valid_lanes > 0 ? n_valid_lanes : 1) * sizeof(int));
-    asset->lane_aabb = (float *)malloc((size_t)(n_valid_lanes > 0 ? n_valid_lanes : 1) * 4 * sizeof(float));
-    asset->lane_seg_offset = (int *)malloc((size_t)(n_valid_lanes + 1) * sizeof(int));
-    asset->lane_seg_h = (float *)malloc((n_valid_lane_segs > 0 ? n_valid_lane_segs : 1) * sizeof(float));
-    asset->lane_start_xyh = (float *)malloc((size_t)(n_valid_lanes > 0 ? n_valid_lanes : 1) * 3 * sizeof(float));
-    if (!asset->lane_ht_keys || !asset->lane_ht_vals || !asset->lane_ent_indices || !asset->lane_aabb ||
-        !asset->lane_seg_offset || !asset->lane_seg_h || !asset->lane_start_xyh) {
-        free(uniq_lane_h);
-        free(ent_seg_base);
-        goto fail;
-    }
     for (int i = 0; i < ht_cap; i++) asset->lane_ht_vals[i] = -1;
     int l_idx = 0;
     int l_seg_pos = 0;
@@ -3566,14 +3735,10 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
             asset->lane_ent_indices[l_idx] = i;
             asset->lane_seg_offset[l_idx] = l_seg_pos;
             int nseg = le->array_size - 1;
-            int ubase = ent_seg_base[i];
-            if (ubase >= 0) {
-                memcpy(&asset->lane_seg_h[l_seg_pos], &uniq_lane_h[ubase], (size_t)nseg * sizeof(float));
-            } else {
-                for (int p = 0; p < nseg; p++) {
-                    asset->lane_seg_h[l_seg_pos + p] = atan2f(le->traj_y[p + 1] - le->traj_y[p],
-                                                              le->traj_x[p + 1] - le->traj_x[p]);
-                }
+            for (int seg_i = 0; seg_i < nseg; seg_i++) {
+                asset->lane_seg_h[l_seg_pos + seg_i] = atan2f(
+                    le->traj_y[seg_i + 1] - le->traj_y[seg_i],
+                    le->traj_x[seg_i + 1] - le->traj_x[seg_i]);
             }
             float *sxyh = &asset->lane_start_xyh[l_idx * 3];
             sxyh[0] = le->traj_x[0];
@@ -3583,8 +3748,8 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
 
             float minx = le->traj_x[0], maxx = le->traj_x[0];
             float miny = le->traj_y[0], maxy = le->traj_y[0];
-            for (int p = 1; p < le->array_size; p++) {
-                float px = le->traj_x[p], py = le->traj_y[p];
+            for (int pt_i = 1; pt_i < le->array_size; pt_i++) {
+                float px = le->traj_x[pt_i], py = le->traj_y[pt_i];
                 if (px < minx) minx = px;
                 if (px > maxx) maxx = px;
                 if (py < miny) miny = py;
@@ -3596,8 +3761,6 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
         }
     }
     asset->lane_seg_offset[l_idx] = l_seg_pos;
-    free(uniq_lane_h);
-    free(ent_seg_base);
 
     return asset;
 
@@ -3611,8 +3774,9 @@ static MapAsset *_map_asset_build(const char *filename) {
     return _map_asset_build_ex(filename, NULL);
 }
 
-#define MAP_ASSET_CACHE_SIZE 1024
-#define MAP_ASSET_CACHE_BUCKETS 2048
+#define MAP_CACHE_SHARDS 32
+#define MAP_CACHE_SHARD_SIZE 64
+#define MAP_CACHE_SHARD_BUCKETS 128
 typedef struct MapCacheSlot {
     char *path;
     uint64_t path_hash;
@@ -3630,38 +3794,46 @@ typedef struct MapCacheSlot {
     int hash_next;
 } MapCacheSlot;
 
-static pthread_mutex_t g_map_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
-static MapCacheSlot g_map_cache[MAP_ASSET_CACHE_SIZE];
-static int g_map_cache_head[MAP_ASSET_CACHE_BUCKETS];
-static int g_map_cache_inited = 0;
-static int g_map_cache_used = 0;
-static uint64_t g_map_cache_clock = 0;
+typedef struct MapCacheShard {
+    pthread_mutex_t mutex;
+    MapCacheSlot slots[MAP_CACHE_SHARD_SIZE];
+    int head[MAP_CACHE_SHARD_BUCKETS];
+    int inited;
+    int used;
+    uint64_t clock;
+} MapCacheShard;
 
-static inline void _map_cache_ensure_init_locked(void) {
-    if (!g_map_cache_inited) {
-        for (int b = 0; b < MAP_ASSET_CACHE_BUCKETS; b++) g_map_cache_head[b] = -1;
-        for (int i = 0; i < MAP_ASSET_CACHE_SIZE; i++) g_map_cache[i].hash_next = -1;
-        g_map_cache_inited = 1;
+static MapCacheShard g_map_cache_shards[MAP_CACHE_SHARDS];
+static pthread_once_t g_map_cache_once = PTHREAD_ONCE_INIT;
+
+static void _map_cache_init_all(void) {
+    for (int s = 0; s < MAP_CACHE_SHARDS; s++) {
+        pthread_mutex_init(&g_map_cache_shards[s].mutex, NULL);
+        for (int b = 0; b < MAP_CACHE_SHARD_BUCKETS; b++) g_map_cache_shards[s].head[b] = -1;
+        for (int i = 0; i < MAP_CACHE_SHARD_SIZE; i++) g_map_cache_shards[s].slots[i].hash_next = -1;
+        g_map_cache_shards[s].inited = 1;
+        g_map_cache_shards[s].used = 0;
+        g_map_cache_shards[s].clock = 0;
     }
 }
 
-static inline void _map_cache_unlink_locked(int slot) {
-    uint32_t b = (uint32_t)(g_map_cache[slot].path_hash & (MAP_ASSET_CACHE_BUCKETS - 1));
-    int *pp = &g_map_cache_head[b];
+static inline void _map_cache_unlink_locked(MapCacheShard *sh, int slot) {
+    uint32_t b = (uint32_t)(sh->slots[slot].path_hash & (MAP_CACHE_SHARD_BUCKETS - 1));
+    int *pp = &sh->head[b];
     while (*pp != -1) {
         if (*pp == slot) {
-            *pp = g_map_cache[slot].hash_next;
-            g_map_cache[slot].hash_next = -1;
+            *pp = sh->slots[slot].hash_next;
+            sh->slots[slot].hash_next = -1;
             return;
         }
-        pp = &g_map_cache[*pp].hash_next;
+        pp = &sh->slots[*pp].hash_next;
     }
 }
 
-static inline void _map_cache_link_locked(int slot) {
-    uint32_t b = (uint32_t)(g_map_cache[slot].path_hash & (MAP_ASSET_CACHE_BUCKETS - 1));
-    g_map_cache[slot].hash_next = g_map_cache_head[b];
-    g_map_cache_head[b] = slot;
+static inline void _map_cache_link_locked(MapCacheShard *sh, int slot) {
+    uint32_t b = (uint32_t)(sh->slots[slot].path_hash & (MAP_CACHE_SHARD_BUCKETS - 1));
+    sh->slots[slot].hash_next = sh->head[b];
+    sh->head[b] = slot;
 }
 
 static MapAsset *map_asset_get_or_load(const char *filename) {
@@ -3671,66 +3843,66 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
     long mtime_nsec = _stat_mtime_nsec(&st);
     long ctime_nsec = _stat_ctime_nsec(&st);
     uint64_t p_hash = _fnv1a_64((const unsigned char *)filename, strlen(filename));
-    uint32_t bucket = (uint32_t)(p_hash & (MAP_ASSET_CACHE_BUCKETS - 1));
+    uint32_t shard_idx = (uint32_t)((p_hash >> 16) & (MAP_CACHE_SHARDS - 1));
+    uint32_t bucket = (uint32_t)(p_hash & (MAP_CACHE_SHARD_BUCKETS - 1));
+
+    pthread_once(&g_map_cache_once, _map_cache_init_all);
+    MapCacheShard *sh = &g_map_cache_shards[shard_idx];
 
     int racy_cand = -1;
     uint64_t racy_hash = 0;
 
-    pthread_mutex_lock(&g_map_cache_mutex);
-    _map_cache_ensure_init_locked();
-    for (int i = g_map_cache_head[bucket]; i != -1; i = g_map_cache[i].hash_next) {
-        if (g_map_cache[i].asset &&
-            g_map_cache[i].path_hash == p_hash &&
-            g_map_cache[i].dev == st.st_dev &&
-            g_map_cache[i].ino == st.st_ino &&
-            g_map_cache[i].fsize == st.st_size &&
-            g_map_cache[i].mtime == st.st_mtime &&
-            g_map_cache[i].mtime_nsec == mtime_nsec &&
-            g_map_cache[i].ctime == st.st_ctime &&
-            g_map_cache[i].ctime_nsec == ctime_nsec &&
-            strcmp(g_map_cache[i].path, filename) == 0) {
-            if (!g_map_cache[i].racy_mtime) {
-                g_map_cache[i].lru_tick = ++g_map_cache_clock;
-                MapAsset *hit = map_asset_retain(g_map_cache[i].asset);
-                pthread_mutex_unlock(&g_map_cache_mutex);
+    pthread_mutex_lock(&sh->mutex);
+    for (int i = sh->head[bucket]; i != -1; i = sh->slots[i].hash_next) {
+        if (sh->slots[i].asset &&
+            sh->slots[i].path_hash == p_hash &&
+            sh->slots[i].dev == st.st_dev &&
+            sh->slots[i].ino == st.st_ino &&
+            sh->slots[i].fsize == st.st_size &&
+            sh->slots[i].mtime == st.st_mtime &&
+            sh->slots[i].mtime_nsec == mtime_nsec &&
+            sh->slots[i].ctime == st.st_ctime &&
+            sh->slots[i].ctime_nsec == ctime_nsec &&
+            strcmp(sh->slots[i].path, filename) == 0) {
+            if (!sh->slots[i].racy_mtime) {
+                sh->slots[i].lru_tick = ++sh->clock;
+                MapAsset *hit = map_asset_retain(sh->slots[i].asset);
+                pthread_mutex_unlock(&sh->mutex);
                 return hit;
             }
             racy_cand = i;
-            racy_hash = g_map_cache[i].content_hash;
+            racy_hash = sh->slots[i].content_hash;
             break;
         }
     }
-    pthread_mutex_unlock(&g_map_cache_mutex);
+    pthread_mutex_unlock(&sh->mutex);
 
-    // For files cached within 1 second of their mtime/ctime, Linux coarse-timer ticks (~1-4 ms)
-    // can produce identical stat metadata on in-place overwrites (including utime rollbacks).
-    // Verify content hash outside the lock only for those recently-modified files.
     if (racy_cand >= 0 && st.st_size > 0) {
         uint64_t cur_hash = 0;
         if (_hash_file_fnv1a(filename, (size_t)st.st_size, &cur_hash) && cur_hash == racy_hash) {
             time_t now_sec = time(NULL);
-            pthread_mutex_lock(&g_map_cache_mutex);
-            if (g_map_cache[racy_cand].asset &&
-                g_map_cache[racy_cand].path_hash == p_hash &&
-                g_map_cache[racy_cand].dev == st.st_dev &&
-                g_map_cache[racy_cand].ino == st.st_ino &&
-                g_map_cache[racy_cand].fsize == st.st_size &&
-                g_map_cache[racy_cand].mtime == st.st_mtime &&
-                g_map_cache[racy_cand].mtime_nsec == mtime_nsec &&
-                g_map_cache[racy_cand].ctime == st.st_ctime &&
-                g_map_cache[racy_cand].ctime_nsec == ctime_nsec &&
-                g_map_cache[racy_cand].content_hash == cur_hash &&
-                strcmp(g_map_cache[racy_cand].path, filename) == 0) {
+            pthread_mutex_lock(&sh->mutex);
+            if (sh->slots[racy_cand].asset &&
+                sh->slots[racy_cand].path_hash == p_hash &&
+                sh->slots[racy_cand].dev == st.st_dev &&
+                sh->slots[racy_cand].ino == st.st_ino &&
+                sh->slots[racy_cand].fsize == st.st_size &&
+                sh->slots[racy_cand].mtime == st.st_mtime &&
+                sh->slots[racy_cand].mtime_nsec == mtime_nsec &&
+                sh->slots[racy_cand].ctime == st.st_ctime &&
+                sh->slots[racy_cand].ctime_nsec == ctime_nsec &&
+                sh->slots[racy_cand].content_hash == cur_hash &&
+                strcmp(sh->slots[racy_cand].path, filename) == 0) {
                 if ((long long)now_sec - (long long)st.st_mtime > 1 &&
                     (long long)now_sec - (long long)st.st_ctime > 1) {
-                    g_map_cache[racy_cand].racy_mtime = 0;
+                    sh->slots[racy_cand].racy_mtime = 0;
                 }
-                g_map_cache[racy_cand].lru_tick = ++g_map_cache_clock;
-                MapAsset *hit = map_asset_retain(g_map_cache[racy_cand].asset);
-                pthread_mutex_unlock(&g_map_cache_mutex);
+                sh->slots[racy_cand].lru_tick = ++sh->clock;
+                MapAsset *hit = map_asset_retain(sh->slots[racy_cand].asset);
+                pthread_mutex_unlock(&sh->mutex);
                 return hit;
             }
-            pthread_mutex_unlock(&g_map_cache_mutex);
+            pthread_mutex_unlock(&sh->mutex);
         }
     }
 
@@ -3757,25 +3929,23 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
     MapAsset *evicted_asset = NULL;
     char *evicted_path = NULL;
 
-    pthread_mutex_lock(&g_map_cache_mutex);
-    _map_cache_ensure_init_locked();
-    // O(1) hash-bucket check for duplicate or stale same-path slot.
+    pthread_mutex_lock(&sh->mutex);
     int same_path_victim = -1;
-    for (int i = g_map_cache_head[bucket]; i != -1; i = g_map_cache[i].hash_next) {
-        if (g_map_cache[i].asset && g_map_cache[i].path_hash == p_hash && strcmp(g_map_cache[i].path, filename) == 0) {
-            int hash_ok = (!built_racy && !g_map_cache[i].racy_mtime) ||
-                          (g_map_cache[i].content_hash == built_hash);
-            if (g_map_cache[i].dev == built_st.st_dev &&
-                g_map_cache[i].ino == built_st.st_ino &&
-                g_map_cache[i].fsize == built_st.st_size &&
-                g_map_cache[i].mtime == built_st.st_mtime &&
-                g_map_cache[i].mtime_nsec == built_mtime_nsec &&
-                g_map_cache[i].ctime == built_st.st_ctime &&
-                g_map_cache[i].ctime_nsec == built_ctime_nsec &&
+    for (int i = sh->head[bucket]; i != -1; i = sh->slots[i].hash_next) {
+        if (sh->slots[i].asset && sh->slots[i].path_hash == p_hash && strcmp(sh->slots[i].path, filename) == 0) {
+            int hash_ok = (!built_racy && !sh->slots[i].racy_mtime) ||
+                          (sh->slots[i].content_hash == built_hash);
+            if (sh->slots[i].dev == built_st.st_dev &&
+                sh->slots[i].ino == built_st.st_ino &&
+                sh->slots[i].fsize == built_st.st_size &&
+                sh->slots[i].mtime == built_st.st_mtime &&
+                sh->slots[i].mtime_nsec == built_mtime_nsec &&
+                sh->slots[i].ctime == built_st.st_ctime &&
+                sh->slots[i].ctime_nsec == built_ctime_nsec &&
                 hash_ok) {
-                g_map_cache[i].lru_tick = ++g_map_cache_clock;
-                MapAsset *hit = map_asset_retain(g_map_cache[i].asset);
-                pthread_mutex_unlock(&g_map_cache_mutex);
+                sh->slots[i].lru_tick = ++sh->clock;
+                MapAsset *hit = map_asset_retain(sh->slots[i].asset);
+                pthread_mutex_unlock(&sh->mutex);
                 free(path_copy);
                 map_asset_release(built);
                 return hit;
@@ -3786,41 +3956,41 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
     if (path_copy) {
         int victim = same_path_victim;
         if (victim < 0) {
-            if (g_map_cache_used < MAP_ASSET_CACHE_SIZE) {
-                victim = g_map_cache_used++;
+            if (sh->used < MAP_CACHE_SHARD_SIZE) {
+                victim = sh->used++;
             } else {
                 int lru_victim = 0;
                 uint64_t oldest = UINT64_MAX;
-                for (int i = 0; i < MAP_ASSET_CACHE_SIZE; i++) {
-                    if (g_map_cache[i].lru_tick < oldest) {
-                        oldest = g_map_cache[i].lru_tick;
+                for (int i = 0; i < MAP_CACHE_SHARD_SIZE; i++) {
+                    if (sh->slots[i].lru_tick < oldest) {
+                        oldest = sh->slots[i].lru_tick;
                         lru_victim = i;
                     }
                 }
                 victim = lru_victim;
             }
         }
-        if (g_map_cache[victim].asset) {
-            _map_cache_unlink_locked(victim);
-            evicted_asset = g_map_cache[victim].asset;
-            evicted_path = g_map_cache[victim].path;
+        if (sh->slots[victim].asset) {
+            _map_cache_unlink_locked(sh, victim);
+            evicted_asset = sh->slots[victim].asset;
+            evicted_path = sh->slots[victim].path;
         }
-        g_map_cache[victim].path = path_copy;
-        g_map_cache[victim].path_hash = p_hash;
-        g_map_cache[victim].dev = built_st.st_dev;
-        g_map_cache[victim].ino = built_st.st_ino;
-        g_map_cache[victim].fsize = built_st.st_size;
-        g_map_cache[victim].mtime = built_st.st_mtime;
-        g_map_cache[victim].mtime_nsec = built_mtime_nsec;
-        g_map_cache[victim].ctime = built_st.st_ctime;
-        g_map_cache[victim].ctime_nsec = built_ctime_nsec;
-        g_map_cache[victim].content_hash = built_hash;
-        g_map_cache[victim].racy_mtime = built_racy;
-        g_map_cache[victim].lru_tick = ++g_map_cache_clock;
-        g_map_cache[victim].asset = map_asset_retain(built);
-        _map_cache_link_locked(victim);
+        sh->slots[victim].path = path_copy;
+        sh->slots[victim].path_hash = p_hash;
+        sh->slots[victim].dev = built_st.st_dev;
+        sh->slots[victim].ino = built_st.st_ino;
+        sh->slots[victim].fsize = built_st.st_size;
+        sh->slots[victim].mtime = built_st.st_mtime;
+        sh->slots[victim].mtime_nsec = built_mtime_nsec;
+        sh->slots[victim].ctime = built_st.st_ctime;
+        sh->slots[victim].ctime_nsec = built_ctime_nsec;
+        sh->slots[victim].content_hash = built_hash;
+        sh->slots[victim].racy_mtime = built_racy;
+        sh->slots[victim].lru_tick = ++sh->clock;
+        sh->slots[victim].asset = map_asset_retain(built);
+        _map_cache_link_locked(sh, victim);
     }
-    pthread_mutex_unlock(&g_map_cache_mutex);
+    pthread_mutex_unlock(&sh->mutex);
     if (evicted_asset) {
         map_asset_release(evicted_asset);
         free(evicted_path);
@@ -3831,12 +4001,19 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
 // Fork-safe, zero-semaphore dynamic work-stealing parallel_for over [0, n).
 // Spawns (nthreads - 1) transient pthreads and joins all before returning.
 typedef void (*bbx_pfor_fn)(int idx, void *ctx);
+typedef void (*bbx_pfor_tid_fn)(int idx, int worker_id, void *ctx);
 typedef struct BbxPForState {
     int n;
     int next_idx;
     bbx_pfor_fn fn;
+    bbx_pfor_tid_fn tid_fn;
     void *ctx;
 } BbxPForState;
+
+typedef struct BbxPForWorkerArg {
+    BbxPForState *st;
+    int worker_id;
+} BbxPForWorkerArg;
 
 static void *_bbx_pfor_worker(void *arg) {
     BbxPForState *st = (BbxPForState *)arg;
@@ -3844,6 +4021,18 @@ static void *_bbx_pfor_worker(void *arg) {
         int i = __atomic_fetch_add(&st->next_idx, 1, __ATOMIC_RELAXED);
         if (i >= st->n) break;
         st->fn(i, st->ctx);
+    }
+    return NULL;
+}
+
+static void *_bbx_pfor_tid_worker(void *arg) {
+    BbxPForWorkerArg *wa = (BbxPForWorkerArg *)arg;
+    BbxPForState *st = wa->st;
+    int wid = wa->worker_id;
+    for (;;) {
+        int i = __atomic_fetch_add(&st->next_idx, 1, __ATOMIC_RELAXED);
+        if (i >= st->n) break;
+        st->tid_fn(i, wid, st->ctx);
     }
     return NULL;
 }
@@ -3861,6 +4050,7 @@ static void bbx_drive_parallel_for(int n, int num_workers, bbx_pfor_fn fn, void 
     st.n = n;
     st.next_idx = 0;
     st.fn = fn;
+    st.tid_fn = NULL;
     st.ctx = ctx;
     pthread_t tids[128];
     int spawned = 0;
@@ -3877,6 +4067,40 @@ static void bbx_drive_parallel_for(int n, int num_workers, bbx_pfor_fn fn, void 
     }
 }
 
+static void bbx_drive_parallel_for_tid(int n, int num_workers, bbx_pfor_tid_fn fn, void *ctx) {
+    if (n <= 0) return;
+    int nt = num_workers;
+    if (nt > n) nt = n;
+    if (nt <= 1) {
+        for (int i = 0; i < n; i++) fn(i, 0, ctx);
+        return;
+    }
+    if (nt > 128) nt = 128;
+    BbxPForState st;
+    st.n = n;
+    st.next_idx = 0;
+    st.fn = NULL;
+    st.tid_fn = fn;
+    st.ctx = ctx;
+    pthread_t tids[128];
+    BbxPForWorkerArg wargs[128];
+    int spawned = 0;
+    for (int t = 0; t < nt - 1; t++) {
+        wargs[spawned].st = &st;
+        wargs[spawned].worker_id = spawned + 1;
+        if (pthread_create(&tids[spawned], NULL, _bbx_pfor_tid_worker, &wargs[spawned]) == 0) {
+            spawned++;
+        } else {
+            break;
+        }
+    }
+    BbxPForWorkerArg main_arg = { &st, 0 };
+    _bbx_pfor_tid_worker(&main_arg);
+    for (int t = 0; t < spawned; t++) {
+        pthread_join(tids[t], NULL);
+    }
+}
+
 static void attach_map_asset_to_env(Drive *env, MapAsset *asset) {
     env->map_asset = asset; // takes ownership of caller's ref
     env->sdc_track_index = asset->sdc_track_index;
@@ -3887,10 +4111,13 @@ static void attach_map_asset_to_env(Drive *env, MapAsset *asset) {
     env->num_entities = asset->num_entities;
     env->world_mean_x = asset->world_mean_x;
     env->world_mean_y = asset->world_mean_y;
-    env->grid_map = asset->grid_map;
-    env->neighbor_offsets = asset->neighbor_offsets;
+    env->grid_map = __atomic_load_n(&asset->grid_ready, __ATOMIC_ACQUIRE) ? asset->grid_map : NULL;
+    env->neighbor_offsets = __atomic_load_n(&asset->obs_ready, __ATOMIC_ACQUIRE) ? asset->neighbor_offsets : NULL;
     env->map_corners = asset->map_corners;
-    env->entities = (Entity *)malloc((size_t)asset->num_entities * sizeof(Entity));
+    if (!env->entities) {
+        env->entities = (Entity *)malloc((size_t)asset->num_entities * sizeof(Entity));
+        env->entities_borrowed = 0;
+    }
     memcpy(env->entities, asset->template_entities, (size_t)asset->num_entities * sizeof(Entity));
 }
 
@@ -3903,6 +4130,7 @@ void init(Drive *env) {
     env->idm_accel_max = 1.0f;
     env->idm_decel_max = 2.0f;
     env->skip_observations = 0;
+    env->skip_metrics = 0;
     env->pdm_ego_only_idx = -1;
     env->obs_ego_only_idx = -1;
 
@@ -3956,6 +4184,7 @@ static int init_clone_from_env(Drive *env, Drive *src) {
         return 0;
     }
     env->skip_observations = 0;
+    env->skip_metrics = 0;
     env->pdm_ego_only_idx = -1;
     env->obs_ego_only_idx = -1;
     MapAsset *asset = map_asset_retain(src->map_asset);
@@ -3994,7 +4223,11 @@ void c_close(Drive *env) {
                 free(e->traj_y);
             }
         }
-        free(env->entities);
+        if (!env->entities_borrowed) {
+            free(env->entities);
+        }
+        env->entities = NULL;
+        env->entities_borrowed = 0;
         map_asset_release(env->map_asset);
         env->map_asset = NULL;
     } else {
@@ -4624,6 +4857,7 @@ BBX_DRIVE_TARGET_AVX2 static int bbx_drive_collect_partners_avx2(
 #endif
 
 void compute_observations(Drive *env) {
+    map_asset_ensure_obs(env);
     int ego_dim = (env->dynamics_model == JERK || env->emit_jerk_ego_obs) ? EGO_FEATURES_JERK : EGO_FEATURES_CLASSIC;
     int extra = env->include_global_state ? GLOBAL_STATE_FEATURES : 0;
     int creward_dim = env->reward_conditioning ? CREWARD_FEATURES : 0;
@@ -5657,43 +5891,45 @@ void c_reset(Drive *env) {
             sample_agent_creward(env, agent_idx);
         }
     }
-    // Pack collision actors once for reset metrics (same exact order as c_step)
-    PackedCollSoA reset_coll_soa;
-    reset_coll_soa.count = 0;
-    {
-        int n_act = env->num_actors;
-        int act_cnt = env->active_agent_count;
-        const int *act_idx = env->active_agent_indices;
-        const int *sta_idx = env->static_agent_indices;
-        Entity *ents = env->entities;
-        int cnt = 0;
-        for (int j = 0; j < n_act && cnt < MAX_AGENTS; j++) {
-            int idx = (j < act_cnt) ? act_idx[j] : sta_idx[j - act_cnt];
-            if (idx == -1) continue;
-            Entity *e = &ents[idx];
-            if (e->respawn_timestep != -1) continue;
-            float hl = e->length * 0.5f;
-            float hw = e->width * 0.5f;
-            reset_coll_soa.x[cnt] = e->x;
-            reset_coll_soa.y[cnt] = e->y;
-            reset_coll_soa.hl[cnt] = hl;
-            reset_coll_soa.hw[cnt] = hw;
-            reset_coll_soa.hx[cnt] = e->heading_x;
-            reset_coll_soa.hy[cnt] = e->heading_y;
-            reset_coll_soa.r[cnt] = sqrtf(hl * hl + hw * hw);
-            reset_coll_soa.idx[cnt] = idx;
-            cnt++;
+    if (!env->skip_metrics) {
+        // Pack collision actors once for reset metrics (same exact order as c_step)
+        PackedCollSoA reset_coll_soa;
+        reset_coll_soa.count = 0;
+        {
+            int n_act = env->num_actors;
+            int act_cnt = env->active_agent_count;
+            const int *act_idx = env->active_agent_indices;
+            const int *sta_idx = env->static_agent_indices;
+            Entity *ents = env->entities;
+            int cnt = 0;
+            for (int j = 0; j < n_act && cnt < MAX_AGENTS; j++) {
+                int idx = (j < act_cnt) ? act_idx[j] : sta_idx[j - act_cnt];
+                if (idx == -1) continue;
+                Entity *e = &ents[idx];
+                if (e->respawn_timestep != -1) continue;
+                float hl = e->length * 0.5f;
+                float hw = e->width * 0.5f;
+                reset_coll_soa.x[cnt] = e->x;
+                reset_coll_soa.y[cnt] = e->y;
+                reset_coll_soa.hl[cnt] = hl;
+                reset_coll_soa.hw[cnt] = hw;
+                reset_coll_soa.hx[cnt] = e->heading_x;
+                reset_coll_soa.hy[cnt] = e->heading_y;
+                reset_coll_soa.r[cnt] = sqrtf(hl * hl + hw * hw);
+                reset_coll_soa.idx[cnt] = idx;
+                cnt++;
+            }
+            reset_coll_soa.count = cnt;
+            for (int p = 0; p < 8; p++) {
+                reset_coll_soa.x[cnt + p] = NAN;
+                reset_coll_soa.y[cnt + p] = NAN;
+                reset_coll_soa.r[cnt + p] = 0.0f;
+            }
         }
-        reset_coll_soa.count = cnt;
-        for (int p = 0; p < 8; p++) {
-            reset_coll_soa.x[cnt + p] = NAN;
-            reset_coll_soa.y[cnt + p] = NAN;
-            reset_coll_soa.r[cnt + p] = 0.0f;
+        for (int x = 0; x < env->active_agent_count; x++) {
+            int agent_idx = env->active_agent_indices[x];
+            compute_agent_metrics_ex(env, agent_idx, x, &reset_coll_soa);
         }
-    }
-    for (int x = 0; x < env->active_agent_count; x++) {
-        int agent_idx = env->active_agent_indices[x];
-        compute_agent_metrics_ex(env, agent_idx, x, &reset_coll_soa);
     }
     if (!env->skip_observations) {
         compute_observations(env);
@@ -7660,6 +7896,67 @@ void c_step(Drive *env) {
         }
     }
 
+    if (env->skip_metrics) {
+        if (env->skip_metrics == 2 &&
+            (env->goal_behavior == GOAL_REMOVE || env->goal_behavior == GOAL_STOP)) {
+            const float eff_gr = env->goal_radius;
+            const float eff_gs = env->goal_speed;
+            for (int i = 0; i < env->active_agent_count; i++) {
+                int agent_idx = env->active_agent_indices[i];
+                Entity *cur = &env->entities[agent_idx];
+                if (cur->removed == 1 || cur->stopped == 1) {
+                    env->terminals[i] = 1;
+                    continue;
+                }
+                if (!cur->current_goal_reached) {
+                    float dist_g = relative_distance_2d(cur->x, cur->y, cur->goal_position_x, cur->goal_position_y);
+                    if (dist_g < eff_gr) {
+                        float spd = sqrtf(cur->vx * cur->vx + cur->vy * cur->vy);
+                        if (spd <= eff_gs) {
+                            if (env->goal_behavior == GOAL_REMOVE) {
+                                cur->removed = 1;
+                            } else {
+                                cur->stopped = 1;
+                            }
+                            cur->goals_reached_this_episode += 1.0f;
+                            cur->metrics_array[REACHED_GOAL_IDX] = 1.0f;
+                        }
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < env->active_agent_count; i++) {
+            int agent_idx = env->active_agent_indices[i];
+            if (env->entities[agent_idx].stopped == 1) {
+                env->terminals[i] = 1;
+                env->entities[agent_idx].vx = env->entities[agent_idx].vy = 0.0f;
+            } else if (env->entities[agent_idx].removed == 1) {
+                env->terminals[i] = 1;
+                env->entities[agent_idx].x = env->entities[agent_idx].y = -10000.0f;
+            }
+        }
+        if (env->skip_metrics == 2 && env->termination_mode == 1) {
+            int all_done = 1;
+            for (int i = 0; i < env->active_agent_count; i++) {
+                int agent_idx = env->active_agent_indices[i];
+                if ((env->entities[agent_idx].respawn_count + env->entities[agent_idx].stopped +
+                     env->entities[agent_idx].removed) == 0) {
+                    all_done = 0;
+                    break;
+                }
+            }
+            if (all_done) {
+                for (int i = 0; i < env->active_agent_count; i++) {
+                    env->truncations[i] = 1;
+                }
+            }
+        }
+        if (!env->skip_observations) {
+            compute_observations(env);
+        }
+        return;
+    }
+
     // Pack active + static collision candidates once in O(num_actors) before reward loop
     PackedCollSoA coll_soa;
     coll_soa.count = 0;
@@ -8578,6 +8875,7 @@ void draw_road_edge(Drive *env, float start_x, float start_y, float end_x, float
 }
 
 void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, int show_grid) {
+    map_asset_ensure_grid(env);
 
     if (show_grid) {
         float grid_start_x = env->grid_map->top_left_x;
@@ -8849,6 +9147,7 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
 }
 
 void c_render(Drive *env) {
+    map_asset_ensure_grid(env);
     if (env->client == NULL) {
         env->client = make_client(env);
     }

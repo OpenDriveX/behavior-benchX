@@ -745,9 +745,9 @@ class Evaluator:
                 pool_size,
                 len(map_ids),
             )
-        # Process in work-balanced chunks so SIGINT / KeyboardInterrupt cancels promptly
-        # between chunks without hurting full-batch C-thread throughput.
-        chunk_size = max(int(pool_size) * 4, 64)
+        # Run large batches in a single GIL-free C call so full-batch LPT scheduling
+        # eliminates inter-chunk straggler barriers while keeping huge runs interruptible.
+        chunk_size = max(int(pool_size) * 64, 64)
         component_names = Drive.REWARD_COMPONENT_NAMES
         _keys = ["x", "y", "vx", "vy", "heading", "length", "width"]
         for chunk_start in range(0, len(map_ids), chunk_size):

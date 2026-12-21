@@ -179,6 +179,7 @@ class SMARTMapDecoder(nn.Module):
                     if rel_pt2pt.size(0) > 0
                     else pos_pt.new_empty((0, self.hidden_dim))
                 )
+                del rel_pt2pt
             else:
                 edge_index_pt2pt = radius_graph(
                     x=pos_pt[:, :2], r=self.pl2pl_radius,

@@ -707,11 +707,22 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
         from pufferlib.ocean.drive import binding
 
         has_skip_obs = hasattr(binding, "vec_set_skip_observations")
+        has_skip_met = (
+            hasattr(binding, "vec_set_skip_metrics")
+            and getattr(env, "collision_behavior", 1) == 0
+            and getattr(env, "offroad_behavior", 1) == 0
+            and getattr(env, "goal_behavior", 0) == 3
+            and not getattr(env, "reward_conditioning", 0)
+        )
         if has_skip_obs:
             binding.vec_set_skip_observations(env.c_envs, 1)
+        if has_skip_met:
+            binding.vec_set_skip_metrics(env.c_envs, 1)
         try:
             obs, _ = env.reset()
         finally:
+            if has_skip_met:
+                binding.vec_set_skip_metrics(env.c_envs, 0)
             if has_skip_obs:
                 binding.vec_set_skip_observations(env.c_envs, 0)
     else:
@@ -725,31 +736,30 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
     if planner_type == "random":
         map_sim, map_sim_valid = _generate_random_trajectories(gt, num_rollouts, sim_steps)
     elif use_c_native_fast:
-        # Fast C-native multi-rollout stepping: allocate uninitialized buffers (overwritten in C),
-        # skip unused observation construction, and record world trajectories directly into map_sim.
+        # Fast C-native multi-rollout stepping: allocate compact (N, 1, S) buffers for
+        # deterministic rollouts (returned as zero-copy broadcast views to avoid multi-GB
+        # memcpy & page-fault storms), skip unused obs/metrics, and record directly in C.
         from pufferlib.ocean.drive import binding
 
-        map_sim = {
-            "x": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "y": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "z": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "heading": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "id": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.int32),
-        }
         is_det = (
             getattr(env, "goal_behavior", 0) != 5
             and not (getattr(env, "reward_conditioning", 0) and not getattr(env, "creward_deterministic", False))
         )
-        valid_buf = np.empty(
-            (total_agents, 1 if (is_det and num_rollouts > 1) else num_rollouts, sim_steps),
-            dtype=bool,
-        )
+        buf_R = 1 if (is_det and num_rollouts > 1) else num_rollouts
+        map_sim_buf = {
+            "x": np.empty((total_agents, buf_R, sim_steps), dtype=np.float32),
+            "y": np.empty((total_agents, buf_R, sim_steps), dtype=np.float32),
+            "z": np.empty((total_agents, buf_R, sim_steps), dtype=np.float32),
+            "heading": np.empty((total_agents, buf_R, sim_steps), dtype=np.float32),
+            "id": np.empty((total_agents, buf_R, sim_steps), dtype=np.int32),
+        }
+        valid_buf = np.empty((total_agents, buf_R, sim_steps), dtype=bool)
         mv_mode = 1 if planner_type == "idm" else 0
         tv = float(type_cfg.get("target_velocity", 15.0))
         binding.vec_rollout_c_native(
             env.c_envs,
             int(sim_steps),
-            int(num_rollouts),
+            int(buf_R),
             mv_mode,
             tv,
             1.0,
@@ -757,20 +767,22 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
             1.0,
             2.0,
             0,
-            map_sim["x"],
-            map_sim["y"],
-            map_sim["z"],
-            map_sim["heading"],
-            map_sim["id"],
-            int(getattr(env, "num_workers", 1)),
+            map_sim_buf["x"],
+            map_sim_buf["y"],
+            map_sim_buf["z"],
+            map_sim_buf["heading"],
+            map_sim_buf["id"],
+            min(int(getattr(env, "num_workers", 1)), 32),
             valid_buf,
         )
         env.tick = sim_steps
-        map_sim_valid = (
-            np.broadcast_to(valid_buf, (total_agents, num_rollouts, sim_steps))
-            if valid_buf.shape[1] != num_rollouts
-            else valid_buf
-        )
+        if buf_R != num_rollouts:
+            target_shape = (total_agents, num_rollouts, sim_steps)
+            map_sim = {k: np.broadcast_to(v, target_shape) for k, v in map_sim_buf.items()}
+            map_sim_valid = np.broadcast_to(valid_buf, target_shape)
+        else:
+            map_sim = map_sim_buf
+            map_sim_valid = valid_buf
     else:
         map_sim = {
             "x": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.float32),
@@ -1269,7 +1281,10 @@ def _compute_and_collect(evaluator, gt, sim, sim_valid, agent_state, road_edges,
         np.array_equal(sim["id"][:, 0:1, 0], gt["id"])
         and np.array_equal(sim["id"][:, -1:, -1], gt["id"])
     ):
-        sim["id"][:] = gt["id"][..., np.newaxis]
+        if sim["id"].flags.writeable:
+            sim["id"][:] = gt["id"][..., np.newaxis]
+        else:
+            sim["id"] = np.broadcast_to(gt["id"][..., np.newaxis], sim["id"].shape)
 
     results = evaluator.compute_metrics(
         gt, sim,

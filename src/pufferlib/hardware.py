@@ -15,9 +15,10 @@ Policy ("CPU vs GPU — pick whichever is faster per workload"):
   in-process C-thread vs multiprocess RAM accounting, and ``OMP_NUM_THREADS``
   control via ``apply_omp_num_threads()``.
 - WOSAC 32-rollout realism metric computation: multi-core CPU via native C++
-  BVH/AVX2/std::thread kernels (faster than GPU, zero VRAM), capped at 24
-  threads to avoid cross-socket NUMA contention, sharded by complete
-  ``unique_map_id`` (``scenario_id``) groups.
+  BVH/AVX2/std::thread kernels (faster than GPU, zero VRAM), capped at 48
+  threads (R15 lazy 3-tier MapAsset + buf_R=1 + skip_metrics=2 eliminated the
+  former cross-socket NUMA cliff), sharded by complete ``unique_map_id``
+  (``scenario_id``) groups.
 - Neural inference (SMART, PPO, WorldModel, Conditioned*, Hybrid) & training:
   prefer GPU (``cuda``) when available with empirically calibrated VRAM-scaled
   multiple-of-8 batch sizes (SMART capped at 128), falling back gracefully to
@@ -66,12 +67,13 @@ RAM_BASE_WOSAC_THREADED = 1536 * _MIB
 RAM_PER_THREAD_WOSAC = 16 * _MIB
 
 # Empirically calibrated CPU worker upper caps (64-idle-core 2,000-map sweeps):
-# - WOSAC 32-rollout peaks at w=24 (1.923s) and hits a 2.9-3.4x NUMA cliff at w=48-64 (5.57-6.54s).
-# - IDM pure-C peaks at w=24 (0.871s) and slows +30-33% at w=56-64 (1.13-1.16s).
-# - PDM pure-C scales strongly through w=48 (3.264s; opt 2.974s @ w=56) and regresses at w=64 (3.105s).
+# - WOSAC 32-rollout scales cleanly through w=48 after R15 eliminated the NUMA cliff
+#   (det_tot ~0.71s, st_tot ~1.41s vs R14 2.34s / 3.40s).
+# - IDM pure-C peaks at w=24 (0.578s cold) and slows at w=32-48 (0.61-0.88s).
+# - PDM pure-C scales strongly through w=48 (1.548s cold; 75% of 64 physical cores).
 MAX_WORKERS_DRIVE_EVAL = 24
 MAX_WORKERS_DRIVE_EVAL_PDM = 48
-MAX_WORKERS_WOSAC = 24
+MAX_WORKERS_WOSAC = 48
 MAX_WORKERS_NEURAL_CPU = 24
 MAX_WORKERS_VECTOR_ENV = 48
 MAX_OMP_THREADS = 16

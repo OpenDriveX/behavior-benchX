@@ -28,10 +28,14 @@ _DS_CPP_PROBED = False
 _READ_FAST_OP = None
 _CLEAN_TRAJ_OP = None
 _FINALIZE_AGENT_OP = None
+_STAGE1_BATCH_OP = None
+_MATCH_MAP_MT_OP = None
+_MATCH_MOTION_MT_OP = None
 
 
 def _get_dataset_cpp_ops():
     global _DS_CPP_PROBED, _READ_FAST_OP, _CLEAN_TRAJ_OP, _FINALIZE_AGENT_OP
+    global _STAGE1_BATCH_OP, _MATCH_MAP_MT_OP, _MATCH_MOTION_MT_OP
     if not _DS_CPP_PROBED:
         _DS_CPP_PROBED = True
         try:
@@ -40,9 +44,19 @@ def _get_dataset_cpp_ops():
             _READ_FAST_OP = getattr(torch.ops.pufferlib, "read_binary_scenario_tensors_cpu", None)
             _CLEAN_TRAJ_OP = getattr(torch.ops.pufferlib, "clean_agent_trajectories_cpu", None)
             _FINALIZE_AGENT_OP = getattr(torch.ops.pufferlib, "finalize_agent_metadata_cpu", None)
+            _STAGE1_BATCH_OP = getattr(torch.ops.pufferlib, "prepare_scenarios_stage1_cpu", None)
+            _MATCH_MAP_MT_OP = getattr(torch.ops.pufferlib, "match_map_tokens_local_mt_cpu", None)
+            _MATCH_MOTION_MT_OP = getattr(torch.ops.pufferlib, "match_tokens_multi_type_step_update_mt_cpu", None)
         except (ImportError, AttributeError):
             pass
-    return _READ_FAST_OP, _CLEAN_TRAJ_OP, _FINALIZE_AGENT_OP
+    return (
+        _READ_FAST_OP,
+        _CLEAN_TRAJ_OP,
+        _FINALIZE_AGENT_OP,
+        _STAGE1_BATCH_OP,
+        _MATCH_MAP_MT_OP,
+        _MATCH_MOTION_MT_OP,
+    )
 
 
 class WaymoBinaryDataset(Dataset):
@@ -64,7 +78,8 @@ class WaymoBinaryDataset(Dataset):
                  max_files: int = -1,
                  shift: int = 5,
                  cache_dir: str | None = None,
-                 num_actions: int = -1):
+                 num_actions: int = -1,
+                 num_workers: int | str = "auto"):
         self.data_dir = data_dir
         self.split = split
         self.num_historical_steps = num_historical_steps
@@ -75,6 +90,12 @@ class WaymoBinaryDataset(Dataset):
         self.cache_dir = None if cache_dir in (None, 'None', '') else cache_dir
         self.cache_hits = 0
         self.cache_misses = 0
+        self._num_workers_spec = num_workers
+        self._resolved_prep_workers: int | None = None
+        # Ephemeral pop-once sequential lookahead window (zero cross-run or repeat-access caching)
+        self._last_idx: int = -2
+        self._prefetch_buf: dict[int, HeteroData] = {}
+        self._prefetch_window: int = 32
 
         self.file_list = list_binary_files(data_dir, split)
         if max_files > 0:
@@ -110,7 +131,217 @@ class WaymoBinaryDataset(Dataset):
     def __len__(self):
         return len(self.file_list)
 
-    def __getitem__(self, idx) -> HeteroData:
+    def _resolve_prep_workers(self) -> int:
+        if self._resolved_prep_workers is None:
+            from pufferlib.hardware import is_auto, probe_hardware, resolve_num_workers
+
+            if is_auto(self._num_workers_spec):
+                hw = probe_hardware()
+                self._resolved_prep_workers = max(
+                    1, min(hw.effective_physical_cores, 24, max(1, len(self.file_list)))
+                )
+            else:
+                self._resolved_prep_workers = resolve_num_workers(
+                    self._num_workers_spec,
+                    workload="drive_eval_pdm",
+                    num_items=max(1, len(self.file_list)),
+                    in_process=True,
+                )
+        return self._resolved_prep_workers
+
+    def _load_batch_native(
+        self, indices: list[int], num_workers: int | None = None
+    ) -> dict[int, HeteroData] | None:
+        """Multi-threaded C++ Stage-1 + NumPy SVML trig + MT map/motion token matching (0 token flips)."""
+        if not indices or self._motion_handles is None:
+            return None
+        _, _, _, stage1_op, match_map_mt, match_motion_mt = _get_dataset_cpp_ops()
+        if stage1_op is None or match_map_mt is None or match_motion_mt is None:
+            return None
+
+        sample_flat_f64_t = self.map_codebook.get("_sample_flat_f64_t")
+        sample_sq_f64_t = self.map_codebook.get("_sample_sq_f64_t")
+        map_cb_handle = int(self.map_codebook.get("_map_cb_handle", -1))
+        if sample_flat_f64_t is None or sample_sq_f64_t is None:
+            sample_flat_f64 = np.ascontiguousarray(
+                self.map_codebook["sample_pt"].numpy().reshape(-1, 6), dtype=np.float64
+            )
+            sample_sq_f64 = np.ascontiguousarray((sample_flat_f64 * sample_flat_f64).sum(axis=1))
+            sample_flat_f64_t = torch.from_numpy(sample_flat_f64)
+            sample_sq_f64_t = torch.from_numpy(sample_sq_f64)
+
+        nw = self._resolve_prep_workers() if num_workers is None else max(1, int(num_workers))
+        T = self.num_historical_steps + self.num_future_steps
+        filepaths = [str(self.file_list[i]) for i in indices]
+
+        (
+            position,
+            heading,
+            velocity,
+            valid_mask,
+            agent_type,
+            shape,
+            category,
+            agent_valid_mask,
+            agent_center_pos,
+            cur_x,
+            cur_y,
+            cur_h,
+            valid_prev,
+            prev_pos,
+            prev_h,
+            pt_pos,
+            pt_ori,
+            pt_raw_xy,
+            pt_type,
+            pt_pl_type,
+            pt_side,
+            pt_valid_mask,
+            pt_pred_mask,
+            pt_target_mask,
+            pt_traj_pos,
+            pt_pl_idx,
+            agent_ptr,
+            pt_ptr,
+            av_indices,
+            pt_empty,
+            ok_mask,
+        ) = stage1_op(filepaths, T, self.num_historical_steps, self.shift, self.max_agents, nw)
+
+        N_tot = int(position.shape[0])
+        M_tot = int(pt_ori.shape[0])
+        num_tokens = (T - 1) // self.shift
+
+        # Stage 2: Batched NumPy SVML cos/sin + multi-threaded MapKdTree matching (0 flips)
+        if M_tot > 0:
+            pt_ori_np = pt_ori.numpy()
+            pt_cos_t = torch.from_numpy(np.cos(pt_ori_np))
+            pt_sin_t = torch.from_numpy(np.sin(pt_ori_np))
+            pt_token_idx = match_map_mt(
+                pt_raw_xy, pt_cos_t, pt_sin_t, sample_flat_f64_t, sample_sq_f64_t, map_cb_handle, nw
+            )
+        else:
+            pt_token_idx = torch.empty((0,), dtype=torch.int64)
+
+        # Stage 3: Batched NumPy SVML cos/sin + multi-threaded MotionKdTree matching (0 flips)
+        token_idx = torch.empty((N_tot, num_tokens), dtype=torch.int64)
+        token_pos = torch.empty((N_tot, num_tokens, 2), dtype=torch.float32)
+        token_heading = torch.empty((N_tot, num_tokens), dtype=torch.float32)
+        if N_tot > 0 and num_tokens > 0:
+            h_veh, h_ped, h_cyc = self._motion_handles
+            cur_h_np = cur_h.numpy()
+            cos_cur_t = torch.from_numpy(np.cos(cur_h_np))
+            sin_cur_t = torch.from_numpy(np.sin(cur_h_np))
+            prev_h_np = prev_h.numpy()
+            cos_f32 = np.empty(N_tot, dtype=np.float32)
+            sin_f32 = np.empty(N_tot, dtype=np.float32)
+            cos_t = torch.from_numpy(cos_f32)
+            sin_t = torch.from_numpy(sin_f32)
+            for step_idx in range(num_tokens):
+                np.cos(prev_h_np, out=cos_f32)
+                np.sin(prev_h_np, out=sin_f32)
+                match_motion_mt(
+                    cur_x,
+                    cur_y,
+                    cos_cur_t,
+                    sin_cur_t,
+                    prev_pos,
+                    prev_h,
+                    cos_t,
+                    sin_t,
+                    valid_prev,
+                    agent_type,
+                    agent_center_pos,
+                    h_veh,
+                    h_ped,
+                    h_cyc,
+                    token_idx,
+                    token_pos,
+                    token_heading,
+                    step_idx,
+                    nw,
+                )
+
+        aptr = agent_ptr.tolist()
+        pptr = pt_ptr.tolist()
+        av_list = av_indices.tolist()
+        pemp_list = pt_empty.tolist()
+        ok_list = ok_mask.tolist()
+
+        out_map: dict[int, HeteroData] = {}
+        for b, ds_idx in enumerate(indices):
+            if not ok_list[b]:
+                continue
+            a0, a1 = aptr[b], aptr[b + 1]
+            m0, m1 = pptr[b], pptr[b + 1]
+            if pemp_list[b] and m0 < m1:
+                pt_token_idx[m0] = 0
+            data = HeteroData()
+            data["agent"] = {
+                "position": position[a0:a1],
+                "heading": heading[a0:a1],
+                "velocity": velocity[a0:a1],
+                "valid_mask": valid_mask[a0:a1],
+                "type": agent_type[a0:a1],
+                "shape": shape[a0:a1],
+                "category": category[a0:a1],
+                "num_nodes": a1 - a0,
+                "av_index": av_list[b],
+                "token_pos": token_pos[a0:a1],
+                "token_heading": token_heading[a0:a1],
+                "token_idx": token_idx[a0:a1],
+                "agent_valid_mask": agent_valid_mask[a0:a1],
+            }
+            data["pt_token"] = {
+                "position": pt_pos[m0:m1],
+                "orientation": pt_ori[m0:m1],
+                "token_idx": pt_token_idx[m0:m1],
+                "type": pt_type[m0:m1],
+                "pl_type": pt_pl_type[m0:m1],
+                "side": pt_side[m0:m1],
+                "num_nodes": m1 - m0,
+                "pt_valid_mask": pt_valid_mask[m0:m1],
+                "pt_pred_mask": pt_pred_mask[m0:m1],
+                "pt_target_mask": pt_target_mask[m0:m1],
+                "traj_pos": pt_traj_pos[m0:m1],
+                "polygon_idx": pt_pl_idx[m0:m1],
+            }
+            out_map[ds_idx] = data
+        return out_map
+
+    def load_batch(self, indices, num_workers: int | None = None) -> list[HeteroData]:
+        """Load a list of scenario indices using the multi-threaded native pipeline when available."""
+        n_files = len(self.file_list)
+        norm_indices = [int(i) + n_files if int(i) < 0 else int(i) for i in indices]
+        if not norm_indices:
+            return []
+        if (
+            self.cache_dir is None
+            and self._motion_handles is not None
+            and len(norm_indices) >= 2
+            and torch.utils.data.get_worker_info() is None
+        ):
+            unique_ok = all(0 <= i < n_files for i in norm_indices) and (len(set(norm_indices)) == len(norm_indices))
+            if unique_ok:
+                loaded = self._load_batch_native(norm_indices, num_workers=num_workers)
+                if loaded is not None:
+                    return [loaded[i] if i in loaded else self._getitem_single(i) for i in norm_indices]
+        return [self[i] for i in norm_indices]
+
+    def _try_prefetch_window(self, start_idx: int) -> bool:
+        n_files = len(self.file_list)
+        end_idx = min(n_files, start_idx + self._prefetch_window)
+        if end_idx - start_idx < 2:
+            return False
+        indices = list(range(start_idx, end_idx))
+        loaded = self._load_batch_native(indices)
+        if not loaded:
+            return False
+        self._prefetch_buf = loaded
+        self._prefetch_window = min(256, self._prefetch_window * 2)
+        return True
+
+    def _getitem_single(self, idx: int) -> HeteroData:
         filepath = self.file_list[idx]
 
         # Check cache (split subdirectory prevents train/val collision)
@@ -123,7 +354,7 @@ class WaymoBinaryDataset(Dataset):
                 return torch.load(cache_path, weights_only=False)
             self.cache_misses += 1
 
-        _read_fast, _, _ = _get_dataset_cpp_ops()
+        _read_fast = _get_dataset_cpp_ops()[0]
 
         if _read_fast is not None:
             T = self.num_historical_steps + self.num_future_steps
@@ -149,6 +380,40 @@ class WaymoBinaryDataset(Dataset):
             os.makedirs(os.path.dirname(cache_path), exist_ok=True)
             torch.save(data, cache_path)
 
+        return data
+
+    def __getitem__(self, idx) -> HeteroData:
+        n_files = len(self.file_list)
+        norm_idx = idx + n_files if idx < 0 else idx
+
+        # Pop-once ephemeral sequential lookahead hit (never retains consumed items;
+        # any non-sequential jump clears the lookahead window immediately).
+        if norm_idx == self._last_idx + 1 and norm_idx in self._prefetch_buf:
+            item = self._prefetch_buf.pop(norm_idx)
+            self._last_idx = norm_idx
+            return item
+
+        if self._prefetch_buf:
+            self._prefetch_buf.clear()
+
+        if (
+            self.cache_dir is None
+            and self._motion_handles is not None
+            and norm_idx >= 0
+            and norm_idx == self._last_idx + 1
+            and norm_idx + 1 < n_files
+            and torch.utils.data.get_worker_info() is None
+        ):
+            if self._try_prefetch_window(norm_idx):
+                item = self._prefetch_buf.pop(norm_idx, None)
+                if item is not None:
+                    self._last_idx = norm_idx
+                    return item
+        elif norm_idx != self._last_idx + 1:
+            self._prefetch_window = 32
+
+        data = self._getitem_single(idx)
+        self._last_idx = norm_idx
         return data
 
     def _process_scenario(self, scenario: dict) -> HeteroData:
@@ -252,7 +517,7 @@ class WaymoBinaryDataset(Dataset):
             else:
                 center_pos = torch.zeros(2, dtype=torch.float32)
 
-        _, _clean_traj, _finalize_agent = _get_dataset_cpp_ops()
+        _, _clean_traj, _finalize_agent, _, _, _ = _get_dataset_cpp_ops()
         if _clean_traj is not None:
             _clean_traj(position, heading, velocity, valid_mask, center_pos)
         else:
@@ -383,7 +648,7 @@ class WaymoBinaryDataset(Dataset):
         center_pos = torch.from_numpy(center_pos_np)
 
         # --- Fill invalid positions with nearest valid + clean >1.0 rad heading jumps ---
-        _, _clean_traj, _ = _get_dataset_cpp_ops()
+        _clean_traj = _get_dataset_cpp_ops()[1]
         if _clean_traj is not None and position.is_contiguous() and heading.is_contiguous() and velocity.is_contiguous() and valid_mask.is_contiguous():
             _clean_traj(position, heading, velocity, valid_mask, center_pos)
         else:

@@ -223,7 +223,7 @@ def _compute_signed_distance_to_flat_segments(
     ex = start_to_end[:, 0].unsqueeze(0)   # (1, S)
     ey = start_to_end[:, 1].unsqueeze(0)   # (1, S)
     denom = dot_se_se.unsqueeze(0)         # (1, S)
-    inv_denom = torch.where(denom != 0.0, 1.0 / denom, torch.zeros_like(denom))
+    denom_nz = denom != 0.0
 
     num_segs = xy_starts.shape[0]
     # Keep working matrix (chunk * num_segs * 4B) <= ~16 MB
@@ -237,15 +237,16 @@ def _compute_signed_distance_to_flat_segments(
 
         spx = pts[:, 0:1] - sx             # (C, S)
         spy = pts[:, 1:2] - sy             # (C, S)
-        rel_t = (spx * ex + spy * ey) * inv_denom
+        dot_sp_se = spx * ex + spy * ey
+        rel_t = torch.where(denom_nz, dot_sp_se / denom, torch.zeros_like(dot_sp_se))
         t_clamped = rel_t.clamp(0.0, 1.0)
         dx = spx - ex * t_clamped
         dy = spy - ey * t_clamped
-        dist_sq = dx * dx + dy * dy
+        dist_2d_all = torch.sqrt(dx * dx + dy * dy)
 
-        closest_idx = torch.argmin(dist_sq, dim=1)  # (C,)
+        closest_idx = torch.argmin(dist_2d_all, dim=1)  # (C,)
         row_arange = torch.arange(c, device=xys.device)
-        dist_2d = torch.sqrt(dist_sq[row_arange, closest_idx])
+        dist_2d = dist_2d_all[row_arange, closest_idx]
         rt_k = rel_t[row_arange, closest_idx]
 
         # Compute exact signs ONLY for the single winning segment k (and prior/next)
