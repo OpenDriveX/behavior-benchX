@@ -55,6 +55,19 @@ static PyObject* crc32c_bytes(PyObject* self, PyObject* args);
 static PyObject* parse_scenario_connectivity_bytes(PyObject* self, PyObject* args);
 static PyObject* extract_tfrecord_connectivity_file(PyObject* self, PyObject* args);
 static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args);
+static PyObject* vec_create_subview_handles(PyObject* self, PyObject* args);
+static PyObject* vec_set_obs_ego_only_per_env(PyObject* self, PyObject* args);
+static PyObject* vec_compute_observations(PyObject* self, PyObject* args);
+static PyObject* vec_configure_idm_traffic_batch(PyObject* self, PyObject* args);
+static PyObject* vec_configure_expert_traffic_batch(PyObject* self, PyObject* args);
+static PyObject* vec_get_batch_agent_snapshots(PyObject* self, PyObject* args);
+static PyObject* vec_get_batch_roadgraphs(PyObject* self, PyObject* args);
+static PyObject* vec_record_global_agent_state_step(PyObject* self, PyObject* args);
+static PyObject* vec_eval_batch_create(PyObject* self, PyObject* args);
+static PyObject* vec_eval_batch_gather_inputs(PyObject* self, PyObject* args);
+static PyObject* vec_eval_batch_step(PyObject* self, PyObject* args);
+static PyObject* vec_eval_batch_finalize(PyObject* self, PyObject* args);
+static PyObject* clear_get_state_cache(PyObject* self, PyObject* args);
 
 // Define MY_METHODS to include snapshot functions in the method table
 #define MY_METHODS \
@@ -95,13 +108,40 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args);
     {"crc32c_bytes", crc32c_bytes, METH_VARARGS, "Compute Castagnoli CRC32C checksum of a contiguous bytes-like buffer"}, \
     {"parse_scenario_connectivity_bytes", parse_scenario_connectivity_bytes, METH_VARARGS, "Parse Waymo Scenario protobuf bytes and return (scenario_id, connectivity)"}, \
     {"extract_tfrecord_connectivity_file", extract_tfrecord_connectivity_file, METH_VARARGS, "Read an uncompressed WOMD TFRecord file with CRC32C verification and extract lane connectivity"}, \
-    {"read_binary_scenario_c", read_binary_scenario_c, METH_VARARGS, "Fast C reader for .bin scenario files matching binary_reader.read_binary_scenario"}
+    {"read_binary_scenario_c", read_binary_scenario_c, METH_VARARGS, "Fast C reader for .bin scenario files matching binary_reader.read_binary_scenario"}, \
+    {"vec_create_subview_handles", vec_create_subview_handles, METH_VARARGS, "Create lightweight 1-env non-owning VecEnv view handles for every sub-env in a VecEnv"}, \
+    {"vec_set_obs_ego_only_per_env", vec_set_obs_ego_only_per_env, METH_VARARGS, "Set per-env obs_ego_only_idx across all sub-envs in a VecEnv"}, \
+    {"vec_compute_observations", vec_compute_observations, METH_VARARGS, "Run compute_observations across all sub-envs in parallel C threads"}, \
+    {"vec_configure_idm_traffic_batch", vec_configure_idm_traffic_batch, METH_VARARGS, "Configure C-native IDM traffic for all non-ego agents across all sub-envs in parallel C threads"}, \
+    {"vec_configure_expert_traffic_batch", vec_configure_expert_traffic_batch, METH_VARARGS, "Configure C-native EXPERT traffic for all non-ego agents across all sub-envs"}, \
+    {"vec_get_batch_agent_snapshots", vec_get_batch_agent_snapshots, METH_VARARGS, "Extract active agent kinematics, counts, ego goals, and optional world means for all sub-envs in parallel C threads"}, \
+    {"vec_get_batch_roadgraphs", vec_get_batch_roadgraphs, METH_VARARGS, "Extract all mean-centered road polylines (lanes, lines, edges, crosswalks) for all sub-envs in compact NumPy arrays"}, \
+    {"vec_record_global_agent_state_step", vec_record_global_agent_state_step, METH_VARARGS, "Write global agent state directly into (N, R, T) WOSAC trajectory arrays in parallel C threads"}, \
+    {"vec_eval_batch_create", vec_eval_batch_create, METH_VARARGS, "Create reusable multi-map closed-loop evaluation batch state capsule"}, \
+    {"vec_eval_batch_gather_inputs", vec_eval_batch_gather_inputs, METH_VARARGS, "Gather ego obs and/or compact agent snapshots for active sub-envs in parallel C threads"}, \
+    {"vec_eval_batch_step", vec_eval_batch_step, METH_VARARGS, "Advance all active closed-loop eval sub-envs one step in parallel C threads with exact metrics and collision capture"}, \
+    {"vec_eval_batch_finalize", vec_eval_batch_finalize, METH_VARARGS, "Finalize multi-map evaluation batch state and return per-env metric/collision payloads"}, \
+    {"clear_get_state_cache", clear_get_state_cache, METH_NOARGS, "Release cached Python objects held by env.get_state() LRU cache"}
 
 static void bbx_vec_reset_cb(int idx, void *ctx) {
     Drive **envs = (Drive **)ctx;
     if (envs[idx]) c_reset(envs[idx]);
 }
+static void bbx_vec_step_cb(int idx, void *ctx) {
+    Drive **envs = (Drive **)ctx;
+    if (envs[idx]) c_step(envs[idx]);
+}
+static void bbx_vec_close_cb(int idx, void *ctx) {
+    Drive **envs = (Drive **)ctx;
+    if (envs[idx]) {
+        c_close(envs[idx]);
+        free(envs[idx]);
+        envs[idx] = NULL;
+    }
+}
 #define BBX_DRIVE_PARALLEL_FOR(n, nw, fn, ctx) bbx_drive_parallel_for((n), (nw), (fn), (ctx))
+#define BBX_VEC_STEP_PARALLEL_FOR(n, nw, fn, ctx) bbx_drive_parallel_for((n), (nw), (fn), (ctx))
+#define BBX_VEC_CLOSE_PARALLEL_FOR(n, nw, fn, ctx) bbx_drive_parallel_for((n), (nw), (fn), (ctx))
 #define ENV_IS_RAND_FREE(e) bbx_drive_is_rand_free((const Drive *)(e))
 #include "../env_binding.h"
 
@@ -185,299 +225,566 @@ static int my_put(Env *env, PyObject *args, PyObject *kwargs) {
 }
 
 
+typedef struct BbxMyGetKeys {
+    int ready;
+    PyObject *py_zero_f;
+    PyObject *py_zero_i;
+    PyObject *py_one_i;
+    PyObject *active_agent_count, *num_entities, *map_name, *active_agent_indices, *static_car_indices;
+    PyObject *entities, *grid_cols, *grid_rows, *map_corners, *grid_cells, *agent_observations;
+    PyObject *type, *array_size, *traj_x, *traj_y, *traj_z, *traj_vx, *traj_vy, *traj_vz, *traj_heading, *traj_valid;
+    PyObject *width, *length, *height, *goal_position_x, *goal_position_y, *goal_position_z;
+    PyObject *mark_as_expert, *collision_state, *x, *y, *z, *vx, *vy, *vz, *heading, *heading_x, *heading_y;
+    PyObject *valid, *collided_before_goal, *reached_goal_this_episode, *active_agent, *removed, *stopped;
+    PyObject *movement_mode, *collided_with_index, *collision_x, *collision_y, *collision_other_x, *collision_other_y;
+    PyObject *steering_angle, *route_x, *route_y;
+} BbxMyGetKeys;
+
+static BbxMyGetKeys g_my_get_keys = {0};
+
+static int bbx_init_my_get_keys(void) {
+    if (g_my_get_keys.ready) return 0;
+#define _INTERN_K(field) do { \
+    g_my_get_keys.field = PyUnicode_InternFromString(#field); \
+    if (!g_my_get_keys.field) return -1; \
+} while (0)
+    g_my_get_keys.py_zero_f = PyFloat_FromDouble(0.0);
+    g_my_get_keys.py_zero_i = PyLong_FromLong(0);
+    g_my_get_keys.py_one_i = PyLong_FromLong(1);
+    if (!g_my_get_keys.py_zero_f || !g_my_get_keys.py_zero_i || !g_my_get_keys.py_one_i) return -1;
+    _INTERN_K(active_agent_count); _INTERN_K(num_entities); _INTERN_K(map_name);
+    _INTERN_K(active_agent_indices); _INTERN_K(static_car_indices); _INTERN_K(entities);
+    _INTERN_K(grid_cols); _INTERN_K(grid_rows); _INTERN_K(map_corners);
+    _INTERN_K(grid_cells); _INTERN_K(agent_observations);
+    _INTERN_K(type); _INTERN_K(array_size);
+    _INTERN_K(traj_x); _INTERN_K(traj_y); _INTERN_K(traj_z);
+    _INTERN_K(traj_vx); _INTERN_K(traj_vy); _INTERN_K(traj_vz);
+    _INTERN_K(traj_heading); _INTERN_K(traj_valid);
+    _INTERN_K(width); _INTERN_K(length); _INTERN_K(height);
+    _INTERN_K(goal_position_x); _INTERN_K(goal_position_y); _INTERN_K(goal_position_z);
+    _INTERN_K(mark_as_expert); _INTERN_K(collision_state);
+    _INTERN_K(x); _INTERN_K(y); _INTERN_K(z);
+    _INTERN_K(vx); _INTERN_K(vy); _INTERN_K(vz);
+    _INTERN_K(heading); _INTERN_K(heading_x); _INTERN_K(heading_y);
+    _INTERN_K(valid); _INTERN_K(collided_before_goal); _INTERN_K(reached_goal_this_episode);
+    _INTERN_K(active_agent); _INTERN_K(removed); _INTERN_K(stopped); _INTERN_K(movement_mode);
+    _INTERN_K(collided_with_index); _INTERN_K(collision_x); _INTERN_K(collision_y);
+    _INTERN_K(collision_other_x); _INTERN_K(collision_other_y);
+    _INTERN_K(steering_angle); _INTERN_K(route_x); _INTERN_K(route_y);
+#undef _INTERN_K
+    g_my_get_keys.ready = 1;
+    return 0;
+}
+
+static PyObject* g_my_get_entity_base = NULL;
+
+static int bbx_init_my_get_entity_base(void) {
+    if (g_my_get_entity_base) return 0;
+    const BbxMyGetKeys* K = &g_my_get_keys;
+    PyObject* d = PyDict_New();
+    if (!d) return -1;
+    PyObject* z0 = PyLong_FromLong(0);
+    PyObject* zf = K->py_zero_f;
+    if (!z0) { Py_DECREF(d); return -1; }
+    int ok = 1;
+    ok = ok && (PyDict_SetItem(d, K->type, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->array_size, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->traj_x, Py_None) == 0);
+    ok = ok && (PyDict_SetItem(d, K->traj_y, Py_None) == 0);
+    ok = ok && (PyDict_SetItem(d, K->traj_z, Py_None) == 0);
+    ok = ok && (PyDict_SetItem(d, K->traj_vx, Py_None) == 0);
+    ok = ok && (PyDict_SetItem(d, K->traj_vy, Py_None) == 0);
+    ok = ok && (PyDict_SetItem(d, K->traj_vz, Py_None) == 0);
+    ok = ok && (PyDict_SetItem(d, K->traj_heading, Py_None) == 0);
+    ok = ok && (PyDict_SetItem(d, K->traj_valid, Py_None) == 0);
+    ok = ok && (PyDict_SetItem(d, K->width, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->length, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->height, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->goal_position_x, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->goal_position_y, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->goal_position_z, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->mark_as_expert, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->collision_state, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->x, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->y, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->z, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->vx, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->vy, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->vz, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->heading, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->heading_x, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->heading_y, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->valid, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->collided_before_goal, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->reached_goal_this_episode, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->active_agent, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->removed, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->stopped, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->movement_mode, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->collided_with_index, z0) == 0);
+    ok = ok && (PyDict_SetItem(d, K->collision_x, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->collision_y, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->collision_other_x, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->collision_other_y, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->steering_angle, zf) == 0);
+    ok = ok && (PyDict_SetItem(d, K->route_x, Py_None) == 0);
+    ok = ok && (PyDict_SetItem(d, K->route_y, Py_None) == 0);
+    Py_DECREF(z0);
+    if (!ok) { Py_DECREF(d); return -1; }
+    g_my_get_entity_base = d;
+    return 0;
+}
+
+static inline int bbx_is_pos_zero(float v) {
+    return (v == 0.0f && !signbit(v));
+}
+
+static inline PyObject* bbx_float_obj(float v) {
+    if (v == 0.0f && !signbit(v)) {
+        Py_INCREF(g_my_get_keys.py_zero_f);
+        return g_my_get_keys.py_zero_f;
+    }
+    return PyFloat_FromDouble((double)v);
+}
+
+static PyObject* bbx_float_array_to_pylist(const float* arr, int n) {
+    if (!arr || n <= 0) {
+        Py_RETURN_NONE;
+    }
+    PyObject* lst = PyList_New(n);
+    if (!lst) return NULL;
+    for (int j = 0; j < n; j++) {
+        PyObject* fv = bbx_float_obj(arr[j]);
+        if (!fv) { Py_DECREF(lst); return NULL; }
+        PyList_SET_ITEM(lst, j, fv);
+    }
+    return lst;
+}
+
+static inline PyObject* bbx_int_obj(int v) {
+    if (v == 0) {
+        Py_INCREF(g_my_get_keys.py_zero_i);
+        return g_my_get_keys.py_zero_i;
+    }
+    if (v == 1) {
+        Py_INCREF(g_my_get_keys.py_one_i);
+        return g_my_get_keys.py_one_i;
+    }
+    return PyLong_FromLong(v);
+}
+
+static PyObject* bbx_int_array_to_pylist(const int* arr, int n) {
+    if (!arr || n <= 0) {
+        Py_RETURN_NONE;
+    }
+    PyObject* lst = PyList_New(n);
+    if (!lst) return NULL;
+    for (int j = 0; j < n; j++) {
+        PyObject* iv = bbx_int_obj(arr[j]);
+        if (!iv) { Py_DECREF(lst); return NULL; }
+        PyList_SET_ITEM(lst, j, iv);
+    }
+    return lst;
+}
+
+static inline int bbx_dict_set_new(PyObject* d, PyObject* key, PyObject* val) {
+    if (!val) return -1;
+    int rc = PyDict_SetItem(d, key, val);
+    Py_DECREF(val);
+    return rc;
+}
+
+static PyObject* bbx_build_entity_dict_uncached(const Entity* e) {
+    const BbxMyGetKeys* K = &g_my_get_keys;
+    PyObject* ent = PyDict_Copy(g_my_get_entity_base);
+    if (!ent) return NULL;
+    if (e->type != 0 && bbx_dict_set_new(ent, K->type, PyLong_FromLong(e->type)) < 0) goto fail;
+    if (e->array_size != 0 && bbx_dict_set_new(ent, K->array_size, PyLong_FromLong(e->array_size)) < 0) goto fail;
+    if (e->traj_x && e->array_size > 0 && bbx_dict_set_new(ent, K->traj_x, bbx_float_array_to_pylist(e->traj_x, e->array_size)) < 0) goto fail;
+    if (e->traj_y && e->array_size > 0 && bbx_dict_set_new(ent, K->traj_y, bbx_float_array_to_pylist(e->traj_y, e->array_size)) < 0) goto fail;
+    if (e->traj_z && e->array_size > 0 && bbx_dict_set_new(ent, K->traj_z, bbx_float_array_to_pylist(e->traj_z, e->array_size)) < 0) goto fail;
+    if (e->traj_vx && e->array_size > 0 && bbx_dict_set_new(ent, K->traj_vx, bbx_float_array_to_pylist(e->traj_vx, e->array_size)) < 0) goto fail;
+    if (e->traj_vy && e->array_size > 0 && bbx_dict_set_new(ent, K->traj_vy, bbx_float_array_to_pylist(e->traj_vy, e->array_size)) < 0) goto fail;
+    if (e->traj_vz && e->array_size > 0 && bbx_dict_set_new(ent, K->traj_vz, bbx_float_array_to_pylist(e->traj_vz, e->array_size)) < 0) goto fail;
+    if (e->traj_heading && e->array_size > 0 && bbx_dict_set_new(ent, K->traj_heading, bbx_float_array_to_pylist(e->traj_heading, e->array_size)) < 0) goto fail;
+    if (e->traj_valid && e->array_size > 0 && bbx_dict_set_new(ent, K->traj_valid, bbx_int_array_to_pylist(e->traj_valid, e->array_size)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->width) && bbx_dict_set_new(ent, K->width, PyFloat_FromDouble((double)e->width)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->length) && bbx_dict_set_new(ent, K->length, PyFloat_FromDouble((double)e->length)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->height) && bbx_dict_set_new(ent, K->height, PyFloat_FromDouble((double)e->height)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->goal_position_x) && bbx_dict_set_new(ent, K->goal_position_x, PyFloat_FromDouble((double)e->goal_position_x)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->goal_position_y) && bbx_dict_set_new(ent, K->goal_position_y, PyFloat_FromDouble((double)e->goal_position_y)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->goal_position_z) && bbx_dict_set_new(ent, K->goal_position_z, PyFloat_FromDouble((double)e->goal_position_z)) < 0) goto fail;
+    if (e->mark_as_expert != 0 && bbx_dict_set_new(ent, K->mark_as_expert, PyLong_FromLong(e->mark_as_expert)) < 0) goto fail;
+    if (e->collision_state != 0 && bbx_dict_set_new(ent, K->collision_state, PyLong_FromLong(e->collision_state)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->x) && bbx_dict_set_new(ent, K->x, PyFloat_FromDouble((double)e->x)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->y) && bbx_dict_set_new(ent, K->y, PyFloat_FromDouble((double)e->y)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->z) && bbx_dict_set_new(ent, K->z, PyFloat_FromDouble((double)e->z)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->vx) && bbx_dict_set_new(ent, K->vx, PyFloat_FromDouble((double)e->vx)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->vy) && bbx_dict_set_new(ent, K->vy, PyFloat_FromDouble((double)e->vy)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->vz) && bbx_dict_set_new(ent, K->vz, PyFloat_FromDouble((double)e->vz)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->heading) && bbx_dict_set_new(ent, K->heading, PyFloat_FromDouble((double)e->heading)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->heading_x) && bbx_dict_set_new(ent, K->heading_x, PyFloat_FromDouble((double)e->heading_x)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->heading_y) && bbx_dict_set_new(ent, K->heading_y, PyFloat_FromDouble((double)e->heading_y)) < 0) goto fail;
+    if (e->valid != 0 && bbx_dict_set_new(ent, K->valid, PyLong_FromLong(e->valid)) < 0) goto fail;
+    if (e->collided_before_goal != 0 && bbx_dict_set_new(ent, K->collided_before_goal, PyLong_FromLong(e->collided_before_goal)) < 0) goto fail;
+    if (e->current_goal_reached != 0 && bbx_dict_set_new(ent, K->reached_goal_this_episode, PyLong_FromLong(e->current_goal_reached)) < 0) goto fail;
+    if (e->active_agent != 0 && bbx_dict_set_new(ent, K->active_agent, PyLong_FromLong(e->active_agent)) < 0) goto fail;
+    if (e->removed != 0 && bbx_dict_set_new(ent, K->removed, PyLong_FromLong(e->removed)) < 0) goto fail;
+    if (e->stopped != 0 && bbx_dict_set_new(ent, K->stopped, PyLong_FromLong(e->stopped)) < 0) goto fail;
+    if (e->movement_mode != 0 && bbx_dict_set_new(ent, K->movement_mode, PyLong_FromLong(e->movement_mode)) < 0) goto fail;
+    if (e->collided_with_index != 0 && bbx_dict_set_new(ent, K->collided_with_index, PyLong_FromLong(e->collided_with_index)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->collision_x) && bbx_dict_set_new(ent, K->collision_x, PyFloat_FromDouble((double)e->collision_x)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->collision_y) && bbx_dict_set_new(ent, K->collision_y, PyFloat_FromDouble((double)e->collision_y)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->collision_other_x) && bbx_dict_set_new(ent, K->collision_other_x, PyFloat_FromDouble((double)e->collision_other_x)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->collision_other_y) && bbx_dict_set_new(ent, K->collision_other_y, PyFloat_FromDouble((double)e->collision_other_y)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->steering_angle) && bbx_dict_set_new(ent, K->steering_angle, PyFloat_FromDouble((double)e->steering_angle)) < 0) goto fail;
+    if (e->route_x && e->route_y && e->route_size > 0) {
+        if (bbx_dict_set_new(ent, K->route_x, bbx_float_array_to_pylist(e->route_x, e->route_size)) < 0) goto fail;
+        if (bbx_dict_set_new(ent, K->route_y, bbx_float_array_to_pylist(e->route_y, e->route_size)) < 0) goto fail;
+    }
+    return ent;
+fail:
+    Py_DECREF(ent);
+    return NULL;
+}
+
+static PyObject* bbx_build_road_entity_dict_uncached(const Entity* e) {
+    const BbxMyGetKeys* K = &g_my_get_keys;
+    PyObject* ent = PyDict_Copy(g_my_get_entity_base);
+    if (!ent) return NULL;
+    if (e->type != 0 && bbx_dict_set_new(ent, K->type, bbx_int_obj(e->type)) < 0) goto fail;
+    if (e->array_size != 0 && bbx_dict_set_new(ent, K->array_size, PyLong_FromLong(e->array_size)) < 0) goto fail;
+    if (e->traj_x && e->array_size > 0 && bbx_dict_set_new(ent, K->traj_x, bbx_float_array_to_pylist(e->traj_x, e->array_size)) < 0) goto fail;
+    if (e->traj_y && e->array_size > 0 && bbx_dict_set_new(ent, K->traj_y, bbx_float_array_to_pylist(e->traj_y, e->array_size)) < 0) goto fail;
+    if (e->traj_z && e->array_size > 0 && bbx_dict_set_new(ent, K->traj_z, bbx_float_array_to_pylist(e->traj_z, e->array_size)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->width) && bbx_dict_set_new(ent, K->width, PyFloat_FromDouble((double)e->width)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->length) && bbx_dict_set_new(ent, K->length, PyFloat_FromDouble((double)e->length)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->height) && bbx_dict_set_new(ent, K->height, PyFloat_FromDouble((double)e->height)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->goal_position_x) && bbx_dict_set_new(ent, K->goal_position_x, PyFloat_FromDouble((double)e->goal_position_x)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->goal_position_y) && bbx_dict_set_new(ent, K->goal_position_y, PyFloat_FromDouble((double)e->goal_position_y)) < 0) goto fail;
+    if (!bbx_is_pos_zero(e->goal_position_z) && bbx_dict_set_new(ent, K->goal_position_z, PyFloat_FromDouble((double)e->goal_position_z)) < 0) goto fail;
+    if (e->mark_as_expert != 0 && bbx_dict_set_new(ent, K->mark_as_expert, bbx_int_obj(e->mark_as_expert)) < 0) goto fail;
+    return ent;
+fail:
+    Py_DECREF(ent);
+    return NULL;
+}
+
+// 2-touch admission LRU cache for my_get(): single-shot step-0 get_state() calls
+// across thousands of unique maps bypass the cache (0 extra allocation, 0 Gen2 GC bloat),
+// while repeated per-step get_state() calls on the same map promote into the 32-slot LRU.
+#define BBX_MY_GET_CACHE_SLOTS 32
+#define BBX_MY_GET_SEEN_RING 256
+typedef struct BbxMyGetCacheSlot {
+    uint64_t asset_uid;
+    uint64_t lru_tick;
+    int num_objects;
+    int num_roads;
+    PyObject **obj_trajs;   // [num_objects * 8]: traj_x,y,z,vx,vy,vz,heading,valid
+    PyObject **road_dicts;  // [num_roads]: template dicts (static fields + traj_x,y,z)
+} BbxMyGetCacheSlot;
+
+static BbxMyGetCacheSlot g_my_get_cache[BBX_MY_GET_CACHE_SLOTS];
+static uint64_t g_my_get_cache_clock = 0;
+static uint64_t g_my_get_seen_uids[BBX_MY_GET_SEEN_RING];
+static uint32_t g_my_get_seen_pos = 0;
+
+static void bbx_my_get_cache_clear_slot(BbxMyGetCacheSlot* slot) {
+    if (slot->obj_trajs) {
+        int n = slot->num_objects * 8;
+        for (int i = 0; i < n; i++) Py_XDECREF(slot->obj_trajs[i]);
+        free(slot->obj_trajs);
+        slot->obj_trajs = NULL;
+    }
+    if (slot->road_dicts) {
+        for (int i = 0; i < slot->num_roads; i++) Py_XDECREF(slot->road_dicts[i]);
+        free(slot->road_dicts);
+        slot->road_dicts = NULL;
+    }
+    slot->asset_uid = 0;
+    slot->num_objects = 0;
+    slot->num_roads = 0;
+}
+
+static void bbx_my_get_cache_clear_all(void) {
+    for (int i = 0; i < BBX_MY_GET_CACHE_SLOTS; i++) {
+        bbx_my_get_cache_clear_slot(&g_my_get_cache[i]);
+    }
+    memset(g_my_get_seen_uids, 0, sizeof(g_my_get_seen_uids));
+    g_my_get_seen_pos = 0;
+    Py_CLEAR(g_my_get_entity_base);
+    Py_CLEAR(g_my_get_keys.py_zero_f);
+    Py_CLEAR(g_my_get_keys.py_zero_i);
+    Py_CLEAR(g_my_get_keys.py_one_i);
+    g_my_get_keys.ready = 0;
+}
+
+static PyObject* clear_get_state_cache(PyObject* self, PyObject* args) {
+    (void)self;
+    (void)args;
+    bbx_my_get_cache_clear_all();
+    Py_RETURN_NONE;
+}
+
+static int bbx_my_get_seen_before_or_record(uint64_t uid) {
+    for (int i = 0; i < BBX_MY_GET_SEEN_RING; i++) {
+        if (g_my_get_seen_uids[i] == uid) return 1;
+    }
+    g_my_get_seen_uids[g_my_get_seen_pos & (BBX_MY_GET_SEEN_RING - 1)] = uid;
+    g_my_get_seen_pos++;
+    return 0;
+}
+
+// Returns cached slot if hit or promoted (2nd+ touch); returns NULL without setting
+// an error on 1st touch so my_get() takes the zero-overhead direct uncached path.
+static BbxMyGetCacheSlot* bbx_my_get_cache_lookup_or_admit(const MapAsset* asset, int* out_err) {
+    *out_err = 0;
+    uint64_t uid = asset->asset_uid;
+    int victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < BBX_MY_GET_CACHE_SLOTS; i++) {
+        if (g_my_get_cache[i].asset_uid == uid) {
+            g_my_get_cache[i].lru_tick = ++g_my_get_cache_clock;
+            return &g_my_get_cache[i];
+        }
+        if (g_my_get_cache[i].asset_uid == 0) {
+            victim = i;
+            oldest = 0;
+        } else if (g_my_get_cache[i].lru_tick < oldest) {
+            oldest = g_my_get_cache[i].lru_tick;
+            victim = i;
+        }
+    }
+    if (!bbx_my_get_seen_before_or_record(uid)) {
+        return NULL;
+    }
+    BbxMyGetCacheSlot* slot = &g_my_get_cache[victim];
+    bbx_my_get_cache_clear_slot(slot);
+    int n_obj = asset->num_objects;
+    int n_roads = asset->num_entities - n_obj;
+    if (n_roads < 0) n_roads = 0;
+    PyObject** obj_trajs = (n_obj > 0) ? (PyObject**)calloc((size_t)n_obj * 8, sizeof(PyObject*)) : NULL;
+    PyObject** road_dicts = (n_roads > 0) ? (PyObject**)calloc((size_t)n_roads, sizeof(PyObject*)) : NULL;
+    if ((n_obj > 0 && !obj_trajs) || (n_roads > 0 && !road_dicts)) {
+        free(obj_trajs);
+        free(road_dicts);
+        PyErr_NoMemory();
+        *out_err = 1;
+        return NULL;
+    }
+    slot->obj_trajs = obj_trajs;
+    slot->road_dicts = road_dicts;
+    slot->num_objects = n_obj;
+    slot->num_roads = n_roads;
+    for (int i = 0; i < n_obj; i++) {
+        const Entity* e = &asset->template_entities[i];
+        PyObject** dst = obj_trajs + (size_t)i * 8;
+        dst[0] = bbx_float_array_to_pylist(e->traj_x, e->array_size);
+        dst[1] = bbx_float_array_to_pylist(e->traj_y, e->array_size);
+        dst[2] = bbx_float_array_to_pylist(e->traj_z, e->array_size);
+        dst[3] = bbx_float_array_to_pylist(e->traj_vx, e->array_size);
+        dst[4] = bbx_float_array_to_pylist(e->traj_vy, e->array_size);
+        dst[5] = bbx_float_array_to_pylist(e->traj_vz, e->array_size);
+        dst[6] = bbx_float_array_to_pylist(e->traj_heading, e->array_size);
+        dst[7] = bbx_int_array_to_pylist(e->traj_valid, e->array_size);
+        for (int k = 0; k < 8; k++) {
+            if (!dst[k]) { bbx_my_get_cache_clear_slot(slot); *out_err = 1; return NULL; }
+        }
+    }
+    for (int r = 0; r < n_roads; r++) {
+        const Entity* e = &asset->template_entities[n_obj + r];
+        road_dicts[r] = bbx_build_road_entity_dict_uncached(e);
+        if (!road_dicts[r]) { bbx_my_get_cache_clear_slot(slot); *out_err = 1; return NULL; }
+    }
+    slot->asset_uid = uid;
+    slot->lru_tick = ++g_my_get_cache_clock;
+    return slot;
+}
+
 static PyObject* my_get(PyObject* dict, Env* env) {
-    PyObject* v;
     if (!env) {
         PyErr_SetString(PyExc_ValueError, "env is NULL");
         return NULL;
     }
+    if (bbx_init_my_get_keys() < 0) return NULL;
+    if (bbx_init_my_get_entity_base() < 0) return NULL;
+    bbx_ensure_idm_routes(env);
 
-    v = PyLong_FromLong(env->active_agent_count);
-    if (!v) return NULL;
-    if (PyDict_SetItemString(dict, "active_agent_count", v) < 0) { Py_DECREF(v); return NULL; }
-    Py_DECREF(v);
+    const BbxMyGetKeys* K = &g_my_get_keys;
+    if (bbx_dict_set_new(dict, K->active_agent_count, PyLong_FromLong(env->active_agent_count)) < 0) return NULL;
+    if (bbx_dict_set_new(dict, K->num_entities, PyLong_FromLong(env->num_entities)) < 0) return NULL;
 
-    v = PyLong_FromLong(env->num_entities);
-    if (!v) return NULL;
-    if (PyDict_SetItemString(dict, "num_entities", v) < 0) { Py_DECREF(v); return NULL; }
-    Py_DECREF(v);
-
-    /* Map name / string fields */
     if (env->map_name) {
-        PyObject* s = PyUnicode_FromString(env->map_name);
-        if (!s) return NULL;
-        if (PyDict_SetItemString(dict, "map_name", s) < 0) { Py_DECREF(s); return NULL; }
-        Py_DECREF(s);
+        if (bbx_dict_set_new(dict, K->map_name, PyUnicode_FromString(env->map_name)) < 0) return NULL;
     } else {
-        if (PyDict_SetItemString(dict, "map_name", Py_None) < 0) return NULL;
+        if (PyDict_SetItem(dict, K->map_name, Py_None) < 0) return NULL;
     }
 
-    /* Lists (active agent indices) */
     if (env->active_agent_indices && env->active_agent_count > 0) {
-        PyObject* lst = PyList_New(env->active_agent_count);
-        if (!lst) return NULL;
-        for (int i = 0; i < env->active_agent_count; i++) {
-            PyObject* it = PyLong_FromLong(env->active_agent_indices[i]);
-            if (!it) { Py_DECREF(lst); return NULL; }
-            /* PyList_SetItem steals reference */
-            PyList_SetItem(lst, i, it);
-        }
-        if (PyDict_SetItemString(dict, "active_agent_indices", lst) < 0) { Py_DECREF(lst); return NULL; }
-        Py_DECREF(lst);
+        if (bbx_dict_set_new(dict, K->active_agent_indices,
+                             bbx_int_array_to_pylist(env->active_agent_indices, env->active_agent_count)) < 0) return NULL;
     } else {
-        if (PyDict_SetItemString(dict, "active_agent_indices", Py_None) < 0) return NULL;
+        if (PyDict_SetItem(dict, K->active_agent_indices, Py_None) < 0) return NULL;
     }
 
-    /* Optionally expose static agent indices if present */
     if (env->static_agent_indices && env->static_agent_count > 0) {
-        PyObject* lst = PyList_New(env->static_agent_count);
-        if (!lst) return NULL;
-        for (int i = 0; i < env->static_agent_count; i++) {
-            PyObject* it = PyLong_FromLong(env->static_agent_indices[i]);
-            if (!it) { Py_DECREF(lst); return NULL; }
-            PyList_SetItem(lst, i, it);
-        }
-        if (PyDict_SetItemString(dict, "static_car_indices", lst) < 0) { Py_DECREF(lst); return NULL; }
-        Py_DECREF(lst);
+        if (bbx_dict_set_new(dict, K->static_car_indices,
+                             bbx_int_array_to_pylist(env->static_agent_indices, env->static_agent_count)) < 0) return NULL;
     } else {
-        if (PyDict_SetItemString(dict, "static_car_indices", Py_None) < 0) return NULL;
+        if (PyDict_SetItem(dict, K->static_car_indices, Py_None) < 0) return NULL;
     }
 
-    /* Expose entities array as a list of dicts */
     if (env->entities && env->num_entities > 0) {
         PyObject* ent_list = PyList_New(env->num_entities);
         if (!ent_list) return NULL;
-        for (int i = 0; i < env->num_entities; i++) {
-            Entity* e = &env->entities[i];
-            PyObject* ent = PyDict_New();
-            if (!ent) { Py_DECREF(ent_list); return NULL; }
 
-            /* scalar ints */
-            PyObject* tmp = PyLong_FromLong(e->type);
-            if (!tmp) { Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-            PyDict_SetItemString(ent, "type", tmp); Py_DECREF(tmp);
+        BbxMyGetCacheSlot* cache = NULL;
+        if (env->map_asset && env->map_asset->asset_uid != 0 &&
+            env->num_objects == env->map_asset->num_objects &&
+            env->num_entities == env->map_asset->num_entities) {
+            int cache_err = 0;
+            cache = bbx_my_get_cache_lookup_or_admit(env->map_asset, &cache_err);
+            if (cache_err) { Py_DECREF(ent_list); return NULL; }
+        }
 
-            tmp = PyLong_FromLong(e->array_size);
-            if (!tmp) { Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-            PyDict_SetItemString(ent, "array_size", tmp); Py_DECREF(tmp);
-
-            /* trajectory float arrays: traj_x, traj_y, traj_z */
-            if (e->traj_x && e->array_size > 0) {
-                PyObject* lx = PyList_New(e->array_size);
-                if (!lx) { Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                for (int j = 0; j < e->array_size; j++) {
-                    PyObject* fv = PyFloat_FromDouble((double)e->traj_x[j]);
-                    if (!fv) { Py_DECREF(lx); Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                    PyList_SetItem(lx, j, fv); /* steals ref */
-                }
-                PyDict_SetItemString(ent, "traj_x", lx); Py_DECREF(lx);
-            } else {
-                PyDict_SetItemString(ent, "traj_x", Py_None);
-            }
-            if (e->traj_y && e->array_size > 0) {
-                PyObject* ly = PyList_New(e->array_size);
-                if (!ly) { Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                for (int j = 0; j < e->array_size; j++) {
-                    PyObject* fv = PyFloat_FromDouble((double)e->traj_y[j]);
-                    if (!fv) { Py_DECREF(ly); Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                    PyList_SetItem(ly, j, fv);
-                }
-                PyDict_SetItemString(ent, "traj_y", ly); Py_DECREF(ly);
-            } else {
-                PyDict_SetItemString(ent, "traj_y", Py_None);
-            }
-            if (e->traj_z && e->array_size > 0) {
-                PyObject* lz = PyList_New(e->array_size);
-                if (!lz) { Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                for (int j = 0; j < e->array_size; j++) {
-                    PyObject* fv = PyFloat_FromDouble((double)e->traj_z[j]);
-                    if (!fv) { Py_DECREF(lz); Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                    PyList_SetItem(lz, j, fv);
-                }
-                PyDict_SetItemString(ent, "traj_z", lz); Py_DECREF(lz);
-            } else {
-                PyDict_SetItemString(ent, "traj_z", Py_None);
-            }
-
-            /* optional velocity / heading / valid arrays for objects */
-            if (e->traj_vx && e->array_size > 0) {
-                PyObject* lvx = PyList_New(e->array_size);
-                if (!lvx) { Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                for (int j = 0; j < e->array_size; j++) {
-                    PyObject* fv = PyFloat_FromDouble((double)e->traj_vx[j]);
-                    if (!fv) { Py_DECREF(lvx); Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                    PyList_SetItem(lvx, j, fv);
-                }
-                PyDict_SetItemString(ent, "traj_vx", lvx); Py_DECREF(lvx);
-            } else {
-                PyDict_SetItemString(ent, "traj_vx", Py_None);
-            }
-            if (e->traj_vy && e->array_size > 0) {
-                PyObject* lvy = PyList_New(e->array_size);
-                if (!lvy) { Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                for (int j = 0; j < e->array_size; j++) {
-                    PyObject* fv = PyFloat_FromDouble((double)e->traj_vy[j]);
-                    if (!fv) { Py_DECREF(lvy); Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                    PyList_SetItem(lvy, j, fv);
-                }
-                PyDict_SetItemString(ent, "traj_vy", lvy); Py_DECREF(lvy);
-            } else {
-                PyDict_SetItemString(ent, "traj_vy", Py_None);
-            }
-            if (e->traj_vz && e->array_size > 0) {
-                PyObject* lvz = PyList_New(e->array_size);
-                if (!lvz) { Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                for (int j = 0; j < e->array_size; j++) {
-                    PyObject* fv = PyFloat_FromDouble((double)e->traj_vz[j]);
-                    if (!fv) { Py_DECREF(lvz); Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                    PyList_SetItem(lvz, j, fv);
-                }
-                PyDict_SetItemString(ent, "traj_vz", lvz); Py_DECREF(lvz);
-            } else {
-                PyDict_SetItemString(ent, "traj_vz", Py_None);
-            }
-            if (e->traj_heading && e->array_size > 0) {
-                PyObject* lhd = PyList_New(e->array_size);
-                if (!lhd) { Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                for (int j = 0; j < e->array_size; j++) {
-                    PyObject* fv = PyFloat_FromDouble((double)e->traj_heading[j]);
-                    if (!fv) { Py_DECREF(lhd); Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                    PyList_SetItem(lhd, j, fv);
-                }
-                PyDict_SetItemString(ent, "traj_heading", lhd); Py_DECREF(lhd);
-            } else {
-                PyDict_SetItemString(ent, "traj_heading", Py_None);
-            }
-            if (e->traj_valid && e->array_size > 0) {
-                PyObject* lval = PyList_New(e->array_size);
-                if (!lval) { Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                for (int j = 0; j < e->array_size; j++) {
-                    PyObject* iv = PyLong_FromLong(e->traj_valid[j]);
-                    if (!iv) { Py_DECREF(lval); Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
-                    PyList_SetItem(lval, j, iv);
-                }
-                PyDict_SetItemString(ent, "traj_valid", lval); Py_DECREF(lval);
-            } else {
-                PyDict_SetItemString(ent, "traj_valid", Py_None);
-            }
-
-            /* scalar floats */
-            PyObject* pf = PyFloat_FromDouble((double)e->width);
-            PyDict_SetItemString(ent, "width", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->length);
-            PyDict_SetItemString(ent, "length", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->height);
-            PyDict_SetItemString(ent, "height", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->goal_position_x);
-            PyDict_SetItemString(ent, "goal_position_x", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->goal_position_y);
-            PyDict_SetItemString(ent, "goal_position_y", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->goal_position_z);
-            PyDict_SetItemString(ent, "goal_position_z", pf); Py_DECREF(pf);
-
-            /* other scalar int/float fields */
-            tmp = PyLong_FromLong(e->mark_as_expert);
-            PyDict_SetItemString(ent, "mark_as_expert", tmp); Py_DECREF(tmp);
-
-            tmp = PyLong_FromLong(e->collision_state);
-            PyDict_SetItemString(ent, "collision_state", tmp); Py_DECREF(tmp);
-
-            pf = PyFloat_FromDouble((double)e->x); PyDict_SetItemString(ent, "x", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->y); PyDict_SetItemString(ent, "y", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->z); PyDict_SetItemString(ent, "z", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->vx); PyDict_SetItemString(ent, "vx", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->vy); PyDict_SetItemString(ent, "vy", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->vz); PyDict_SetItemString(ent, "vz", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->heading); PyDict_SetItemString(ent, "heading", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->heading_x); PyDict_SetItemString(ent, "heading_x", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->heading_y); PyDict_SetItemString(ent, "heading_y", pf); Py_DECREF(pf);
-
-            tmp = PyLong_FromLong(e->valid); PyDict_SetItemString(ent, "valid", tmp); Py_DECREF(tmp);
-            tmp = PyLong_FromLong(e->collided_before_goal); PyDict_SetItemString(ent, "collided_before_goal", tmp); Py_DECREF(tmp);
-            tmp = PyLong_FromLong(e->current_goal_reached); PyDict_SetItemString(ent, "reached_goal_this_episode", tmp); Py_DECREF(tmp);
-            tmp = PyLong_FromLong(e->active_agent); PyDict_SetItemString(ent, "active_agent", tmp); Py_DECREF(tmp);
-            tmp = PyLong_FromLong(e->removed); PyDict_SetItemString(ent, "removed", tmp); Py_DECREF(tmp);
-            tmp = PyLong_FromLong(e->stopped); PyDict_SetItemString(ent, "stopped", tmp); Py_DECREF(tmp);
-            tmp = PyLong_FromLong(e->movement_mode); PyDict_SetItemString(ent, "movement_mode", tmp); Py_DECREF(tmp);
-
-            /* Collision snapshot fields */
-            tmp = PyLong_FromLong(e->collided_with_index);
-            PyDict_SetItemString(ent, "collided_with_index", tmp); Py_DECREF(tmp);
-            pf = PyFloat_FromDouble((double)e->collision_x);
-            PyDict_SetItemString(ent, "collision_x", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->collision_y);
-            PyDict_SetItemString(ent, "collision_y", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->collision_other_x);
-            PyDict_SetItemString(ent, "collision_other_x", pf); Py_DECREF(pf);
-            pf = PyFloat_FromDouble((double)e->collision_other_y);
-            PyDict_SetItemString(ent, "collision_other_y", pf); Py_DECREF(pf);
-
-            pf = PyFloat_FromDouble((double)e->steering_angle);
-            PyDict_SetItemString(ent, "steering_angle", pf); Py_DECREF(pf);
-
-            /* IDM route polyline */
-            if (e->route_x && e->route_y && e->route_size > 0) {
-                PyObject* rx = PyList_New(e->route_size);
-                PyObject* ry = PyList_New(e->route_size);
-                if (rx && ry) {
-                    for (int j = 0; j < e->route_size; j++) {
-                        PyList_SetItem(rx, j, PyFloat_FromDouble((double)e->route_x[j]));
-                        PyList_SetItem(ry, j, PyFloat_FromDouble((double)e->route_y[j]));
-                    }
-                    PyDict_SetItemString(ent, "route_x", rx); Py_DECREF(rx);
-                    PyDict_SetItemString(ent, "route_y", ry); Py_DECREF(ry);
+        if (cache) {
+            int n_obj = env->num_objects;
+            for (int i = 0; i < n_obj; i++) {
+                const Entity* e = &env->entities[i];
+                const Entity* te = &env->map_asset->template_entities[i];
+                PyObject** tr = cache->obj_trajs + (size_t)i * 8;
+                PyObject* ent = PyDict_Copy(g_my_get_entity_base);
+                if (!ent) { Py_DECREF(ent_list); return NULL; }
+                int same_sz = (e->array_size == te->array_size);
+                int ok = 1;
+                if (e->type != 0) ok = ok && (bbx_dict_set_new(ent, K->type, PyLong_FromLong(e->type)) == 0);
+                if (e->array_size != 0) ok = ok && (bbx_dict_set_new(ent, K->array_size, PyLong_FromLong(e->array_size)) == 0);
+                if (same_sz && !e->owns_traj_xy && e->traj_x == te->traj_x && e->traj_y == te->traj_y) {
+                    if (tr[0] != Py_None) ok = ok && (bbx_dict_set_new(ent, K->traj_x, PyList_GetSlice(tr[0], 0, PyList_GET_SIZE(tr[0]))) == 0);
+                    if (tr[1] != Py_None) ok = ok && (bbx_dict_set_new(ent, K->traj_y, PyList_GetSlice(tr[1], 0, PyList_GET_SIZE(tr[1]))) == 0);
                 } else {
-                    Py_XDECREF(rx); Py_XDECREF(ry);
-                    PyDict_SetItemString(ent, "route_x", Py_None);
-                    PyDict_SetItemString(ent, "route_y", Py_None);
+                    if (e->traj_x && e->array_size > 0) ok = ok && (bbx_dict_set_new(ent, K->traj_x, bbx_float_array_to_pylist(e->traj_x, e->array_size)) == 0);
+                    if (e->traj_y && e->array_size > 0) ok = ok && (bbx_dict_set_new(ent, K->traj_y, bbx_float_array_to_pylist(e->traj_y, e->array_size)) == 0);
                 }
-            } else {
-                PyDict_SetItemString(ent, "route_x", Py_None);
-                PyDict_SetItemString(ent, "route_y", Py_None);
+                if (same_sz && e->traj_z == te->traj_z) {
+                    if (tr[2] != Py_None) ok = ok && (bbx_dict_set_new(ent, K->traj_z, PyList_GetSlice(tr[2], 0, PyList_GET_SIZE(tr[2]))) == 0);
+                } else if (e->traj_z && e->array_size > 0) {
+                    ok = ok && (bbx_dict_set_new(ent, K->traj_z, bbx_float_array_to_pylist(e->traj_z, e->array_size)) == 0);
+                }
+                if (same_sz && e->traj_vx == te->traj_vx) {
+                    if (tr[3] != Py_None) ok = ok && (bbx_dict_set_new(ent, K->traj_vx, PyList_GetSlice(tr[3], 0, PyList_GET_SIZE(tr[3]))) == 0);
+                } else if (e->traj_vx && e->array_size > 0) {
+                    ok = ok && (bbx_dict_set_new(ent, K->traj_vx, bbx_float_array_to_pylist(e->traj_vx, e->array_size)) == 0);
+                }
+                if (same_sz && e->traj_vy == te->traj_vy) {
+                    if (tr[4] != Py_None) ok = ok && (bbx_dict_set_new(ent, K->traj_vy, PyList_GetSlice(tr[4], 0, PyList_GET_SIZE(tr[4]))) == 0);
+                } else if (e->traj_vy && e->array_size > 0) {
+                    ok = ok && (bbx_dict_set_new(ent, K->traj_vy, bbx_float_array_to_pylist(e->traj_vy, e->array_size)) == 0);
+                }
+                if (same_sz && e->traj_vz == te->traj_vz) {
+                    if (tr[5] != Py_None) ok = ok && (bbx_dict_set_new(ent, K->traj_vz, PyList_GetSlice(tr[5], 0, PyList_GET_SIZE(tr[5]))) == 0);
+                } else if (e->traj_vz && e->array_size > 0) {
+                    ok = ok && (bbx_dict_set_new(ent, K->traj_vz, bbx_float_array_to_pylist(e->traj_vz, e->array_size)) == 0);
+                }
+                if (same_sz && e->traj_heading == te->traj_heading) {
+                    if (tr[6] != Py_None) ok = ok && (bbx_dict_set_new(ent, K->traj_heading, PyList_GetSlice(tr[6], 0, PyList_GET_SIZE(tr[6]))) == 0);
+                } else if (e->traj_heading && e->array_size > 0) {
+                    ok = ok && (bbx_dict_set_new(ent, K->traj_heading, bbx_float_array_to_pylist(e->traj_heading, e->array_size)) == 0);
+                }
+                if (same_sz && e->traj_valid == te->traj_valid) {
+                    if (tr[7] != Py_None) ok = ok && (bbx_dict_set_new(ent, K->traj_valid, PyList_GetSlice(tr[7], 0, PyList_GET_SIZE(tr[7]))) == 0);
+                } else if (e->traj_valid && e->array_size > 0) {
+                    ok = ok && (bbx_dict_set_new(ent, K->traj_valid, bbx_int_array_to_pylist(e->traj_valid, e->array_size)) == 0);
+                }
+                if (!bbx_is_pos_zero(e->width)) ok = ok && (bbx_dict_set_new(ent, K->width, PyFloat_FromDouble((double)e->width)) == 0);
+                if (!bbx_is_pos_zero(e->length)) ok = ok && (bbx_dict_set_new(ent, K->length, PyFloat_FromDouble((double)e->length)) == 0);
+                if (!bbx_is_pos_zero(e->height)) ok = ok && (bbx_dict_set_new(ent, K->height, PyFloat_FromDouble((double)e->height)) == 0);
+                if (!bbx_is_pos_zero(e->goal_position_x)) ok = ok && (bbx_dict_set_new(ent, K->goal_position_x, PyFloat_FromDouble((double)e->goal_position_x)) == 0);
+                if (!bbx_is_pos_zero(e->goal_position_y)) ok = ok && (bbx_dict_set_new(ent, K->goal_position_y, PyFloat_FromDouble((double)e->goal_position_y)) == 0);
+                if (!bbx_is_pos_zero(e->goal_position_z)) ok = ok && (bbx_dict_set_new(ent, K->goal_position_z, PyFloat_FromDouble((double)e->goal_position_z)) == 0);
+                if (e->mark_as_expert != 0) ok = ok && (bbx_dict_set_new(ent, K->mark_as_expert, PyLong_FromLong(e->mark_as_expert)) == 0);
+                if (e->collision_state != 0) ok = ok && (bbx_dict_set_new(ent, K->collision_state, PyLong_FromLong(e->collision_state)) == 0);
+                if (!bbx_is_pos_zero(e->x)) ok = ok && (bbx_dict_set_new(ent, K->x, PyFloat_FromDouble((double)e->x)) == 0);
+                if (!bbx_is_pos_zero(e->y)) ok = ok && (bbx_dict_set_new(ent, K->y, PyFloat_FromDouble((double)e->y)) == 0);
+                if (!bbx_is_pos_zero(e->z)) ok = ok && (bbx_dict_set_new(ent, K->z, PyFloat_FromDouble((double)e->z)) == 0);
+                if (!bbx_is_pos_zero(e->vx)) ok = ok && (bbx_dict_set_new(ent, K->vx, PyFloat_FromDouble((double)e->vx)) == 0);
+                if (!bbx_is_pos_zero(e->vy)) ok = ok && (bbx_dict_set_new(ent, K->vy, PyFloat_FromDouble((double)e->vy)) == 0);
+                if (!bbx_is_pos_zero(e->vz)) ok = ok && (bbx_dict_set_new(ent, K->vz, PyFloat_FromDouble((double)e->vz)) == 0);
+                if (!bbx_is_pos_zero(e->heading)) ok = ok && (bbx_dict_set_new(ent, K->heading, PyFloat_FromDouble((double)e->heading)) == 0);
+                if (!bbx_is_pos_zero(e->heading_x)) ok = ok && (bbx_dict_set_new(ent, K->heading_x, PyFloat_FromDouble((double)e->heading_x)) == 0);
+                if (!bbx_is_pos_zero(e->heading_y)) ok = ok && (bbx_dict_set_new(ent, K->heading_y, PyFloat_FromDouble((double)e->heading_y)) == 0);
+                if (e->valid != 0) ok = ok && (bbx_dict_set_new(ent, K->valid, PyLong_FromLong(e->valid)) == 0);
+                if (e->collided_before_goal != 0) ok = ok && (bbx_dict_set_new(ent, K->collided_before_goal, PyLong_FromLong(e->collided_before_goal)) == 0);
+                if (e->current_goal_reached != 0) ok = ok && (bbx_dict_set_new(ent, K->reached_goal_this_episode, PyLong_FromLong(e->current_goal_reached)) == 0);
+                if (e->active_agent != 0) ok = ok && (bbx_dict_set_new(ent, K->active_agent, PyLong_FromLong(e->active_agent)) == 0);
+                if (e->removed != 0) ok = ok && (bbx_dict_set_new(ent, K->removed, PyLong_FromLong(e->removed)) == 0);
+                if (e->stopped != 0) ok = ok && (bbx_dict_set_new(ent, K->stopped, PyLong_FromLong(e->stopped)) == 0);
+                if (e->movement_mode != 0) ok = ok && (bbx_dict_set_new(ent, K->movement_mode, PyLong_FromLong(e->movement_mode)) == 0);
+                if (e->collided_with_index != 0) ok = ok && (bbx_dict_set_new(ent, K->collided_with_index, PyLong_FromLong(e->collided_with_index)) == 0);
+                if (!bbx_is_pos_zero(e->collision_x)) ok = ok && (bbx_dict_set_new(ent, K->collision_x, PyFloat_FromDouble((double)e->collision_x)) == 0);
+                if (!bbx_is_pos_zero(e->collision_y)) ok = ok && (bbx_dict_set_new(ent, K->collision_y, PyFloat_FromDouble((double)e->collision_y)) == 0);
+                if (!bbx_is_pos_zero(e->collision_other_x)) ok = ok && (bbx_dict_set_new(ent, K->collision_other_x, PyFloat_FromDouble((double)e->collision_other_x)) == 0);
+                if (!bbx_is_pos_zero(e->collision_other_y)) ok = ok && (bbx_dict_set_new(ent, K->collision_other_y, PyFloat_FromDouble((double)e->collision_other_y)) == 0);
+                if (!bbx_is_pos_zero(e->steering_angle)) ok = ok && (bbx_dict_set_new(ent, K->steering_angle, PyFloat_FromDouble((double)e->steering_angle)) == 0);
+                if (e->route_x && e->route_y && e->route_size > 0) {
+                    ok = ok && (bbx_dict_set_new(ent, K->route_x, bbx_float_array_to_pylist(e->route_x, e->route_size)) == 0);
+                    ok = ok && (bbx_dict_set_new(ent, K->route_y, bbx_float_array_to_pylist(e->route_y, e->route_size)) == 0);
+                }
+                if (!ok) { Py_DECREF(ent); Py_DECREF(ent_list); return NULL; }
+                PyList_SET_ITEM(ent_list, i, ent);
             }
-
-            /* Steal reference into list */
-            PyList_SetItem(ent_list, i, ent);
+            for (int r = 0; r < cache->num_roads; r++) {
+                PyObject* tmpl_rd = cache->road_dicts[r];
+                PyObject* ent = PyDict_Copy(tmpl_rd);
+                if (!ent) { Py_DECREF(ent_list); return NULL; }
+                PyObject* tx = PyDict_GetItem(tmpl_rd, K->traj_x);
+                PyObject* ty = PyDict_GetItem(tmpl_rd, K->traj_y);
+                PyObject* tz = PyDict_GetItem(tmpl_rd, K->traj_z);
+                if (tx && tx != Py_None && bbx_dict_set_new(ent, K->traj_x, PyList_GetSlice(tx, 0, PyList_GET_SIZE(tx))) < 0) {
+                    Py_DECREF(ent); Py_DECREF(ent_list); return NULL;
+                }
+                if (ty && ty != Py_None && bbx_dict_set_new(ent, K->traj_y, PyList_GetSlice(ty, 0, PyList_GET_SIZE(ty))) < 0) {
+                    Py_DECREF(ent); Py_DECREF(ent_list); return NULL;
+                }
+                if (tz && tz != Py_None && bbx_dict_set_new(ent, K->traj_z, PyList_GetSlice(tz, 0, PyList_GET_SIZE(tz))) < 0) {
+                    Py_DECREF(ent); Py_DECREF(ent_list); return NULL;
+                }
+                PyList_SET_ITEM(ent_list, n_obj + r, ent);
+            }
+        } else {
+            int n_obj = (env->num_objects >= 0 && env->num_objects <= env->num_entities)
+                ? env->num_objects : env->num_entities;
+            for (int i = 0; i < n_obj; i++) {
+                PyObject* ent = bbx_build_entity_dict_uncached(&env->entities[i]);
+                if (!ent) { Py_DECREF(ent_list); return NULL; }
+                PyList_SET_ITEM(ent_list, i, ent);
+            }
+            for (int i = n_obj; i < env->num_entities; i++) {
+                const Entity* e = &env->entities[i];
+                PyObject* ent = (e->type >= 4 && !e->traj_vx && !e->route_x)
+                    ? bbx_build_road_entity_dict_uncached(e)
+                    : bbx_build_entity_dict_uncached(e);
+                if (!ent) { Py_DECREF(ent_list); return NULL; }
+                PyList_SET_ITEM(ent_list, i, ent);
+            }
         }
-        if (PyDict_SetItemString(dict, "entities", ent_list) < 0) { Py_DECREF(ent_list); return NULL; }
-        Py_DECREF(ent_list);
+        if (bbx_dict_set_new(dict, K->entities, ent_list) < 0) return NULL;
     } else {
-        if (PyDict_SetItemString(dict, "entities", Py_None) < 0) return NULL;
+        if (PyDict_SetItem(dict, K->entities, Py_None) < 0) return NULL;
     }
 
-    /* Grid information */
     map_asset_ensure_grid(env);
-    v = PyLong_FromLong(env->grid_map->grid_cols);
-    if (!v) return NULL;
-    if (PyDict_SetItemString(dict, "grid_cols", v) < 0) { Py_DECREF(v); return NULL; }
-    Py_DECREF(v);
+    if (bbx_dict_set_new(dict, K->grid_cols, PyLong_FromLong(env->grid_map->grid_cols)) < 0) return NULL;
+    if (bbx_dict_set_new(dict, K->grid_rows, PyLong_FromLong(env->grid_map->grid_rows)) < 0) return NULL;
 
-    v = PyLong_FromLong(env->grid_map->grid_rows);
-    if (!v) return NULL;
-    if (PyDict_SetItemString(dict, "grid_rows", v) < 0) { Py_DECREF(v); return NULL; }
-    Py_DECREF(v);
-
-    /* Map corners (bounding box) */
     if (env->map_corners) {
-        PyObject* corners_list = PyList_New(4);
-        if (!corners_list) return NULL;
-        for (int i = 0; i < 4; i++) {
-            PyObject* corner = PyFloat_FromDouble((double)env->map_corners[i]);
-            if (!corner) { Py_DECREF(corners_list); return NULL; }
-            PyList_SetItem(corners_list, i, corner);
-        }
-        if (PyDict_SetItemString(dict, "map_corners", corners_list) < 0) { Py_DECREF(corners_list); return NULL; }
-        Py_DECREF(corners_list);
+        if (bbx_dict_set_new(dict, K->map_corners, bbx_float_array_to_pylist(env->map_corners, 4)) < 0) return NULL;
     } else {
-        if (PyDict_SetItemString(dict, "map_corners", Py_None) < 0) return NULL;
+        if (PyDict_SetItem(dict, K->map_corners, Py_None) < 0) return NULL;
     }
 
-    /* Grid cells data - SKIPPED (not needed for visualization) */
-    if (PyDict_SetItemString(dict, "grid_cells", Py_None) < 0) return NULL;
-
-    /* Agent observations - SKIPPED (not needed for visualization) */
-    if (PyDict_SetItemString(dict, "agent_observations", Py_None) < 0) return NULL;
-
+    if (PyDict_SetItem(dict, K->grid_cells, Py_None) < 0) return NULL;
+    if (PyDict_SetItem(dict, K->agent_observations, Py_None) < 0) return NULL;
     return dict;
 }
 
@@ -525,23 +832,25 @@ typedef struct BbxSharedScanCtx {
     int opt_idm_rand;
     float opt_idm_def_vel;
     int return_assets;
+    const int *explicit_map_ids;
     MapAsset **slot_assets;
     int *slot_counts;
     int *slot_loaded;
 } BbxSharedScanCtx;
 
-static void bbx_shared_scan_cb(int map_id, void *ctx_v) {
+static void bbx_shared_scan_cb(int slot_idx, void *ctx_v) {
     BbxSharedScanCtx *ctx = (BbxSharedScanCtx *)ctx_v;
+    int map_id = ctx->explicit_map_ids ? ctx->explicit_map_ids[slot_idx] : slot_idx;
     char map_file[4096];
     snprintf(map_file, sizeof(map_file), "%s/%s/map_%06d.bin", ctx->data_root, ctx->split, map_id);
     MapAsset *asset = map_asset_get_or_load(map_file);
     if (!asset) {
-        ctx->slot_loaded[map_id] = 0;
-        ctx->slot_counts[map_id] = 0;
-        ctx->slot_assets[map_id] = NULL;
+        ctx->slot_loaded[slot_idx] = 0;
+        ctx->slot_counts[slot_idx] = 0;
+        ctx->slot_assets[slot_idx] = NULL;
         return;
     }
-    ctx->slot_loaded[map_id] = 1;
+    ctx->slot_loaded[slot_idx] = 1;
     Drive env;
     memset(&env, 0, sizeof(Drive));
     env.init_mode = ctx->init_mode;
@@ -566,9 +875,9 @@ static void bbx_shared_scan_cb(int map_id, void *ctx_v) {
     Entity *tmp_ents = (Entity *)malloc((size_t)(n_obj > 0 ? n_obj : 1) * sizeof(Entity));
     if (!tmp_ents) {
         map_asset_release(asset);
-        ctx->slot_loaded[map_id] = 0;
-        ctx->slot_counts[map_id] = 0;
-        ctx->slot_assets[map_id] = NULL;
+        ctx->slot_loaded[slot_idx] = 0;
+        ctx->slot_counts[slot_idx] = 0;
+        ctx->slot_assets[slot_idx] = NULL;
         return;
     }
     if (n_obj > 0) {
@@ -582,16 +891,16 @@ static void bbx_shared_scan_cb(int map_id, void *ctx_v) {
     free(env.static_agent_indices);
     free(env.expert_static_agent_indices);
     if (cnt > 0) {
-        ctx->slot_counts[map_id] = cnt;
+        ctx->slot_counts[slot_idx] = cnt;
         if (ctx->return_assets) {
-            ctx->slot_assets[map_id] = asset;
+            ctx->slot_assets[slot_idx] = asset;
         } else {
             map_asset_release(asset);
-            ctx->slot_assets[map_id] = NULL;
+            ctx->slot_assets[slot_idx] = NULL;
         }
     } else {
-        ctx->slot_counts[map_id] = 0;
-        ctx->slot_assets[map_id] = NULL;
+        ctx->slot_counts[slot_idx] = 0;
+        ctx->slot_assets[slot_idx] = NULL;
         map_asset_release(asset);
     }
 }
@@ -627,6 +936,9 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
         return NULL;
     }
     int num_workers = 1;
+    int return_slot_map = 0;
+    int *explicit_map_ids = NULL;
+    int num_explicit_maps = 0;
     if (kwargs) {
         PyObject *nw_obj = PyDict_GetItemString(kwargs, "num_workers");
         if (nw_obj && nw_obj != Py_None) {
@@ -637,26 +949,67 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
                 num_workers = (nw_l > 128) ? 128 : (int)nw_l;
             }
         }
+        PyObject *rsm_obj = PyDict_GetItemString(kwargs, "return_slot_map");
+        if (rsm_obj && PyObject_IsTrue(rsm_obj) == 1) {
+            return_slot_map = 1;
+        }
+        PyObject *mids_obj = PyDict_GetItemString(kwargs, "map_ids");
+        if (mids_obj && mids_obj != Py_None) {
+            PyObject *mseq = PySequence_Fast(mids_obj, "map_ids must be a sequence of integers");
+            if (!mseq) {
+                free(split);
+                free(data_root);
+                return NULL;
+            }
+            Py_ssize_t mlen = PySequence_Fast_GET_SIZE(mseq);
+            num_explicit_maps = (int)mlen;
+            if (num_explicit_maps > 0) {
+                explicit_map_ids = (int *)malloc((size_t)num_explicit_maps * sizeof(int));
+                if (!explicit_map_ids) {
+                    Py_DECREF(mseq);
+                    free(split);
+                    free(data_root);
+                    return PyErr_NoMemory();
+                }
+                PyObject **mitems = PySequence_Fast_ITEMS(mseq);
+                for (int i = 0; i < num_explicit_maps; i++) {
+                    long mid_v = PyLong_AsLong(mitems[i]);
+                    if (PyErr_Occurred() || mid_v < 0 || mid_v > INT_MAX) {
+                        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "map_ids must contain non-negative integers");
+                        free(explicit_map_ids);
+                        Py_DECREF(mseq);
+                        free(split);
+                        free(data_root);
+                        return NULL;
+                    }
+                    explicit_map_ids[i] = (int)mid_v;
+                }
+            }
+            Py_DECREF(mseq);
+        }
     }
-    if (specific_map_id < 0 && !use_all_maps) {
+    if (explicit_map_ids == NULL && specific_map_id < 0 && !use_all_maps) {
         clock_gettime(CLOCK_REALTIME, &ts);
         srand(ts.tv_nsec);
     }
     int total_agent_count = 0;
     int env_count = 0;
-    int max_envs = (specific_map_id >= 0) ? 1 : (use_all_maps ? num_maps : num_agents);
+    int max_envs = (explicit_map_ids != NULL) ? num_explicit_maps : ((specific_map_id >= 0) ? 1 : (use_all_maps ? num_maps : num_agents));
     int map_idx = 0;
     int maps_checked = 0;
     PyObject* agent_offsets = PyList_New(max_envs+1);
     PyObject* map_ids = PyList_New(max_envs);
+    PyObject* loaded_slots = return_slot_map ? PyList_New(0) : NULL;
     MapAsset** retained_assets = NULL;
     if (return_assets && max_envs > 0) {
         retained_assets = (MapAsset**)calloc((size_t)max_envs, sizeof(MapAsset*));
         if (!retained_assets) {
+            free(explicit_map_ids);
             free(split);
             free(data_root);
             Py_DECREF(agent_offsets);
             Py_DECREF(map_ids);
+            Py_XDECREF(loaded_slots);
             PyErr_NoMemory();
             return NULL;
         }
@@ -688,11 +1041,13 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
         }
     }
 
-    // Fast parallel deterministic map scan for use_all_maps=True (no rand(), exact 0..num_maps-1 ordering)
-    if (specific_map_id < 0 && use_all_maps && num_maps >= 4 && num_workers > 1) {
-        MapAsset **slot_assets = (MapAsset **)calloc((size_t)num_maps, sizeof(MapAsset *));
-        int *slot_counts = (int *)calloc((size_t)num_maps, sizeof(int));
-        int *slot_loaded = (int *)calloc((size_t)num_maps, sizeof(int));
+    // Fast parallel deterministic map scan for explicit map_ids OR use_all_maps=True
+    if ((explicit_map_ids != NULL && num_explicit_maps > 0) ||
+        (specific_map_id < 0 && use_all_maps && num_maps >= 4 && num_workers > 1)) {
+        int n_scan = (explicit_map_ids != NULL) ? num_explicit_maps : num_maps;
+        MapAsset **slot_assets = (MapAsset **)calloc((size_t)n_scan, sizeof(MapAsset *));
+        int *slot_counts = (int *)calloc((size_t)n_scan, sizeof(int));
+        int *slot_loaded = (int *)calloc((size_t)n_scan, sizeof(int));
         if (slot_assets && slot_counts && slot_loaded) {
             BbxSharedScanCtx sctx;
             sctx.data_root = data_root;
@@ -715,28 +1070,39 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
             sctx.opt_idm_rand = opt_idm_rand;
             sctx.opt_idm_def_vel = opt_idm_def_vel;
             sctx.return_assets = return_assets;
+            sctx.explicit_map_ids = explicit_map_ids;
             sctx.slot_assets = slot_assets;
             sctx.slot_counts = slot_counts;
             sctx.slot_loaded = slot_loaded;
             Py_BEGIN_ALLOW_THREADS
-            bbx_drive_parallel_for(num_maps, num_workers, bbx_shared_scan_cb, &sctx);
+            if (num_workers > 1 && n_scan >= 2) {
+                bbx_drive_parallel_for(n_scan, num_workers, bbx_shared_scan_cb, &sctx);
+            } else {
+                for (int s = 0; s < n_scan; s++) bbx_shared_scan_cb(s, &sctx);
+            }
             Py_END_ALLOW_THREADS
-            for (int m = 0; m < num_maps; m++) {
-                if (!slot_loaded[m] || slot_counts[m] <= 0) continue;
-                PyObject *map_id_obj = PyLong_FromLong(m);
+            for (int s = 0; s < n_scan; s++) {
+                if (!slot_loaded[s] || slot_counts[s] <= 0) continue;
+                int actual_mid = explicit_map_ids ? explicit_map_ids[s] : s;
+                PyObject *map_id_obj = PyLong_FromLong(actual_mid);
                 PyList_SetItem(map_ids, env_count, map_id_obj);
                 PyObject *offset = PyLong_FromLong(total_agent_count);
                 PyList_SetItem(agent_offsets, env_count, offset);
-                total_agent_count += slot_counts[m];
+                total_agent_count += slot_counts[s];
                 if (retained_assets) {
-                    retained_assets[env_count] = slot_assets[m];
+                    retained_assets[env_count] = slot_assets[s];
+                }
+                if (loaded_slots) {
+                    PyObject *si = PyLong_FromLong(s);
+                    PyList_Append(loaded_slots, si);
+                    Py_DECREF(si);
                 }
                 env_count++;
             }
             free(slot_assets);
             free(slot_counts);
             free(slot_loaded);
-            map_idx = num_maps;  // Skip serial loop below
+            map_idx = max_envs;  // Skip serial loop below
         } else {
             free(slot_assets);
             free(slot_counts);
@@ -745,8 +1111,9 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
     }
 
     // getting env count
-    while ((specific_map_id >= 0 && env_count == 0) ||
-           (specific_map_id < 0 && (use_all_maps ? map_idx < max_envs : total_agent_count < num_agents && env_count < max_envs))) {
+    while (explicit_map_ids == NULL &&
+           ((specific_map_id >= 0 && env_count == 0) ||
+            (specific_map_id < 0 && (use_all_maps ? map_idx < max_envs : total_agent_count < num_agents && env_count < max_envs)))) {
         char map_file[4096];
         int map_id = (specific_map_id >= 0) ? specific_map_id : (use_all_maps ? map_idx++ : rand() % num_maps);
         Drive* env = calloc(1, sizeof(Drive));
@@ -847,9 +1214,11 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
         free(env->expert_static_agent_indices);
         free(env);
     }
+    int had_explicit_maps = (explicit_map_ids != NULL);
+    free(explicit_map_ids);
     free(split);
     free(data_root);
-    if (!use_all_maps && total_agent_count >= num_agents) {
+    if (!had_explicit_maps && !use_all_maps && total_agent_count >= num_agents) {
         total_agent_count = num_agents;
     }
     PyObject *final_total_agent_count = PyLong_FromLong(total_agent_count);
@@ -870,6 +1239,7 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
             Py_DECREF(resized_agent_offsets);
             Py_DECREF(resized_map_ids);
             Py_DECREF(final_env_count);
+            Py_XDECREF(loaded_slots);
             PyErr_NoMemory();
             return NULL;
         }
@@ -885,15 +1255,18 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
             Py_DECREF(resized_agent_offsets);
             Py_DECREF(resized_map_ids);
             Py_DECREF(final_env_count);
+            Py_XDECREF(loaded_slots);
             return NULL;
         }
-        PyObject *tuple = PyTuple_New(4);
+        PyObject *tuple = PyTuple_New(loaded_slots ? 5 : 4);
         PyTuple_SetItem(tuple, 0, resized_agent_offsets);
         PyTuple_SetItem(tuple, 1, resized_map_ids);
         PyTuple_SetItem(tuple, 2, final_env_count);
         PyTuple_SetItem(tuple, 3, cap);
+        if (loaded_slots) PyTuple_SetItem(tuple, 4, loaded_slots);
         return tuple;
     }
+    Py_XDECREF(loaded_slots);
     PyObject *tuple = PyTuple_New(3);
     PyTuple_SetItem(tuple, 0, resized_agent_offsets);
     PyTuple_SetItem(tuple, 1, resized_map_ids);
@@ -1284,34 +1657,55 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
     PyObject *seed_o = PyTuple_GetItem(args, 10);
     PyObject *nw_o = PyTuple_GetItem(args, 11);
 
-    if (!PyArray_Check(obs_o) || !PyArray_Check(act_o) || !PyArray_Check(rew_o) ||
+    int init_skip_obs = 0;
+    int init_skip_metrics = 0;
+    int init_obs_ego_only = -1;
+    if (kwargs) {
+        PyObject *v = PyDict_GetItemString(kwargs, "skip_observations");
+        if (v && v != Py_None) init_skip_obs = (int)PyLong_AsLong(v) ? 1 : 0;
+        v = PyDict_GetItemString(kwargs, "skip_metrics");
+        if (v && v != Py_None) {
+            long sm = PyLong_AsLong(v);
+            init_skip_metrics = (sm == 2) ? 2 : (sm ? 1 : 0);
+        }
+        v = PyDict_GetItemString(kwargs, "obs_ego_only_idx");
+        if (v && v != Py_None) init_obs_ego_only = (int)PyLong_AsLong(v);
+        if (PyErr_Occurred()) return NULL;
+    }
+
+    int obs_is_none = (obs_o == Py_None);
+    if (obs_is_none && !init_skip_obs) {
+        PyErr_SetString(PyExc_TypeError, "observations may be None only when skip_observations=1");
+        return NULL;
+    }
+    if ((!obs_is_none && !PyArray_Check(obs_o)) || !PyArray_Check(act_o) || !PyArray_Check(rew_o) ||
         !PyArray_Check(term_o) || !PyArray_Check(trunc_o)) {
         PyErr_SetString(PyExc_TypeError, "obs/act/rew/term/trunc must be NumPy arrays");
         return NULL;
     }
-    PyArrayObject *obs_arr = (PyArrayObject *)obs_o;
+    PyArrayObject *obs_arr = obs_is_none ? NULL : (PyArrayObject *)obs_o;
     PyArrayObject *act_arr = (PyArrayObject *)act_o;
     PyArrayObject *rew_arr = (PyArrayObject *)rew_o;
     PyArrayObject *term_arr = (PyArrayObject *)term_o;
     PyArrayObject *trunc_arr = (PyArrayObject *)trunc_o;
-    if (!PyArray_ISCONTIGUOUS(obs_arr) || !PyArray_ISCONTIGUOUS(act_arr) ||
+    if ((obs_arr && !PyArray_ISCONTIGUOUS(obs_arr)) || !PyArray_ISCONTIGUOUS(act_arr) ||
         !PyArray_ISCONTIGUOUS(rew_arr) || !PyArray_ISCONTIGUOUS(term_arr) ||
         !PyArray_ISCONTIGUOUS(trunc_arr)) {
         PyErr_SetString(PyExc_ValueError, "obs/act/rew/term/trunc must be C-contiguous");
         return NULL;
     }
-    if (!PyArray_ISWRITEABLE(obs_arr) || !PyArray_ISWRITEABLE(act_arr) ||
+    if ((obs_arr && !PyArray_ISWRITEABLE(obs_arr)) || !PyArray_ISWRITEABLE(act_arr) ||
         !PyArray_ISWRITEABLE(rew_arr) || !PyArray_ISWRITEABLE(term_arr) ||
         !PyArray_ISWRITEABLE(trunc_arr)) {
         PyErr_SetString(PyExc_ValueError, "obs/act/rew/term/trunc must be writeable");
         return NULL;
     }
-    if (PyArray_NDIM(obs_arr) < 1 || PyArray_NDIM(act_arr) < 1 ||
+    if ((obs_arr && PyArray_NDIM(obs_arr) < 1) || PyArray_NDIM(act_arr) < 1 ||
         PyArray_NDIM(rew_arr) != 1 || PyArray_NDIM(term_arr) != 1 || PyArray_NDIM(trunc_arr) != 1) {
         PyErr_SetString(PyExc_ValueError, "Invalid array ndim for vec_init_from_assets");
         return NULL;
     }
-    if (PyArray_TYPE(obs_arr) != NPY_FLOAT32) {
+    if (obs_arr && PyArray_TYPE(obs_arr) != NPY_FLOAT32) {
         PyErr_SetString(PyExc_ValueError, "observations must have dtype float32");
         return NULL;
     }
@@ -1409,7 +1803,7 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
         return PyErr_NoMemory();
     }
 
-    npy_intp obs_stride0 = PyArray_STRIDE(obs_arr, 0);
+    npy_intp obs_stride0 = obs_arr ? PyArray_STRIDE(obs_arr, 0) : 0;
     npy_intp act_stride0 = PyArray_STRIDE(act_arr, 0);
     npy_intp rew_stride0 = PyArray_STRIDE(rew_arr, 0);
     npy_intp term_stride0 = PyArray_STRIDE(term_arr, 0);
@@ -1417,12 +1811,34 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
     npy_intp rc_stride0 = rc_arr ? PyArray_STRIDE(rc_arr, 0) : 0;
     npy_intp rc_raw_stride0 = rc_raw_arr ? PyArray_STRIDE(rc_raw_arr, 0) : 0;
     npy_intp max_rows = PyArray_DIM(rew_arr, 0);
-    if (PyArray_DIM(obs_arr, 0) < max_rows) max_rows = PyArray_DIM(obs_arr, 0);
+    if (obs_arr && PyArray_DIM(obs_arr, 0) < max_rows) max_rows = PyArray_DIM(obs_arr, 0);
     if (PyArray_DIM(act_arr, 0) < max_rows) max_rows = PyArray_DIM(act_arr, 0);
     if (PyArray_DIM(term_arr, 0) < max_rows) max_rows = PyArray_DIM(term_arr, 0);
     if (PyArray_DIM(trunc_arr, 0) < max_rows) max_rows = PyArray_DIM(trunc_arr, 0);
     if (rc_arr && PyArray_DIM(rc_arr, 0) < max_rows) max_rows = PyArray_DIM(rc_arr, 0);
     if (rc_raw_arr && PyArray_DIM(rc_raw_arr, 0) < max_rows) max_rows = PyArray_DIM(rc_raw_arr, 0);
+
+    PyObject *ego_ent_seq = NULL;
+    PyObject **ego_ent_items = NULL;
+    if (kwargs) {
+        PyObject *ee_o = PyDict_GetItemString(kwargs, "ego_entity_indices");
+        if (ee_o && ee_o != Py_None) {
+            ego_ent_seq = PySequence_Fast(ee_o, "ego_entity_indices must be a sequence");
+            if (!ego_ent_seq) {
+                free(vec->envs); free(vec); free(tmpl.ini_file); free(split); free(data_root);
+                Py_DECREF(offsets_seq); Py_DECREF(map_ids_seq);
+                return NULL;
+            }
+            if (PySequence_Fast_GET_SIZE(ego_ent_seq) != num_envs) {
+                Py_DECREF(ego_ent_seq);
+                free(vec->envs); free(vec); free(tmpl.ini_file); free(split); free(data_root);
+                Py_DECREF(offsets_seq); Py_DECREF(map_ids_seq);
+                PyErr_SetString(PyExc_ValueError, "len(ego_entity_indices) must equal num_envs");
+                return NULL;
+            }
+            ego_ent_items = PySequence_Fast_ITEMS(ego_ent_seq);
+        }
+    }
 
     PyObject **off_items = PySequence_Fast_ITEMS(offsets_seq);
     PyObject **mid_items = PySequence_Fast_ITEMS(map_ids_seq);
@@ -1432,6 +1848,7 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
         long cur = PyLong_AsLong(off_items[i]);
         long nxt = PyLong_AsLong(off_items[i + 1]);
         long mid = PyLong_AsLong(mid_items[i]);
+        long e_ent = ego_ent_items ? PyLong_AsLong(ego_ent_items[i]) : tmpl.ego_entity_idx;
         if (PyErr_Occurred() || cur < 0 || nxt < cur || nxt > max_rows) {
             if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "agent_offsets out of bounds");
             setup_err = 1;
@@ -1440,8 +1857,9 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
         Drive *env = (Drive *)calloc(1, sizeof(Drive));
         if (!env) { PyErr_NoMemory(); setup_err = 1; break; }
         *env = tmpl;
+        env->ego_entity_idx = (int)e_ent;
         env->ini_file = tmpl.ini_file ? strdup(tmpl.ini_file) : NULL;
-        env->observations = (float *)((char *)PyArray_DATA(obs_arr) + (size_t)cur * (size_t)obs_stride0);
+        env->observations = obs_arr ? (float *)((char *)PyArray_DATA(obs_arr) + (size_t)cur * (size_t)obs_stride0) : NULL;
         env->actions = (float *)((char *)PyArray_DATA(act_arr) + (size_t)cur * (size_t)act_stride0);
         env->rewards = (float *)((char *)PyArray_DATA(rew_arr) + (size_t)cur * (size_t)rew_stride0);
         env->terminals = (unsigned char *)((char *)PyArray_DATA(term_arr) + (size_t)cur * (size_t)term_stride0);
@@ -1462,6 +1880,7 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
     free(tmpl.ini_file);
     free(split);
     free(data_root);
+    Py_XDECREF(ego_ent_seq);
     Py_DECREF(offsets_seq);
     Py_DECREF(map_ids_seq);
 
@@ -1527,6 +1946,15 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
             err_path
         );
         return NULL;
+    }
+
+    if (init_skip_obs || init_skip_metrics || init_obs_ego_only >= 0) {
+        for (int i = 0; i < num_envs; i++) {
+            Drive *e = (Drive *)vec->envs[i];
+            if (init_skip_obs) e->skip_observations = 1;
+            if (init_skip_metrics) e->skip_metrics = init_skip_metrics;
+            if (init_obs_ego_only >= 0) e->obs_ego_only_idx = init_obs_ego_only;
+        }
     }
 
     return PyLong_FromVoidPtr(vec);
@@ -1871,6 +2299,7 @@ static PyObject* vec_create_snapshot(PyObject* self, PyObject* args) {
     }
 
     for (int i = 0; i < vec->num_envs; i++) {
+        bbx_ensure_idm_routes(vec->envs[i]);
         DriveSnapshot* snapshot = create_snapshot_ex(vec->envs[i], save_obs);
         if (!snapshot) {
             // Clean up already created snapshots
@@ -2100,6 +2529,7 @@ static PyObject* vec_clone_from_env(PyObject* self, PyObject* args) {
         PyErr_SetString(PyExc_ValueError, "vec_clone_from_env requires a single-env VecEnv");
         return NULL;
     }
+    bbx_ensure_idm_routes(src_vec->envs[0]);
 
     PyObject* obs_obj = PyTuple_GetItem(args, 1);
     if (!PyObject_TypeCheck(obs_obj, &PyArray_Type)) {
@@ -2593,13 +3023,12 @@ static PyObject* vec_set_movement_mode(PyObject* self, PyObject* args) {
             int agent_idx = env->active_agent_indices[action_idx];
             int prev_mode = env->entities[agent_idx].movement_mode;
             env->entities[agent_idx].movement_mode = mode;
-            // Rebuild the IDM route when entering IDM from a different mode
-            // (e.g. PPO drove in DYNAMICS and may have changed lane), or when
-            // no route exists yet. Skip rebuild on consecutive IDM steps to
-            // avoid the per-step cost.
+            // Defer IDM route rebuild until first c_step/my_get/snapshot so multi-map
+            // batches build routes across parallel C threads instead of serially on main thread.
             if (mode == MOVEMENT_IDM &&
                 (prev_mode != MOVEMENT_IDM || env->entities[agent_idx].route_size == 0)) {
-                build_route_for_agent(env, agent_idx);
+                free_entity_routes(&env->entities[agent_idx]);
+                env->routes_dirty = 1;
             }
         }
     }
@@ -2645,6 +3074,7 @@ static PyObject* vec_set_idm_proposals(PyObject* self, PyObject* args) {
     for (int i = 0; i < vec->num_envs; i++) {
         Drive* env = vec->envs[i];
         if (!env) continue;
+        bbx_ensure_idm_routes(env);
         if (action_idx < 0 || action_idx >= env->active_agent_count) continue;
         int agent_idx = env->active_agent_indices[action_idx];
         Entity* e = &env->entities[agent_idx];
@@ -2774,6 +3204,7 @@ static PyObject* vec_set_goals(PyObject* self, PyObject* args) {
     for (int i = 0; i < vec->num_envs; i++) {
         Drive* env = vec->envs[i];
         if (!env) continue;
+        bbx_ensure_idm_routes(env);
         for (Py_ssize_t j = 0; j < n; j++) {
             int action_idx = (int)PyLong_AsLong(PyList_GetItem(indices_list, j));
             if (action_idx < 0 || action_idx >= env->active_agent_count) continue;
@@ -2818,6 +3249,7 @@ static PyObject* vec_set_positions(PyObject* self, PyObject* args) {
     for (int i = 0; i < vec->num_envs; i++) {
         Drive* env = vec->envs[i];
         if (!env) continue;
+        bbx_ensure_idm_routes(env);
         for (Py_ssize_t j = 0; j < n; j++) {
             int action_idx = (int)PyLong_AsLong(PyList_GetItem(indices_list, j));
             if (action_idx < 0 || action_idx >= env->active_agent_count) continue;
@@ -4119,6 +4551,16 @@ static PyObject* vec_set_skip_observations(PyObject* self, PyObject* args) {
     if (!vec) return NULL;
     int skip_flag = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
     if (PyErr_Occurred()) return NULL;
+    if (!skip_flag) {
+        for (int i = 0; i < vec->num_envs; i++) {
+            Drive* env = (Drive*)vec->envs[i];
+            if (env && !env->observations) {
+                PyErr_SetString(PyExc_ValueError,
+                    "Cannot enable observations on a Drive initialized with skip_observations=True (no observation buffer allocated)");
+                return NULL;
+            }
+        }
+    }
     for (int i = 0; i < vec->num_envs; i++) {
         Drive* env = (Drive*)vec->envs[i];
         if (env) env->skip_observations = skip_flag ? 1 : 0;
@@ -4135,9 +4577,10 @@ static PyObject* vec_set_skip_metrics(PyObject* self, PyObject* args) {
     if (!vec) return NULL;
     int skip_flag = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
     if (PyErr_Occurred()) return NULL;
+    int mode = (skip_flag == 2) ? 2 : (skip_flag ? 1 : 0);
     for (int i = 0; i < vec->num_envs; i++) {
         Drive* env = (Drive*)vec->envs[i];
-        if (env) env->skip_metrics = skip_flag ? 1 : 0;
+        if (env) env->skip_metrics = mode;
     }
     Py_RETURN_NONE;
 }
@@ -7288,6 +7731,1502 @@ fail:
     Py_XDECREF(ret);
     free(buf);
     return NULL;
+}
+
+// ============================================================================
+// CUSTOM-MODEL / WAVEFRONT MULTI-MAP EVALUATION & WOSAC FAST PATHS
+// ============================================================================
+
+static inline int bbx_drive_obs_dim(const Drive* env) {
+    int ego_dim = (env->dynamics_model == JERK || env->emit_jerk_ego_obs)
+        ? EGO_FEATURES_JERK : EGO_FEATURES_CLASSIC;
+    int gs_extra = env->include_global_state ? GLOBAL_STATE_FEATURES : 0;
+    int creward_dim = env->reward_conditioning ? CREWARD_FEATURES : 0;
+    return ego_dim + PARTNER_FEATURES * env->max_obs_partners
+        + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS + creward_dim + gs_extra;
+}
+
+// --- 1. Non-owning 1-env VecEnv subview handles ---
+
+typedef struct BbxSubViewStorage {
+    int num_envs;
+    VecEnv* views;
+    Env** env_ptrs;
+} BbxSubViewStorage;
+
+static void bbx_subview_storage_destructor(PyObject* cap) {
+    BbxSubViewStorage* st = (BbxSubViewStorage*)PyCapsule_GetPointer(cap, "bbx.subview_storage");
+    if (!st) {
+        PyErr_Clear();
+        return;
+    }
+    free(st->views);
+    free(st->env_ptrs);
+    free(st);
+}
+
+static PyObject* vec_create_subview_handles(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 1) {
+        PyErr_SetString(PyExc_TypeError, "vec_create_subview_handles requires 1 argument: vec_handle");
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+
+    int n = vec->num_envs;
+    BbxSubViewStorage* st = (BbxSubViewStorage*)calloc(1, sizeof(BbxSubViewStorage));
+    if (!st) return PyErr_NoMemory();
+    st->num_envs = n;
+    st->views = (VecEnv*)calloc((size_t)n, sizeof(VecEnv));
+    st->env_ptrs = (Env**)calloc((size_t)n, sizeof(Env*));
+    if (!st->views || !st->env_ptrs) {
+        free(st->views);
+        free(st->env_ptrs);
+        free(st);
+        return PyErr_NoMemory();
+    }
+
+    for (int i = 0; i < n; i++) {
+        st->env_ptrs[i] = vec->envs[i];
+        st->views[i].envs = &st->env_ptrs[i];
+        st->views[i].num_envs = 1;
+        st->views[i].num_workers = 1;
+    }
+
+    PyObject* cap = PyCapsule_New(st, "bbx.subview_storage", bbx_subview_storage_destructor);
+    if (!cap) {
+        free(st->views);
+        free(st->env_ptrs);
+        free(st);
+        return NULL;
+    }
+
+    PyObject* handles = PyList_New(n);
+    if (!handles) {
+        Py_DECREF(cap);
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        PyObject* h = PyLong_FromVoidPtr(&st->views[i]);
+        if (!h) {
+            Py_DECREF(handles);
+            Py_DECREF(cap);
+            return NULL;
+        }
+        PyList_SET_ITEM(handles, i, h);
+    }
+
+    PyObject* ret = PyTuple_New(2);
+    if (!ret) {
+        Py_DECREF(handles);
+        Py_DECREF(cap);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(ret, 0, handles);
+    PyTuple_SET_ITEM(ret, 1, cap);
+    return ret;
+}
+
+// --- 2. Per-env obs_ego_only_idx ---
+
+static PyObject* vec_set_obs_ego_only_per_env(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 2) {
+        PyErr_SetString(PyExc_TypeError, "vec_set_obs_ego_only_per_env requires (vec_handle, ego_action_indices)");
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+
+    PyObject* seq = PySequence_Fast(PyTuple_GetItem(args, 1), "ego_action_indices must be a sequence");
+    if (!seq) return NULL;
+    if ((int)PySequence_Fast_GET_SIZE(seq) != vec->num_envs) {
+        Py_DECREF(seq);
+        PyErr_SetString(PyExc_ValueError, "ego_action_indices length must match num_envs");
+        return NULL;
+    }
+    PyObject** items = PySequence_Fast_ITEMS(seq);
+    for (int i = 0; i < vec->num_envs; i++) {
+        int ego_idx = (int)PyLong_AsLong(items[i]);
+        if (PyErr_Occurred()) {
+            Py_DECREF(seq);
+            return NULL;
+        }
+        Drive* env = (Drive*)vec->envs[i];
+        if (env) env->obs_ego_only_idx = ego_idx;
+    }
+    Py_DECREF(seq);
+    Py_RETURN_NONE;
+}
+
+// --- 3. Parallel compute_observations ---
+
+static void bbx_compute_obs_cb(int idx, void* ctx) {
+    Drive** envs = (Drive**)ctx;
+    Drive* env = envs[idx];
+    if (env && !env->skip_observations && env->observations != NULL) {
+        compute_observations(env);
+    }
+}
+
+static PyObject* vec_compute_observations(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 1) {
+        PyErr_SetString(PyExc_TypeError, "vec_compute_observations requires (vec_handle,)");
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+
+    Py_BEGIN_ALLOW_THREADS
+    if (vec->num_workers > 1 && vec->num_envs >= 4) {
+        bbx_drive_parallel_for(vec->num_envs, vec->num_workers, bbx_compute_obs_cb, vec->envs);
+    } else {
+        for (int i = 0; i < vec->num_envs; i++) {
+            bbx_compute_obs_cb(i, vec->envs);
+        }
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+// --- 4. Parallel IDM traffic configuration ---
+
+typedef struct BbxIdmTrafficBatchCtx {
+    Drive** envs;
+    const int* ego_indices;
+    float target_vel;
+    float min_gap;
+    float headway_time;
+    float accel_max;
+    float decel_max;
+} BbxIdmTrafficBatchCtx;
+
+static void bbx_configure_idm_traffic_cb(int i, void* ctx_v) {
+    BbxIdmTrafficBatchCtx* c = (BbxIdmTrafficBatchCtx*)ctx_v;
+    Drive* env = c->envs[i];
+    if (!env) return;
+    int ego_a = c->ego_indices[i];
+    env->idm_min_gap = c->min_gap;
+    env->idm_headway_time = c->headway_time;
+    env->idm_accel_max = c->accel_max;
+    env->idm_decel_max = c->decel_max;
+    int na = env->active_agent_count;
+    for (int a = 0; a < na; a++) {
+        if (a == ego_a) continue;
+        int ent_idx = env->active_agent_indices[a];
+        Entity* ent = &env->entities[ent_idx];
+        int prev_m = ent->movement_mode;
+        ent->movement_mode = MOVEMENT_IDM;
+        ent->idm_target_velocity = c->target_vel;
+        if (prev_m != MOVEMENT_IDM || ent->route_size == 0) {
+            build_route_for_agent(env, ent_idx);
+        }
+    }
+    bbx_ensure_idm_routes(env);
+}
+
+static PyObject* vec_configure_idm_traffic_batch(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 7) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "vec_configure_idm_traffic_batch requires (vec_handle, ego_action_indices, target_vel, min_gap, headway_time, accel_max, decel_max)"
+        );
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+
+    PyObject* seq = PySequence_Fast(PyTuple_GetItem(args, 1), "ego_action_indices must be a sequence");
+    if (!seq) return NULL;
+    int n = vec->num_envs;
+    if ((int)PySequence_Fast_GET_SIZE(seq) != n) {
+        Py_DECREF(seq);
+        PyErr_SetString(PyExc_ValueError, "ego_action_indices length must match num_envs");
+        return NULL;
+    }
+
+    float target_vel = (float)PyFloat_AsDouble(PyTuple_GetItem(args, 2));
+    float min_gap = (float)PyFloat_AsDouble(PyTuple_GetItem(args, 3));
+    float headway_time = (float)PyFloat_AsDouble(PyTuple_GetItem(args, 4));
+    float accel_max = (float)PyFloat_AsDouble(PyTuple_GetItem(args, 5));
+    float decel_max = (float)PyFloat_AsDouble(PyTuple_GetItem(args, 6));
+    if (PyErr_Occurred()) {
+        Py_DECREF(seq);
+        return NULL;
+    }
+
+    int ego_stack[256];
+    int* ego_buf = (n <= 256) ? ego_stack : (int*)malloc((size_t)n * sizeof(int));
+    if (!ego_buf) {
+        Py_DECREF(seq);
+        return PyErr_NoMemory();
+    }
+    PyObject** items = PySequence_Fast_ITEMS(seq);
+    for (int i = 0; i < n; i++) {
+        ego_buf[i] = (int)PyLong_AsLong(items[i]);
+        if (PyErr_Occurred()) {
+            if (ego_buf != ego_stack) free(ego_buf);
+            Py_DECREF(seq);
+            return NULL;
+        }
+    }
+    Py_DECREF(seq);
+
+    BbxIdmTrafficBatchCtx ctx = {
+        (Drive**)vec->envs, ego_buf, target_vel, min_gap, headway_time, accel_max, decel_max
+    };
+    Py_BEGIN_ALLOW_THREADS
+    if (vec->num_workers > 1 && n >= 4) {
+        bbx_drive_parallel_for(n, vec->num_workers, bbx_configure_idm_traffic_cb, &ctx);
+    } else {
+        for (int i = 0; i < n; i++) {
+            bbx_configure_idm_traffic_cb(i, &ctx);
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (ego_buf != ego_stack) free(ego_buf);
+    Py_RETURN_NONE;
+}
+
+static PyObject* vec_configure_expert_traffic_batch(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 2) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "vec_configure_expert_traffic_batch requires (vec_handle, ego_action_indices)"
+        );
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    int n = vec->num_envs;
+
+    PyObject* seq = PySequence_Fast(PyTuple_GetItem(args, 1), "ego_action_indices must be a sequence");
+    if (!seq) return NULL;
+    if ((int)PySequence_Fast_GET_SIZE(seq) != n) {
+        Py_DECREF(seq);
+        PyErr_SetString(PyExc_ValueError, "ego_action_indices length must match num_envs");
+        return NULL;
+    }
+    int ego_stack[256];
+    int* ego_buf = (n <= 256) ? ego_stack : (int*)malloc((size_t)n * sizeof(int));
+    if (!ego_buf) {
+        Py_DECREF(seq);
+        return PyErr_NoMemory();
+    }
+    PyObject** items = PySequence_Fast_ITEMS(seq);
+    for (int i = 0; i < n; i++) {
+        ego_buf[i] = (int)PyLong_AsLong(items[i]);
+        if (PyErr_Occurred()) {
+            if (ego_buf != ego_stack) free(ego_buf);
+            Py_DECREF(seq);
+            return NULL;
+        }
+    }
+    Py_DECREF(seq);
+
+    Py_BEGIN_ALLOW_THREADS
+    for (int i = 0; i < n; i++) {
+        Drive* env = (Drive*)vec->envs[i];
+        if (!env) continue;
+        int ego_a = ego_buf[i];
+        int na = env->active_agent_count;
+        for (int a = 0; a < na; a++) {
+            if (a == ego_a) continue;
+            int ent_idx = env->active_agent_indices[a];
+            env->entities[ent_idx].movement_mode = MOVEMENT_EXPERT;
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (ego_buf != ego_stack) free(ego_buf);
+    Py_RETURN_NONE;
+}
+
+// --- 5. Parallel compact active-agent snapshot extraction ---
+
+static inline void bbx_extract_env_agent_snapshot(
+    const Drive* env,
+    int ego_action_idx,
+    float* out_agents_env,
+    int max_agents,
+    int32_t* out_count,
+    double* out_ego_goal_2,
+    double* out_world_mean_2) {
+    if (!env) {
+        if (out_count) *out_count = 0;
+        if (out_ego_goal_2) { out_ego_goal_2[0] = NAN; out_ego_goal_2[1] = NAN; }
+        if (out_world_mean_2) { out_world_mean_2[0] = 0.0; out_world_mean_2[1] = 0.0; }
+        return;
+    }
+    int na = env->active_agent_count;
+    int n_write = (na < max_agents) ? na : max_agents;
+    if (n_write < 0) n_write = 0;
+    if (out_count) *out_count = (int32_t)n_write;
+    if (out_agents_env) {
+        for (int a = 0; a < n_write; a++) {
+            int ent_idx = env->active_agent_indices[a];
+            const Entity* e = &env->entities[ent_idx];
+            float* row = out_agents_env + (size_t)a * 8;
+            row[0] = e->x;
+            row[1] = e->y;
+            row[2] = e->vx;
+            row[3] = e->vy;
+            row[4] = e->heading;
+            row[5] = e->length;
+            row[6] = e->width;
+            row[7] = (float)e->type;
+        }
+    }
+    if (out_ego_goal_2) {
+        if (ego_action_idx >= 0 && ego_action_idx < na) {
+            const Entity* ego = &env->entities[env->active_agent_indices[ego_action_idx]];
+            out_ego_goal_2[0] = (double)ego->goal_position_x;
+            out_ego_goal_2[1] = (double)ego->goal_position_y;
+        } else {
+            out_ego_goal_2[0] = NAN;
+            out_ego_goal_2[1] = NAN;
+        }
+    }
+    if (out_world_mean_2) {
+        out_world_mean_2[0] = (double)env->world_mean_x;
+        out_world_mean_2[1] = (double)env->world_mean_y;
+    }
+}
+
+typedef struct BbxBatchSnapCtx {
+    Drive** envs;
+    const int32_t* ego_indices;
+    float* out_agents;
+    int max_agents;
+    int32_t* out_counts;
+    double* out_goals;
+    double* out_world_means;
+} BbxBatchSnapCtx;
+
+static void bbx_batch_snap_cb(int i, void* ctx_v) {
+    BbxBatchSnapCtx* c = (BbxBatchSnapCtx*)ctx_v;
+    int ego_a = c->ego_indices ? (int)c->ego_indices[i] : 0;
+    bbx_extract_env_agent_snapshot(
+        c->envs[i],
+        ego_a,
+        c->out_agents ? (c->out_agents + (size_t)i * (size_t)c->max_agents * 8) : NULL,
+        c->max_agents,
+        c->out_counts ? &c->out_counts[i] : NULL,
+        c->out_goals ? (c->out_goals + (size_t)i * 2) : NULL,
+        c->out_world_means ? (c->out_world_means + (size_t)i * 2) : NULL
+    );
+}
+
+static PyObject* vec_get_batch_agent_snapshots(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 6) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "vec_get_batch_agent_snapshots requires 6 args: (vec_handle, ego_action_indices_i32_or_none, out_agents_f32, out_counts_i32, out_ego_goals_f64, out_world_means_f64_or_none)"
+        );
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    int B = vec->num_envs;
+
+    PyObject* ego_obj = PyTuple_GetItem(args, 1);
+    PyObject* agents_obj = PyTuple_GetItem(args, 2);
+    PyObject* counts_obj = PyTuple_GetItem(args, 3);
+    PyObject* goals_obj = PyTuple_GetItem(args, 4);
+    PyObject* wm_obj = PyTuple_GetItem(args, 5);
+
+    const int32_t* ego_ptr = NULL;
+    if (ego_obj != Py_None) {
+        if (!PyArray_Check(ego_obj)) {
+            PyErr_SetString(PyExc_TypeError, "ego_action_indices must be int32 NumPy array or None");
+            return NULL;
+        }
+        PyArrayObject* ea = (PyArrayObject*)ego_obj;
+        if (PyArray_TYPE(ea) != NPY_INT32 || !PyArray_ISCONTIGUOUS(ea) ||
+            PyArray_NDIM(ea) != 1 || PyArray_DIM(ea, 0) != B) {
+            PyErr_SetString(PyExc_ValueError, "ego_action_indices must be contiguous int32[B]");
+            return NULL;
+        }
+        ego_ptr = (const int32_t*)PyArray_DATA(ea);
+    }
+
+    if (!PyArray_Check(agents_obj) || !PyArray_Check(counts_obj) || !PyArray_Check(goals_obj)) {
+        PyErr_SetString(PyExc_TypeError, "out_agents, out_counts, out_ego_goals must be NumPy arrays");
+        return NULL;
+    }
+    PyArrayObject* agents_arr = (PyArrayObject*)agents_obj;
+    PyArrayObject* counts_arr = (PyArrayObject*)counts_obj;
+    PyArrayObject* goals_arr = (PyArrayObject*)goals_obj;
+    if (PyArray_TYPE(agents_arr) != NPY_FLOAT32 || !PyArray_ISCONTIGUOUS(agents_arr) ||
+        !PyArray_ISWRITEABLE(agents_arr) || PyArray_NDIM(agents_arr) != 3 ||
+        PyArray_DIM(agents_arr, 0) != B || PyArray_DIM(agents_arr, 2) != 8) {
+        PyErr_SetString(PyExc_ValueError, "out_agents must be writeable contiguous float32[B, max_agents, 8]");
+        return NULL;
+    }
+    if (PyArray_TYPE(counts_arr) != NPY_INT32 || !PyArray_ISCONTIGUOUS(counts_arr) ||
+        !PyArray_ISWRITEABLE(counts_arr) || PyArray_NDIM(counts_arr) != 1 ||
+        PyArray_DIM(counts_arr, 0) != B) {
+        PyErr_SetString(PyExc_ValueError, "out_counts must be writeable contiguous int32[B]");
+        return NULL;
+    }
+    if (PyArray_TYPE(goals_arr) != NPY_FLOAT64 || !PyArray_ISCONTIGUOUS(goals_arr) ||
+        !PyArray_ISWRITEABLE(goals_arr) || PyArray_NDIM(goals_arr) != 2 ||
+        PyArray_DIM(goals_arr, 0) != B || PyArray_DIM(goals_arr, 1) != 2) {
+        PyErr_SetString(PyExc_ValueError, "out_ego_goals must be writeable contiguous float64[B, 2]");
+        return NULL;
+    }
+
+    double* wm_ptr = NULL;
+    if (wm_obj != Py_None) {
+        if (!PyArray_Check(wm_obj)) {
+            PyErr_SetString(PyExc_TypeError, "out_world_means must be float64 NumPy array or None");
+            return NULL;
+        }
+        PyArrayObject* wm_arr = (PyArrayObject*)wm_obj;
+        if (PyArray_TYPE(wm_arr) != NPY_FLOAT64 || !PyArray_ISCONTIGUOUS(wm_arr) ||
+            !PyArray_ISWRITEABLE(wm_arr) || PyArray_NDIM(wm_arr) != 2 ||
+            PyArray_DIM(wm_arr, 0) != B || PyArray_DIM(wm_arr, 1) != 2) {
+            PyErr_SetString(PyExc_ValueError, "out_world_means must be writeable contiguous float64[B, 2]");
+            return NULL;
+        }
+        wm_ptr = (double*)PyArray_DATA(wm_arr);
+    }
+
+    BbxBatchSnapCtx ctx = {
+        (Drive**)vec->envs,
+        ego_ptr,
+        (float*)PyArray_DATA(agents_arr),
+        (int)PyArray_DIM(agents_arr, 1),
+        (int32_t*)PyArray_DATA(counts_arr),
+        (double*)PyArray_DATA(goals_arr),
+        wm_ptr
+    };
+
+    Py_BEGIN_ALLOW_THREADS
+    if (vec->num_workers > 1 && B >= 4) {
+        bbx_drive_parallel_for(B, vec->num_workers, bbx_batch_snap_cb, &ctx);
+    } else {
+        for (int i = 0; i < B; i++) {
+            bbx_batch_snap_cb(i, &ctx);
+        }
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+// --- 6. Compact batch roadgraph extraction (mean-centered coords + world_means) ---
+
+static PyObject* vec_get_batch_roadgraphs(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 1) {
+        PyErr_SetString(PyExc_TypeError, "vec_get_batch_roadgraphs requires (vec_handle,)");
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    int B = vec->num_envs;
+
+    npy_intp off_dim = (npy_intp)(B + 1);
+    npy_intp wm_dims[2] = {(npy_intp)B, 2};
+    PyObject* poly_off_arr = PyArray_SimpleNew(1, &off_dim, NPY_INT32);
+    PyObject* pt_off_arr = PyArray_SimpleNew(1, &off_dim, NPY_INT32);
+    PyObject* wm_arr = PyArray_SimpleNew(2, wm_dims, NPY_FLOAT64);
+    if (!poly_off_arr || !pt_off_arr || !wm_arr) {
+        Py_XDECREF(poly_off_arr); Py_XDECREF(pt_off_arr); Py_XDECREF(wm_arr);
+        return NULL;
+    }
+    int32_t* poly_off = (int32_t*)PyArray_DATA((PyArrayObject*)poly_off_arr);
+    int32_t* pt_off = (int32_t*)PyArray_DATA((PyArrayObject*)pt_off_arr);
+    double* wm_data = (double*)PyArray_DATA((PyArrayObject*)wm_arr);
+
+    int32_t total_polys = 0;
+    int32_t total_pts = 0;
+    poly_off[0] = 0;
+    pt_off[0] = 0;
+    for (int i = 0; i < B; i++) {
+        Drive* env = (Drive*)vec->envs[i];
+        if (env) {
+            wm_data[(size_t)i * 2] = (double)env->world_mean_x;
+            wm_data[(size_t)i * 2 + 1] = (double)env->world_mean_y;
+            for (int r = env->num_objects; r < env->num_entities; r++) {
+                const Entity* e = &env->entities[r];
+                if (e->array_size > 0) {
+                    total_polys++;
+                    total_pts += e->array_size;
+                }
+            }
+        } else {
+            wm_data[(size_t)i * 2] = 0.0;
+            wm_data[(size_t)i * 2 + 1] = 0.0;
+        }
+        poly_off[i + 1] = total_polys;
+        pt_off[i + 1] = total_pts;
+    }
+
+    npy_intp d_pts = (npy_intp)total_pts;
+    npy_intp d_polys = (npy_intp)total_polys;
+    PyObject* x_arr = PyArray_SimpleNew(1, &d_pts, NPY_FLOAT32);
+    PyObject* y_arr = PyArray_SimpleNew(1, &d_pts, NPY_FLOAT32);
+    PyObject* len_arr = PyArray_SimpleNew(1, &d_polys, NPY_INT32);
+    PyObject* typ_arr = PyArray_SimpleNew(1, &d_polys, NPY_INT32);
+    if (!x_arr || !y_arr || !len_arr || !typ_arr) {
+        Py_DECREF(poly_off_arr); Py_DECREF(pt_off_arr); Py_DECREF(wm_arr);
+        Py_XDECREF(x_arr); Py_XDECREF(y_arr); Py_XDECREF(len_arr); Py_XDECREF(typ_arr);
+        return NULL;
+    }
+
+    float* x_data = (float*)PyArray_DATA((PyArrayObject*)x_arr);
+    float* y_data = (float*)PyArray_DATA((PyArrayObject*)y_arr);
+    int32_t* len_data = (int32_t*)PyArray_DATA((PyArrayObject*)len_arr);
+    int32_t* typ_data = (int32_t*)PyArray_DATA((PyArrayObject*)typ_arr);
+
+    Py_BEGIN_ALLOW_THREADS
+    for (int i = 0; i < B; i++) {
+        Drive* env = (Drive*)vec->envs[i];
+        if (!env) continue;
+        int32_t p_idx = poly_off[i];
+        int32_t pt_idx = pt_off[i];
+        for (int r = env->num_objects; r < env->num_entities; r++) {
+            const Entity* e = &env->entities[r];
+            int sz = e->array_size;
+            if (sz <= 0) continue;
+            len_data[p_idx] = sz;
+            typ_data[p_idx] = e->type;
+            p_idx++;
+            memcpy(x_data + pt_idx, e->traj_x, (size_t)sz * sizeof(float));
+            memcpy(y_data + pt_idx, e->traj_y, (size_t)sz * sizeof(float));
+            pt_idx += sz;
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    PyObject* ret = PyDict_New();
+    if (!ret) {
+        Py_DECREF(poly_off_arr); Py_DECREF(pt_off_arr); Py_DECREF(wm_arr);
+        Py_DECREF(x_arr); Py_DECREF(y_arr); Py_DECREF(len_arr); Py_DECREF(typ_arr);
+        return NULL;
+    }
+    int ok = (
+        PyDict_SetItemString(ret, "x", x_arr) == 0 &&
+        PyDict_SetItemString(ret, "y", y_arr) == 0 &&
+        PyDict_SetItemString(ret, "lengths", len_arr) == 0 &&
+        PyDict_SetItemString(ret, "types", typ_arr) == 0 &&
+        PyDict_SetItemString(ret, "env_poly_offsets", poly_off_arr) == 0 &&
+        PyDict_SetItemString(ret, "env_point_offsets", pt_off_arr) == 0 &&
+        PyDict_SetItemString(ret, "world_means", wm_arr) == 0
+    );
+    Py_DECREF(poly_off_arr); Py_DECREF(pt_off_arr); Py_DECREF(wm_arr);
+    Py_DECREF(x_arr); Py_DECREF(y_arr); Py_DECREF(len_arr); Py_DECREF(typ_arr);
+    if (!ok) {
+        Py_DECREF(ret);
+        return NULL;
+    }
+    return ret;
+}
+
+// --- 7. Direct parallel WOSAC trajectory step recorder ---
+
+typedef struct BbxRecordGlobalStepCtx {
+    Drive** envs;
+    const int* offsets;
+    int R;
+    int T;
+    int rollout_idx;
+    int step_idx;
+    float* out_x;
+    float* out_y;
+    float* out_z;
+    float* out_heading;
+    int32_t* out_id;
+} BbxRecordGlobalStepCtx;
+
+static void bbx_record_global_step_cb(int i, void* ctx_v) {
+    BbxRecordGlobalStepCtx* c = (BbxRecordGlobalStepCtx*)ctx_v;
+    Drive* env = c->envs[i];
+    if (!env) return;
+    int base = c->offsets[i];
+    size_t rt_stride = (size_t)c->R * (size_t)c->T;
+    size_t rt_off = (size_t)c->rollout_idx * (size_t)c->T + (size_t)c->step_idx;
+    float wmx = env->world_mean_x;
+    float wmy = env->world_mean_y;
+    int na = env->active_agent_count;
+    for (int a = 0; a < na; a++) {
+        int agent_idx = env->active_agent_indices[a];
+        const Entity* agent = &env->entities[agent_idx];
+        int g = base + a;
+        size_t dst = (size_t)g * rt_stride + rt_off;
+        if (agent->removed) {
+            c->out_x[dst] = -10000.0f;
+            c->out_y[dst] = -10000.0f;
+            c->out_z[dst] = 0.0f;
+            c->out_heading[dst] = 0.0f;
+        } else {
+            c->out_x[dst] = agent->x + wmx;
+            c->out_y[dst] = agent->y + wmy;
+            c->out_z[dst] = agent->z;
+            c->out_heading[dst] = agent->heading;
+        }
+        if (c->out_id) {
+            c->out_id[g] = get_track_id_or_placeholder(env, agent_idx);
+        }
+    }
+}
+
+static PyObject* vec_record_global_agent_state_step(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 8) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "vec_record_global_agent_state_step requires 8 args: (vec_handle, rollout_idx, step_idx, out_x, out_y, out_z, out_heading, out_id_or_none)"
+        );
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+
+    int rollout_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 1));
+    int step_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 2));
+    if (PyErr_Occurred()) return NULL;
+
+    PyObject* x_obj = PyTuple_GetItem(args, 3);
+    PyObject* y_obj = PyTuple_GetItem(args, 4);
+    PyObject* z_obj = PyTuple_GetItem(args, 5);
+    PyObject* h_obj = PyTuple_GetItem(args, 6);
+    PyObject* id_obj = PyTuple_GetItem(args, 7);
+
+    if (!PyArray_Check(x_obj) || !PyArray_Check(y_obj) ||
+        !PyArray_Check(z_obj) || !PyArray_Check(h_obj)) {
+        PyErr_SetString(PyExc_TypeError, "out_x, out_y, out_z, out_heading must be NumPy arrays");
+        return NULL;
+    }
+    PyArrayObject* arrs[4] = {
+        (PyArrayObject*)x_obj, (PyArrayObject*)y_obj,
+        (PyArrayObject*)z_obj, (PyArrayObject*)h_obj
+    };
+    npy_intp N = PyArray_DIM(arrs[0], 0);
+    npy_intp R = (PyArray_NDIM(arrs[0]) == 3) ? PyArray_DIM(arrs[0], 1) : -1;
+    npy_intp T = (PyArray_NDIM(arrs[0]) == 3) ? PyArray_DIM(arrs[0], 2) : -1;
+    for (int k = 0; k < 4; k++) {
+        if (PyArray_TYPE(arrs[k]) != NPY_FLOAT32 || !PyArray_ISCONTIGUOUS(arrs[k]) ||
+            !PyArray_ISWRITEABLE(arrs[k]) || PyArray_NDIM(arrs[k]) != 3 ||
+            PyArray_DIM(arrs[k], 0) != N || PyArray_DIM(arrs[k], 1) != R ||
+            PyArray_DIM(arrs[k], 2) != T) {
+            PyErr_SetString(PyExc_ValueError, "out_x/y/z/heading must be writeable contiguous float32[N, R, T] with matching shapes");
+            return NULL;
+        }
+    }
+    if (rollout_idx < 0 || rollout_idx >= R || step_idx < 0 || step_idx >= T) {
+        PyErr_SetString(PyExc_IndexError, "rollout_idx or step_idx out of bounds");
+        return NULL;
+    }
+
+    int32_t* id_ptr = NULL;
+    if (id_obj != Py_None) {
+        if (!PyArray_Check(id_obj)) {
+            PyErr_SetString(PyExc_TypeError, "out_id must be int32 NumPy array or None");
+            return NULL;
+        }
+        PyArrayObject* ida = (PyArrayObject*)id_obj;
+        if (PyArray_TYPE(ida) != NPY_INT32 || !PyArray_ISCONTIGUOUS(ida) ||
+            !PyArray_ISWRITEABLE(ida) || PyArray_NDIM(ida) != 1 || PyArray_DIM(ida, 0) != N) {
+            PyErr_SetString(PyExc_ValueError, "out_id must be writeable contiguous int32[N]");
+            return NULL;
+        }
+        id_ptr = (int32_t*)PyArray_DATA(ida);
+    }
+
+    int B = vec->num_envs;
+    int off_stack[256];
+    int* offsets = (B <= 256) ? off_stack : (int*)malloc((size_t)B * sizeof(int));
+    if (!offsets) return PyErr_NoMemory();
+    int total_agents = 0;
+    for (int i = 0; i < B; i++) {
+        offsets[i] = total_agents;
+        Drive* env = (Drive*)vec->envs[i];
+        if (env) total_agents += env->active_agent_count;
+    }
+    if (total_agents > N) {
+        if (offsets != off_stack) free(offsets);
+        PyErr_SetString(PyExc_ValueError, "Total active agents in VecEnv exceeds output array N");
+        return NULL;
+    }
+
+    BbxRecordGlobalStepCtx ctx = {
+        (Drive**)vec->envs, offsets, (int)R, (int)T, rollout_idx, step_idx,
+        (float*)PyArray_DATA(arrs[0]), (float*)PyArray_DATA(arrs[1]),
+        (float*)PyArray_DATA(arrs[2]), (float*)PyArray_DATA(arrs[3]),
+        id_ptr
+    };
+    Py_BEGIN_ALLOW_THREADS
+    if (vec->num_workers > 1 && B >= 4) {
+        bbx_drive_parallel_for(B, vec->num_workers, bbx_record_global_step_cb, &ctx);
+    } else {
+        for (int i = 0; i < B; i++) {
+            bbx_record_global_step_cb(i, &ctx);
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (offsets != off_stack) free(offsets);
+    Py_RETURN_NONE;
+}
+
+// --- 8..11. Wavefront Multi-Map Custom-Model Closed-Loop Eval Batch ---
+
+typedef struct BbxEvalEnvSlot {
+    int actual_map_id;
+    int ego_action_idx;
+    int active;
+    int tick;
+    int hist_count;
+    double hist_x[4];
+    double hist_y[4];
+    float* pre_vxh_buf;
+    int pre_obj_cap;
+    double comp_totals[REWARD_COMPONENT_COUNT];
+    double comp_totals_raw[REWARD_COMPONENT_COUNT];
+    BbxEvalEpisodeResult ep;
+    int has_ego_info;
+    float log_completion_rate;
+    float log_collision_rate;
+    float log_offroad_rate;
+    float log_episode_return;
+    float log_score;
+    float log_lane_alignment_rate;
+    float log_lane_distance_count;
+    float log_comfort_violations;
+    float log_lane_aligned_steps;
+    float log_lane_distance_avg;
+    MapAsset* col_asset;
+    double start_ms;
+    double map_time_s;
+    int finalized;
+} BbxEvalEnvSlot;
+
+typedef struct BbxEvalBatchState {
+    VecEnv* vec;
+    int num_envs;
+    int episode_length;
+    int should_end_on_done;
+    int report_interval;
+    int* agent_offsets;
+    int total_agents;
+    BbxEvalEnvSlot* slots;
+} BbxEvalBatchState;
+
+static void bbx_eval_batch_state_destructor(PyObject* cap) {
+    BbxEvalBatchState* st = (BbxEvalBatchState*)PyCapsule_GetPointer(cap, "bbx.eval_batch_state");
+    if (!st) {
+        PyErr_Clear();
+        return;
+    }
+    if (st->slots) {
+        for (int i = 0; i < st->num_envs; i++) {
+            free(st->slots[i].pre_vxh_buf);
+            if (st->slots[i].col_asset) {
+                map_asset_release(st->slots[i].col_asset);
+            }
+        }
+        free(st->slots);
+    }
+    free(st->agent_offsets);
+    free(st);
+}
+
+static void bbx_capture_eval_slot_final(Drive* env, BbxEvalEnvSlot* s) {
+    if (s->finalized || !env) return;
+    int ego_action_idx = s->ego_action_idx;
+    if (ego_action_idx >= 0 && ego_action_idx < env->active_agent_count) {
+        int vec_log_nonempty = (s->ep.has_vec_log && env->log.n >= (float)env->num_agents);
+        if (vec_log_nonempty) {
+            if (ego_action_idx == 0) {
+                Log agg = env->log;
+                int nkeys = (int)(sizeof(Log) / sizeof(float));
+                float inv_n = agg.n;
+                for (int k = 0; k < nkeys; k++) {
+                    ((float*)&agg)[k] /= inv_n;
+                }
+                if (agg.goals_sampled_this_episode > 0.0f) {
+                    agg.completion_rate = agg.goals_reached_this_episode / agg.goals_sampled_this_episode;
+                }
+                s->has_ego_info = 1;
+                s->log_completion_rate = agg.completion_rate;
+                s->log_collision_rate = agg.collision_rate;
+                s->log_offroad_rate = agg.offroad_rate;
+                s->log_episode_return = agg.episode_return;
+                s->log_score = agg.score;
+                s->log_lane_alignment_rate = agg.lane_alignment_rate;
+                s->log_lane_distance_count = agg.lane_distance_count;
+                s->log_comfort_violations = agg.comfort_violations;
+                s->log_lane_aligned_steps = agg.lane_aligned_steps;
+                s->log_lane_distance_avg = (agg.lane_distance_count > 0.0f)
+                    ? (agg.lane_distance_avg / agg.lane_distance_count) : 0.0f;
+            } else {
+                s->has_ego_info = 0;
+            }
+        } else {
+            const Log* alog = &env->logs[ego_action_idx];
+            const Entity* ego = &env->entities[env->active_agent_indices[ego_action_idx]];
+            s->has_ego_info = 1;
+            s->log_completion_rate = (ego->goals_sampled_this_episode > 0.0f)
+                ? (ego->goals_reached_this_episode / ego->goals_sampled_this_episode) : 0.0f;
+            s->log_collision_rate = alog->collision_rate;
+            s->log_offroad_rate = alog->offroad_rate;
+            s->log_episode_return = alog->episode_return;
+            s->log_score = -1.0f;
+            s->log_lane_alignment_rate = alog->lane_alignment_rate;
+            s->log_lane_distance_count = alog->lane_distance_count;
+            s->log_comfort_violations = alog->comfort_violations;
+            s->log_lane_aligned_steps = alog->lane_aligned_steps;
+            s->log_lane_distance_avg = (alog->lane_distance_count > 0.0f)
+                ? (alog->lane_distance_avg / alog->lane_distance_count) : 0.0f;
+        }
+    }
+    if (s->ep.had_collision && s->ep.col_valid_rows && env->map_asset && !s->col_asset) {
+        s->col_asset = map_asset_retain(env->map_asset);
+    }
+    s->map_time_s = (bbx_monotonic_ms() - s->start_ms) * 1e-3;
+    s->finalized = 1;
+}
+
+static PyObject* vec_eval_batch_create(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 5) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "vec_eval_batch_create requires 5 args: (vec_handle, ego_action_indices_i32, episode_length, should_end_on_done, report_interval)"
+        );
+        return NULL;
+    }
+    VecEnv* vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    int B = vec->num_envs;
+
+    PyObject* ego_obj = PyTuple_GetItem(args, 1);
+    if (!PyArray_Check(ego_obj)) {
+        PyErr_SetString(PyExc_TypeError, "ego_action_indices must be contiguous int32[B] NumPy array");
+        return NULL;
+    }
+    PyArrayObject* ego_arr = (PyArrayObject*)ego_obj;
+    if (PyArray_TYPE(ego_arr) != NPY_INT32 || !PyArray_ISCONTIGUOUS(ego_arr) ||
+        PyArray_NDIM(ego_arr) != 1 || PyArray_DIM(ego_arr, 0) != B) {
+        PyErr_SetString(PyExc_ValueError, "ego_action_indices must be contiguous int32[B]");
+        return NULL;
+    }
+    int episode_length = (int)PyLong_AsLong(PyTuple_GetItem(args, 2));
+    int should_end_on_done = (int)PyLong_AsLong(PyTuple_GetItem(args, 3));
+    int report_interval = (int)PyLong_AsLong(PyTuple_GetItem(args, 4));
+    if (PyErr_Occurred()) return NULL;
+
+    BbxEvalBatchState* st = (BbxEvalBatchState*)calloc(1, sizeof(BbxEvalBatchState));
+    if (!st) return PyErr_NoMemory();
+    st->vec = vec;
+    st->num_envs = B;
+    st->episode_length = episode_length;
+    st->should_end_on_done = should_end_on_done ? 1 : 0;
+    st->report_interval = report_interval;
+    st->agent_offsets = (int*)calloc((size_t)B, sizeof(int));
+    st->slots = (BbxEvalEnvSlot*)calloc((size_t)B, sizeof(BbxEvalEnvSlot));
+    if (!st->agent_offsets || !st->slots) {
+        free(st->agent_offsets);
+        free(st->slots);
+        free(st);
+        return PyErr_NoMemory();
+    }
+
+    const int32_t* ego_idx = (const int32_t*)PyArray_DATA(ego_arr);
+    double now_ms = bbx_monotonic_ms();
+    int total_agents = 0;
+    for (int i = 0; i < B; i++) {
+        Drive* env = (Drive*)vec->envs[i];
+        BbxEvalEnvSlot* s = &st->slots[i];
+        st->agent_offsets[i] = total_agents;
+        s->actual_map_id = env ? env->map_id : -1;
+        s->ego_action_idx = (int)ego_idx[i];
+        s->ep.final_goal_distance = INFINITY;
+        s->ep.col_step = -1;
+        s->ep.col_other_idx = -1;
+        s->start_ms = now_ms;
+        if (env) {
+            total_agents += env->active_agent_count;
+            if (env->num_objects > 0) {
+                s->pre_vxh_buf = (float*)malloc((size_t)env->num_objects * 3 * sizeof(float));
+                if (!s->pre_vxh_buf) {
+                    for (int j = 0; j < i; j++) free(st->slots[j].pre_vxh_buf);
+                    free(st->agent_offsets);
+                    free(st->slots);
+                    free(st);
+                    return PyErr_NoMemory();
+                }
+                s->pre_obj_cap = env->num_objects;
+            }
+            s->active = (s->ego_action_idx >= 0 && s->ego_action_idx < env->active_agent_count && episode_length > 0) ? 1 : 0;
+        }
+    }
+    st->total_agents = total_agents;
+
+    PyObject* cap = PyCapsule_New(st, "bbx.eval_batch_state", bbx_eval_batch_state_destructor);
+    if (!cap) {
+        for (int i = 0; i < B; i++) free(st->slots[i].pre_vxh_buf);
+        free(st->agent_offsets);
+        free(st->slots);
+        free(st);
+        return NULL;
+    }
+    return cap;
+}
+
+typedef struct BbxEvalGatherCtx {
+    BbxEvalBatchState* st;
+    uint8_t* active_mask;
+    float* out_ego_obs;
+    int obs_dim;
+    float* out_snap;
+    int max_agents;
+    int32_t* out_counts;
+    double* out_goals;
+} BbxEvalGatherCtx;
+
+static void bbx_eval_gather_cb(int i, void* ctx_v) {
+    BbxEvalGatherCtx* c = (BbxEvalGatherCtx*)ctx_v;
+    BbxEvalEnvSlot* s = &c->st->slots[i];
+    if (c->active_mask) c->active_mask[i] = (uint8_t)s->active;
+    if (!s->active) return;
+    Drive* env = (Drive*)c->st->vec->envs[i];
+    if (!env) return;
+
+    if (c->out_ego_obs && env->observations != NULL) {
+        int odim = bbx_drive_obs_dim(env);
+        if (odim == c->obs_dim) {
+            const float* src = (const float*)env->observations + (size_t)s->ego_action_idx * (size_t)odim;
+            memcpy(c->out_ego_obs + (size_t)i * (size_t)odim, src, (size_t)odim * sizeof(float));
+        }
+    }
+    if (c->out_snap || c->out_counts || c->out_goals) {
+        bbx_extract_env_agent_snapshot(
+            env,
+            s->ego_action_idx,
+            c->out_snap ? (c->out_snap + (size_t)i * (size_t)c->max_agents * 8) : NULL,
+            c->max_agents,
+            c->out_counts ? &c->out_counts[i] : NULL,
+            c->out_goals ? (c->out_goals + (size_t)i * 2) : NULL,
+            NULL
+        );
+    }
+}
+
+static int bbx_parse_optional_eval_outputs(
+    int B,
+    PyObject* ego_obs_obj,
+    PyObject* snap_obj,
+    PyObject* counts_obj,
+    PyObject* goals_obj,
+    float** out_ego_obs,
+    int* out_obs_dim,
+    float** out_snap,
+    int* out_max_agents,
+    int32_t** out_counts,
+    double** out_goals) {
+    *out_ego_obs = NULL;
+    *out_obs_dim = 0;
+    *out_snap = NULL;
+    *out_max_agents = 0;
+    *out_counts = NULL;
+    *out_goals = NULL;
+
+    if (ego_obs_obj != Py_None) {
+        if (!PyArray_Check(ego_obs_obj)) {
+            PyErr_SetString(PyExc_TypeError, "out_ego_obs must be float32[B, obs_dim] or None");
+            return -1;
+        }
+        PyArrayObject* a = (PyArrayObject*)ego_obs_obj;
+        if (PyArray_TYPE(a) != NPY_FLOAT32 || !PyArray_ISCONTIGUOUS(a) || !PyArray_ISWRITEABLE(a) ||
+            PyArray_NDIM(a) != 2 || PyArray_DIM(a, 0) != B) {
+            PyErr_SetString(PyExc_ValueError, "out_ego_obs must be writeable contiguous float32[B, obs_dim]");
+            return -1;
+        }
+        *out_ego_obs = (float*)PyArray_DATA(a);
+        *out_obs_dim = (int)PyArray_DIM(a, 1);
+    }
+    if (snap_obj != Py_None) {
+        if (!PyArray_Check(snap_obj)) {
+            PyErr_SetString(PyExc_TypeError, "out_snap must be float32[B, max_agents, 8] or None");
+            return -1;
+        }
+        PyArrayObject* a = (PyArrayObject*)snap_obj;
+        if (PyArray_TYPE(a) != NPY_FLOAT32 || !PyArray_ISCONTIGUOUS(a) || !PyArray_ISWRITEABLE(a) ||
+            PyArray_NDIM(a) != 3 || PyArray_DIM(a, 0) != B || PyArray_DIM(a, 2) != 8) {
+            PyErr_SetString(PyExc_ValueError, "out_snap must be writeable contiguous float32[B, max_agents, 8]");
+            return -1;
+        }
+        *out_snap = (float*)PyArray_DATA(a);
+        *out_max_agents = (int)PyArray_DIM(a, 1);
+    }
+    if (counts_obj != Py_None) {
+        if (!PyArray_Check(counts_obj)) {
+            PyErr_SetString(PyExc_TypeError, "out_counts must be int32[B] or None");
+            return -1;
+        }
+        PyArrayObject* a = (PyArrayObject*)counts_obj;
+        if (PyArray_TYPE(a) != NPY_INT32 || !PyArray_ISCONTIGUOUS(a) || !PyArray_ISWRITEABLE(a) ||
+            PyArray_NDIM(a) != 1 || PyArray_DIM(a, 0) != B) {
+            PyErr_SetString(PyExc_ValueError, "out_counts must be writeable contiguous int32[B]");
+            return -1;
+        }
+        *out_counts = (int32_t*)PyArray_DATA(a);
+    }
+    if (goals_obj != Py_None) {
+        if (!PyArray_Check(goals_obj)) {
+            PyErr_SetString(PyExc_TypeError, "out_goals must be float64[B, 2] or None");
+            return -1;
+        }
+        PyArrayObject* a = (PyArrayObject*)goals_obj;
+        if (PyArray_TYPE(a) != NPY_FLOAT64 || !PyArray_ISCONTIGUOUS(a) || !PyArray_ISWRITEABLE(a) ||
+            PyArray_NDIM(a) != 2 || PyArray_DIM(a, 0) != B || PyArray_DIM(a, 1) != 2) {
+            PyErr_SetString(PyExc_ValueError, "out_goals must be writeable contiguous float64[B, 2]");
+            return -1;
+        }
+        *out_goals = (double*)PyArray_DATA(a);
+    }
+    return 0;
+}
+
+static PyObject* vec_eval_batch_gather_inputs(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 6) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "vec_eval_batch_gather_inputs requires 6 args: (batch_state_cap, active_mask_u8_or_none, out_ego_obs, out_snap, out_counts, out_goals)"
+        );
+        return NULL;
+    }
+    BbxEvalBatchState* st = (BbxEvalBatchState*)PyCapsule_GetPointer(PyTuple_GetItem(args, 0), "bbx.eval_batch_state");
+    if (!st) return NULL;
+    int B = st->num_envs;
+
+    uint8_t* active_mask = NULL;
+    PyObject* mask_obj = PyTuple_GetItem(args, 1);
+    if (mask_obj != Py_None) {
+        if (!PyArray_Check(mask_obj)) {
+            PyErr_SetString(PyExc_TypeError, "active_mask must be uint8[B] or None");
+            return NULL;
+        }
+        PyArrayObject* ma = (PyArrayObject*)mask_obj;
+        if ((PyArray_TYPE(ma) != NPY_UINT8 && PyArray_TYPE(ma) != NPY_BOOL) ||
+            !PyArray_ISCONTIGUOUS(ma) || !PyArray_ISWRITEABLE(ma) ||
+            PyArray_NDIM(ma) != 1 || PyArray_DIM(ma, 0) != B) {
+            PyErr_SetString(PyExc_ValueError, "active_mask must be writeable contiguous uint8/bool[B]");
+            return NULL;
+        }
+        active_mask = (uint8_t*)PyArray_DATA(ma);
+    }
+
+    BbxEvalGatherCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.st = st;
+    ctx.active_mask = active_mask;
+    if (bbx_parse_optional_eval_outputs(
+            B,
+            PyTuple_GetItem(args, 2),
+            PyTuple_GetItem(args, 3),
+            PyTuple_GetItem(args, 4),
+            PyTuple_GetItem(args, 5),
+            &ctx.out_ego_obs, &ctx.obs_dim,
+            &ctx.out_snap, &ctx.max_agents,
+            &ctx.out_counts, &ctx.out_goals) < 0) {
+        return NULL;
+    }
+
+    int nw = st->vec->num_workers;
+    Py_BEGIN_ALLOW_THREADS
+    if (nw > 1 && B >= 4) {
+        bbx_drive_parallel_for(B, nw, bbx_eval_gather_cb, &ctx);
+    } else {
+        for (int i = 0; i < B; i++) {
+            bbx_eval_gather_cb(i, &ctx);
+        }
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+typedef struct BbxEvalStepCtx {
+    BbxEvalBatchState* st;
+    const void* ego_actions;
+    int ego_act_type;       // 0=none, 1=f32[B,2], 2=i32[B], 3=i64[B]
+    const void* full_actions;
+    int full_act_type;      // 0=none, 1=f32[N,2], 2=i32[N], 3=i64[N]
+    uint8_t* active_mask;
+    int step_idx;
+    float* out_ego_obs;
+    int obs_dim;
+    float* out_snap;
+    int max_agents;
+    int32_t* out_counts;
+    double* out_goals;
+} BbxEvalStepCtx;
+
+static void bbx_eval_batch_step_cb(int i, void* ctx_v) {
+    BbxEvalStepCtx* c = (BbxEvalStepCtx*)ctx_v;
+    BbxEvalBatchState* st = c->st;
+    BbxEvalEnvSlot* s = &st->slots[i];
+    if (!s->active) {
+        if (c->active_mask) c->active_mask[i] = 0;
+        return;
+    }
+    Drive* env = (Drive*)st->vec->envs[i];
+    if (!env) {
+        s->active = 0;
+        if (c->active_mask) c->active_mask[i] = 0;
+        return;
+    }
+
+    int na = env->active_agent_count;
+    int off = st->agent_offsets[i];
+    if (c->full_actions && env->actions && na > 0) {
+        if (c->full_act_type == 1 && env->action_type == 1) {
+            memcpy(env->actions, (const float*)c->full_actions + (size_t)off * 2, (size_t)na * 2 * sizeof(float));
+        } else if (c->full_act_type == 2 && env->action_type == 0) {
+            memcpy(env->actions, (const int32_t*)c->full_actions + (size_t)off, (size_t)na * sizeof(int32_t));
+        } else if (c->full_act_type == 3 && env->action_type == 0) {
+            const int64_t* src = (const int64_t*)c->full_actions + (size_t)off;
+            int* dst = (int*)env->actions;
+            for (int a = 0; a < na; a++) dst[a] = (int)src[a];
+        }
+    }
+    if (c->ego_actions && env->actions && s->ego_action_idx >= 0 && s->ego_action_idx < na) {
+        if (c->ego_act_type == 1 && env->action_type == 1) {
+            const float* src = (const float*)c->ego_actions + (size_t)i * 2;
+            float* dst = (float*)env->actions + (size_t)s->ego_action_idx * 2;
+            dst[0] = src[0];
+            dst[1] = src[1];
+        } else if (c->ego_act_type == 2 && env->action_type == 0) {
+            ((int*)env->actions)[s->ego_action_idx] = ((const int32_t*)c->ego_actions)[i];
+        } else if (c->ego_act_type == 3 && env->action_type == 0) {
+            ((int*)env->actions)[s->ego_action_idx] = (int)((const int64_t*)c->ego_actions)[i];
+        }
+    }
+
+    int done = bbx_eval_step_advance(
+        env, s->ego_action_idx, c->step_idx, st->episode_length, st->should_end_on_done,
+        st->report_interval, &s->tick, s->pre_vxh_buf, s->pre_obj_cap,
+        s->hist_x, s->hist_y, &s->hist_count, s->comp_totals, s->comp_totals_raw, &s->ep
+    );
+    if (done) {
+        s->active = 0;
+        bbx_capture_eval_slot_final(env, s);
+        if (c->active_mask) c->active_mask[i] = 0;
+        return;
+    }
+
+    if (c->active_mask) c->active_mask[i] = 1;
+    if (c->out_ego_obs && env->observations != NULL) {
+        int odim = bbx_drive_obs_dim(env);
+        if (odim == c->obs_dim) {
+            const float* src = (const float*)env->observations + (size_t)s->ego_action_idx * (size_t)odim;
+            memcpy(c->out_ego_obs + (size_t)i * (size_t)odim, src, (size_t)odim * sizeof(float));
+        }
+    }
+    if (c->out_snap || c->out_counts || c->out_goals) {
+        bbx_extract_env_agent_snapshot(
+            env,
+            s->ego_action_idx,
+            c->out_snap ? (c->out_snap + (size_t)i * (size_t)c->max_agents * 8) : NULL,
+            c->max_agents,
+            c->out_counts ? &c->out_counts[i] : NULL,
+            c->out_goals ? (c->out_goals + (size_t)i * 2) : NULL,
+            NULL
+        );
+    }
+}
+
+static PyObject* vec_eval_batch_step(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 10) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "vec_eval_batch_step requires 10 args: (batch_state_cap, ego_actions, full_actions, active_mask_u8, step_idx, num_workers, out_ego_obs, out_snap, out_counts, out_goals)"
+        );
+        return NULL;
+    }
+    BbxEvalBatchState* st = (BbxEvalBatchState*)PyCapsule_GetPointer(PyTuple_GetItem(args, 0), "bbx.eval_batch_state");
+    if (!st) return NULL;
+    int B = st->num_envs;
+
+    BbxEvalStepCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.st = st;
+
+    PyObject* ego_act_obj = PyTuple_GetItem(args, 1);
+    if (ego_act_obj != Py_None) {
+        if (!PyArray_Check(ego_act_obj)) {
+            PyErr_SetString(PyExc_TypeError, "ego_actions must be a contiguous NumPy array or None");
+            return NULL;
+        }
+        PyArrayObject* a = (PyArrayObject*)ego_act_obj;
+        if (!PyArray_ISCONTIGUOUS(a)) {
+            PyErr_SetString(PyExc_ValueError, "ego_actions must be contiguous");
+            return NULL;
+        }
+        if (PyArray_TYPE(a) == NPY_FLOAT32 && PyArray_NDIM(a) == 2 &&
+            PyArray_DIM(a, 0) == B && PyArray_DIM(a, 1) == 2) {
+            ctx.ego_actions = PyArray_DATA(a);
+            ctx.ego_act_type = 1;
+        } else if (PyArray_TYPE(a) == NPY_INT32 && PyArray_SIZE(a) == B) {
+            ctx.ego_actions = PyArray_DATA(a);
+            ctx.ego_act_type = 2;
+        } else if (PyArray_TYPE(a) == NPY_INT64 && PyArray_SIZE(a) == B) {
+            ctx.ego_actions = PyArray_DATA(a);
+            ctx.ego_act_type = 3;
+        } else {
+            PyErr_SetString(PyExc_ValueError, "ego_actions must be float32[B, 2] or int32/int64[B]");
+            return NULL;
+        }
+    }
+
+    PyObject* full_act_obj = PyTuple_GetItem(args, 2);
+    if (full_act_obj != Py_None) {
+        if (!PyArray_Check(full_act_obj)) {
+            PyErr_SetString(PyExc_TypeError, "full_actions must be a contiguous NumPy array or None");
+            return NULL;
+        }
+        PyArrayObject* a = (PyArrayObject*)full_act_obj;
+        if (!PyArray_ISCONTIGUOUS(a)) {
+            PyErr_SetString(PyExc_ValueError, "full_actions must be contiguous");
+            return NULL;
+        }
+        if (PyArray_TYPE(a) == NPY_FLOAT32 && PyArray_NDIM(a) == 2 &&
+            PyArray_DIM(a, 0) == st->total_agents && PyArray_DIM(a, 1) == 2) {
+            ctx.full_actions = PyArray_DATA(a);
+            ctx.full_act_type = 1;
+        } else if (PyArray_TYPE(a) == NPY_INT32 && PyArray_SIZE(a) == st->total_agents) {
+            ctx.full_actions = PyArray_DATA(a);
+            ctx.full_act_type = 2;
+        } else if (PyArray_TYPE(a) == NPY_INT64 && PyArray_SIZE(a) == st->total_agents) {
+            ctx.full_actions = PyArray_DATA(a);
+            ctx.full_act_type = 3;
+        } else {
+            PyErr_SetString(PyExc_ValueError, "full_actions must be float32[total_agents, 2] or int32/int64[total_agents]");
+            return NULL;
+        }
+    }
+
+    PyObject* mask_obj = PyTuple_GetItem(args, 3);
+    if (mask_obj != Py_None) {
+        if (!PyArray_Check(mask_obj)) {
+            PyErr_SetString(PyExc_TypeError, "active_mask must be uint8/bool[B] or None");
+            return NULL;
+        }
+        PyArrayObject* ma = (PyArrayObject*)mask_obj;
+        if ((PyArray_TYPE(ma) != NPY_UINT8 && PyArray_TYPE(ma) != NPY_BOOL) ||
+            !PyArray_ISCONTIGUOUS(ma) || !PyArray_ISWRITEABLE(ma) ||
+            PyArray_NDIM(ma) != 1 || PyArray_DIM(ma, 0) != B) {
+            PyErr_SetString(PyExc_ValueError, "active_mask must be writeable contiguous uint8/bool[B]");
+            return NULL;
+        }
+        ctx.active_mask = (uint8_t*)PyArray_DATA(ma);
+    }
+
+    ctx.step_idx = (int)PyLong_AsLong(PyTuple_GetItem(args, 4));
+    int num_workers = (int)PyLong_AsLong(PyTuple_GetItem(args, 5));
+    if (PyErr_Occurred()) return NULL;
+    if (num_workers <= 0) num_workers = st->vec->num_workers;
+    if (num_workers < 1) num_workers = 1;
+
+    if (bbx_parse_optional_eval_outputs(
+            B,
+            PyTuple_GetItem(args, 6),
+            PyTuple_GetItem(args, 7),
+            PyTuple_GetItem(args, 8),
+            PyTuple_GetItem(args, 9),
+            &ctx.out_ego_obs, &ctx.obs_dim,
+            &ctx.out_snap, &ctx.max_agents,
+            &ctx.out_counts, &ctx.out_goals) < 0) {
+        return NULL;
+    }
+
+    int all_rand_free = 1;
+    for (int i = 0; i < B; i++) {
+        Drive* env = (Drive*)st->vec->envs[i];
+        if (!env) continue;
+        if (!bbx_drive_is_rand_free(env)) {
+            all_rand_free = 0;
+        }
+        // Validate discrete action indices before entering C threads to prevent OOB reads in move_dynamics
+        if (st->slots[i].active && env->action_type == 0) {
+            int max_act = (env->dynamics_model == JERK) ? 12 : 91;
+            if (ctx.ego_actions && (ctx.ego_act_type == 2 || ctx.ego_act_type == 3)) {
+                int64_t av = (ctx.ego_act_type == 2)
+                    ? (int64_t)((const int32_t*)ctx.ego_actions)[i]
+                    : ((const int64_t*)ctx.ego_actions)[i];
+                if (av < 0 || av >= max_act) {
+                    PyErr_Format(
+                        PyExc_ValueError,
+                        "Discrete ego_actions[%d]=%lld out of valid range [0, %d)",
+                        i, (long long)av, max_act
+                    );
+                    return NULL;
+                }
+            }
+            if (ctx.full_actions && (ctx.full_act_type == 2 || ctx.full_act_type == 3)) {
+                int na = env->active_agent_count;
+                int off = st->agent_offsets[i];
+                for (int a = 0; a < na; a++) {
+                    int64_t av = (ctx.full_act_type == 2)
+                        ? (int64_t)((const int32_t*)ctx.full_actions)[off + a]
+                        : ((const int64_t*)ctx.full_actions)[off + a];
+                    if (av < 0 || av >= max_act) {
+                        PyErr_Format(
+                            PyExc_ValueError,
+                            "Discrete full_actions[%d]=%lld out of valid range [0, %d)",
+                            off + a, (long long)av, max_act
+                        );
+                        return NULL;
+                    }
+                }
+            } else if (env->actions) {
+                int na = env->active_agent_count;
+                int ego_a = (ctx.ego_actions && (ctx.ego_act_type == 2 || ctx.ego_act_type == 3))
+                    ? st->slots[i].ego_action_idx : -1;
+                const int* acts = (const int*)env->actions;
+                for (int a = 0; a < na; a++) {
+                    if (a == ego_a) continue;
+                    if (acts[a] < 0 || acts[a] >= max_act) {
+                        PyErr_Format(
+                            PyExc_ValueError,
+                            "Discrete env[%d].actions[%d]=%d out of valid range [0, %d)",
+                            i, a, acts[a], max_act
+                        );
+                        return NULL;
+                    }
+                }
+            }
+        }
+    }
+
+    if (all_rand_free) {
+        Py_BEGIN_ALLOW_THREADS
+        if (num_workers > 1 && B >= 4) {
+            bbx_drive_parallel_for(B, num_workers, bbx_eval_batch_step_cb, &ctx);
+        } else {
+            for (int i = 0; i < B; i++) {
+                bbx_eval_batch_step_cb(i, &ctx);
+            }
+        }
+        Py_END_ALLOW_THREADS
+    } else {
+        for (int i = 0; i < B; i++) {
+            bbx_eval_batch_step_cb(i, &ctx);
+        }
+    }
+
+    int n_remaining = 0;
+    for (int i = 0; i < B; i++) {
+        if (st->slots[i].active) n_remaining++;
+    }
+    return PyLong_FromLong(n_remaining);
+}
+
+static PyObject* vec_eval_batch_finalize(PyObject* self, PyObject* args) {
+    (void)self;
+    if (PyTuple_Size(args) != 1) {
+        PyErr_SetString(PyExc_TypeError, "vec_eval_batch_finalize requires 1 arg: batch_state_cap");
+        return NULL;
+    }
+    BbxEvalBatchState* st = (BbxEvalBatchState*)PyCapsule_GetPointer(PyTuple_GetItem(args, 0), "bbx.eval_batch_state");
+    if (!st) return NULL;
+    int B = st->num_envs;
+
+    PyObject* py_list = PyList_New(B);
+    if (!py_list) return NULL;
+
+    for (int i = 0; i < B; i++) {
+        BbxEvalEnvSlot* s = &st->slots[i];
+        Drive* env = (Drive*)st->vec->envs[i];
+        if (!s->finalized) {
+            s->active = 0;
+            bbx_capture_eval_slot_final(env, s);
+        }
+        PyObject* ep_obj = bbx_build_eval_episode_return(&s->ep);
+        PyObject* comp_list = PyList_New(REWARD_COMPONENT_COUNT);
+        PyObject* comp_raw_list = PyList_New(REWARD_COMPONENT_COUNT);
+        if (!ep_obj || !comp_list || !comp_raw_list) {
+            Py_XDECREF(ep_obj); Py_XDECREF(comp_list); Py_XDECREF(comp_raw_list);
+            Py_DECREF(py_list);
+            return NULL;
+        }
+        for (int c = 0; c < REWARD_COMPONENT_COUNT; c++) {
+            PyObject* v0 = PyFloat_FromDouble(s->comp_totals[c]);
+            PyObject* v1 = PyFloat_FromDouble(s->comp_totals_raw[c]);
+            if (!v0 || !v1) {
+                Py_XDECREF(v0); Py_XDECREF(v1);
+                Py_DECREF(ep_obj); Py_DECREF(comp_list); Py_DECREF(comp_raw_list);
+                Py_DECREF(py_list);
+                return NULL;
+            }
+            PyList_SET_ITEM(comp_list, c, v0);
+            PyList_SET_ITEM(comp_raw_list, c, v1);
+        }
+        PyObject* log_obj;
+        if (s->has_ego_info) {
+            log_obj = Py_BuildValue(
+                "(ffffffffff)",
+                s->log_completion_rate, s->log_collision_rate, s->log_offroad_rate,
+                s->log_episode_return, s->log_score, s->log_lane_alignment_rate,
+                s->log_lane_distance_count, s->log_comfort_violations,
+                s->log_lane_aligned_steps, s->log_lane_distance_avg);
+        } else {
+            Py_INCREF(Py_None);
+            log_obj = Py_None;
+        }
+        PyObject* lanes_obj;
+        if (s->col_asset) {
+            lanes_obj = bbx_build_road_lanes_from_asset(s->col_asset);
+        } else {
+            Py_INCREF(Py_None);
+            lanes_obj = Py_None;
+        }
+        if (!log_obj || !lanes_obj) {
+            Py_DECREF(ep_obj); Py_DECREF(comp_list); Py_DECREF(comp_raw_list);
+            Py_XDECREF(log_obj); Py_XDECREF(lanes_obj);
+            Py_DECREF(py_list);
+            return NULL;
+        }
+        PyObject* item = PyTuple_New(8);
+        if (!item) {
+            Py_DECREF(ep_obj); Py_DECREF(comp_list); Py_DECREF(comp_raw_list);
+            Py_DECREF(log_obj); Py_DECREF(lanes_obj);
+            Py_DECREF(py_list);
+            return NULL;
+        }
+        PyObject* p_mid = PyLong_FromLong(s->actual_map_id);
+        PyObject* p_ego = PyLong_FromLong(s->ego_action_idx);
+        PyObject* p_tm = PyFloat_FromDouble(s->map_time_s);
+        if (!p_mid || !p_ego || !p_tm) {
+            Py_XDECREF(p_mid); Py_XDECREF(p_ego); Py_XDECREF(p_tm);
+            Py_DECREF(item);
+            Py_DECREF(ep_obj); Py_DECREF(comp_list); Py_DECREF(comp_raw_list);
+            Py_DECREF(log_obj); Py_DECREF(lanes_obj);
+            Py_DECREF(py_list);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(item, 0, p_mid);
+        PyTuple_SET_ITEM(item, 1, p_ego);
+        PyTuple_SET_ITEM(item, 2, p_tm);
+        PyTuple_SET_ITEM(item, 3, ep_obj);
+        PyTuple_SET_ITEM(item, 4, comp_list);
+        PyTuple_SET_ITEM(item, 5, comp_raw_list);
+        PyTuple_SET_ITEM(item, 6, log_obj);
+        PyTuple_SET_ITEM(item, 7, lanes_obj);
+        PyList_SET_ITEM(py_list, i, item);
+    }
+    return py_list;
 }
 
 // ============================================================================

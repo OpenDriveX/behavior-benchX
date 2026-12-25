@@ -1288,6 +1288,48 @@ def resolve_batch_size(
     return res
 
 
+def resolve_eval_batch_size(
+    batch_size: int | str | None = "auto",
+    *,
+    num_maps: int | None = None,
+    skip_observations: bool = False,
+    hw: HardwareProfile | None = None,
+) -> int:
+    """Resolve wavefront multi-map batch size for closed-loop custom-model evaluation.
+
+    Explicit positive integer overrides ALWAYS win. Under ``"auto"``, chooses a
+    conservative batch size scaled to available host RAM (respecting the 75% safety
+    margin) and effective physical CPU cores so parallel C simulation threads stay
+    saturated without memory pressure.
+    """
+    if not is_auto(batch_size):
+        if isinstance(batch_size, bool):
+            raise ValueError(f"batch_size must be 'auto' or a positive integer, got {batch_size!r}")
+        try:
+            n = int(batch_size)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"batch_size must be 'auto' or a positive integer, got {batch_size!r}") from exc
+        if n < 1:
+            raise ValueError(f"batch_size must be >= 1, got {n}")
+        return n
+
+    profile = probe_hardware() if hw is None else hw
+    avail_mib = max(0.0, profile.effective_ram_available_bytes / _MIB)
+    # Conservative 25% of currently available RAM for simultaneous C Drive envs + obs buffers
+    budget_mib = avail_mib * 0.25
+    per_env_mib = 3.0 if skip_observations else 14.0
+    ram_cap = max(1, int(budget_mib // per_env_mib))
+
+    # Scale with physical cores (2x cores keeps parallel C threads fed even as early-done
+    # maps finish mid-wavefront), rounded up to a clean multiple of 8, capped at 128.
+    eff_cores = max(1, profile.effective_physical_cores)
+    core_target = min(128, max(16, eff_cores * 2))
+    res = max(1, min(core_target, ram_cap, 128))
+    if num_maps is not None and num_maps > 0:
+        res = max(1, min(res, int(num_maps)))
+    return res
+
+
 def recommend_eval_config(
     *,
     planner_type: str = "pdm",
@@ -1513,6 +1555,7 @@ __all__ = [
     "resolve_vector_num_workers",
     "resolve_wosac_metric_workers",
     "resolve_batch_size",
+    "resolve_eval_batch_size",
     "recommend_eval_config",
     "recommend_realism_config",
 ]

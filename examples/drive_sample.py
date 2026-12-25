@@ -142,11 +142,11 @@ if __name__ == "__main__":
 
     train_config = dict(**args['train'], env=env_name)
 
-    args['wandb_project'] = "puffer_drive"
-    args['wandb_group'] = "your_wandb_group"
+    args['trackio_project'] = "puffer_drive"
+    args['trackio_group'] = "default"
     args['tag'] = "default_sample"
 
-    logger = pufferl.WandbLogger(args)
+    logger = pufferl.TrackioLogger(args)
     trainer = pufferl.PuffeRL(train_config, vecenv, policy,logger)
 
     while trainer.global_step < train_config['total_timesteps']:

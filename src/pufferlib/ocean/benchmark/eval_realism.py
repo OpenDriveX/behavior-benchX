@@ -487,6 +487,27 @@ def _record_state_step(env, state_bufs, map_sim, rollout_idx: int, step_idx: int
     if hasattr(env, "c_envs"):
         from pufferlib.ocean.drive import binding
 
+        if (
+            hasattr(binding, "vec_record_global_agent_state_step")
+            and map_sim["x"].flags.c_contiguous
+            and map_sim["x"].shape[0] == getattr(env, "num_agents", total_agents)
+            and state_bufs["id"].shape[0] == map_sim["x"].shape[0]
+        ):
+            id_buf = state_bufs["id"] if (rollout_idx == 0 and step_idx == 0) else None
+            binding.vec_record_global_agent_state_step(
+                env.c_envs,
+                int(rollout_idx),
+                int(step_idx),
+                map_sim["x"],
+                map_sim["y"],
+                map_sim["z"],
+                map_sim["heading"],
+                id_buf,
+            )
+            if id_buf is not None:
+                map_sim["id"][:] = id_buf[:total_agents, None, None]
+            return
+
         binding.vec_get_global_agent_state(
             env.c_envs,
             state_bufs["x"],
@@ -506,6 +527,17 @@ def _record_state_step(env, state_bufs, map_sim, rollout_idx: int, step_idx: int
     map_sim["z"][:, rollout_idx, step_idx] = st["z"][:total_agents]
     map_sim["heading"][:, rollout_idx, step_idx] = st["heading"][:total_agents]
     map_sim["id"][:, rollout_idx, step_idx] = st["id"][:total_agents]
+
+
+def _wosac_skip_metrics_safe(env) -> bool:
+    """Return True when skip_metrics=2 (skip metrics, keep GOAL_REMOVE) is bit-exact for WOSAC."""
+    return (
+        hasattr(env, "c_envs")
+        and getattr(env, "collision_behavior", 1) == 0
+        and getattr(env, "offroad_behavior", 1) == 0
+        and getattr(env, "goal_behavior", 0) in (2, 3)
+        and not getattr(env, "reward_conditioning", 0)
+    )
 
 
 _CONDITIONED_PLANNERS = (
@@ -596,10 +628,10 @@ def _run_ppo_family_rollouts(
     ).to(ppo_device)
     policy.eval()
 
-    # Load weights
-    ckpt = torch.load(weights_path, map_location=ppo_device, weights_only=False)
-    state_dict = ckpt.get("model_state_dict", ckpt.get("state_dict", ckpt))
-    new_sd = {k.removeprefix("module."): v for k, v in state_dict.items()}
+    # Load weights (Safetensors with legacy .pt fallback)
+    from pufferlib.checkpoints import load_weights_state_dict
+
+    new_sd = load_weights_state_dict(weights_path, device=ppo_device)
     result = policy.load_state_dict(new_sd, strict=False)
     if result.missing_keys:
         log.warning("%s missing keys: %s", missing_label, result.missing_keys)
@@ -620,7 +652,7 @@ def _run_ppo_family_rollouts(
         for step_idx in range(sim_steps):
             _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
 
-            with torch.no_grad():
+            with torch.inference_mode():
                 if total_agents <= ppo_batch_size:
                     ob_tensor = torch.as_tensor(obs[:total_agents]).float().to(ppo_device)
                     logits, _ = policy.forward_eval(ob_tensor, lstm_state)
@@ -793,145 +825,256 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
         }
         map_sim_valid = np.ones((total_agents, num_rollouts, sim_steps), dtype=bool)
 
-        if planner_type == "smart":
-            # Batched SMART inference: one forward pass for all maps
-            from pufferlib.hardware import resolve_batch_size, resolve_device
-            from pufferlib.planning.smart import BatchSMARTController, SMARTConfig, SMARTPlanner
-            ac_lb, ac_ub = action_config.bounds
+        saved_report_interval = getattr(env, "report_interval", 1)
+        saved_skip_metrics = int(getattr(env, "skip_metrics", 0))
+        enabled_skip_metrics = False
+        if _wosac_skip_metrics_safe(env):
+            from pufferlib.ocean.drive import binding as _drive_binding
 
-            smart_device_str = resolve_device(type_cfg.get("device", "auto"), workload="smart_inference")
-            smart_cfg = SMARTConfig(
-                weights_path=str(type_cfg.get("weights_path", "")),
-                device=smart_device_str,
-                temperature=float(type_cfg.get("temperature", 1.0)),
-                greedy=bool(type_cfg.get("greedy", False)),
-                repredict_interval=int(type_cfg.get("repredict_interval", 1)),
-            )
+            if hasattr(_drive_binding, "vec_set_skip_metrics"):
+                _drive_binding.vec_set_skip_metrics(env.c_envs, 2)
+                enabled_skip_metrics = True
+        if hasattr(env, "report_interval"):
+            env.report_interval = 0
 
-            planners = []
-            for i in range(env.num_envs):
-                planner = SMARTPlanner(
-                    env=env, agent_idx=0, action_lb=ac_lb, action_ub=ac_ub,
-                    config=smart_cfg, model=smart_model,
-                    motion_codebook_data=smart_codebooks[0] if smart_codebooks else None,
-                    map_codebook=smart_codebooks[1] if smart_codebooks else None,
-                    map_env_index=i,
+        try:
+            if planner_type == "smart":
+                # Batched SMART inference: one forward pass for all maps
+                from pufferlib.hardware import resolve_batch_size, resolve_device
+                from pufferlib.planning.smart import BatchSMARTController, SMARTConfig, SMARTPlanner
+                ac_lb, ac_ub = action_config.bounds
+
+                smart_device_str = resolve_device(type_cfg.get("device", "auto"), workload="smart_inference")
+                smart_cfg = SMARTConfig(
+                    weights_path=str(type_cfg.get("weights_path", "")),
+                    device=smart_device_str,
+                    temperature=float(type_cfg.get("temperature", 1.0)),
+                    greedy=bool(type_cfg.get("greedy", False)),
+                    repredict_interval=int(type_cfg.get("repredict_interval", 1)),
                 )
-                planners.append(planner)
 
-            model_dev = next(smart_model.parameters()).device
-            smart_chunk = resolve_batch_size(
-                type_cfg.get("batch_size", "auto"),
-                workload="smart_inference",
-                device=str(model_dev),
-            )
-            batch_ctrl = BatchSMARTController(
-                planners=planners,
-                model=smart_model,
-                device=model_dev,
-                greedy=smart_cfg.greedy,
-                temperature=smart_cfg.temperature,
-                inference_chunk_size=smart_chunk,
-            )
+                planners = []
+                for i in range(env.num_envs):
+                    planner = SMARTPlanner(
+                        env=env, agent_idx=0, action_lb=ac_lb, action_ub=ac_ub,
+                        config=smart_cfg, model=smart_model,
+                        motion_codebook_data=smart_codebooks[0] if smart_codebooks else None,
+                        map_codebook=smart_codebooks[1] if smart_codebooks else None,
+                        map_env_index=i,
+                    )
+                    planners.append(planner)
 
-            import time as _time
-            state_bufs = _alloc_state_bufs(env.num_agents)
-            for rollout_idx in range(num_rollouts):
-                obs, _ = env.reset()
-                batch_ctrl.reset()
-                _t_rollout = _time.perf_counter()
+                model_dev = next(smart_model.parameters()).device
+                smart_chunk = resolve_batch_size(
+                    type_cfg.get("batch_size", "auto"),
+                    workload="smart_inference",
+                    device=str(model_dev),
+                )
+                batch_ctrl = BatchSMARTController(
+                    planners=planners,
+                    model=smart_model,
+                    device=model_dev,
+                    greedy=smart_cfg.greedy,
+                    temperature=smart_cfg.temperature,
+                    inference_chunk_size=smart_chunk,
+                )
 
-                for step_idx in range(sim_steps):
-                    _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
+                import time as _time
+                state_bufs = _alloc_state_bufs(env.num_agents)
+                for rollout_idx in range(num_rollouts):
+                    obs, _ = env.reset()
+                    batch_ctrl.reset()
+                    _t_rollout = _time.perf_counter()
 
-                    actions = batch_ctrl.step(step_idx, env, obs)
-                    obs, rewards, dones, truncs, infos = env.step(actions[:total_agents])
+                    for step_idx in range(sim_steps):
+                        _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
 
+                        actions = batch_ctrl.step(step_idx, env, obs)
+                        obs, rewards, dones, truncs, infos = env.step(actions[:total_agents])
+
+                        if viz and viz_maps > 0:
+                            _render_viz_step(env, step_idx, rollout_idx, sim_steps, viz_maps, output_dir,
+                                             planners=planners)
+
+                        elapsed = _time.perf_counter() - _t_rollout
+                        avg_step = elapsed / (step_idx + 1)
+                        eta = avg_step * (sim_steps - step_idx - 1)
+                        log.info("  Rollout %d/%d  Step %d/%d  (%.1fs elapsed, ETA %.0fs)",
+                                 rollout_idx + 1, num_rollouts, step_idx + 1, sim_steps,
+                                 elapsed, eta)
+
+                    # Detect removed agents (x=-10000 means removed/invalid)
+                    map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
+
+                    # Create GIFs for this rollout
                     if viz and viz_maps > 0:
-                        _render_viz_step(env, step_idx, rollout_idx, sim_steps, viz_maps, output_dir,
-                                         planners=planners)
+                        _save_rollout_gifs(output_dir, rollout_idx, viz_maps, env.num_envs)
 
-                    elapsed = _time.perf_counter() - _t_rollout
-                    avg_step = elapsed / (step_idx + 1)
-                    eta = avg_step * (sim_steps - step_idx - 1)
-                    log.info("  Rollout %d/%d  Step %d/%d  (%.1fs elapsed, ETA %.0fs)",
-                             rollout_idx + 1, num_rollouts, step_idx + 1, sim_steps,
-                             elapsed, eta)
+                del batch_ctrl, planners
 
-                # Detect removed agents (x=-10000 means removed/invalid)
-                map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
-
-                # Create GIFs for this rollout
-                if viz and viz_maps > 0:
-                    _save_rollout_gifs(output_dir, rollout_idx, viz_maps, env.num_envs)
-
-            del batch_ctrl, planners
-
-        elif planner_type in _PPO_FAMILY_PLANNERS:
-            _run_ppo_family_rollouts(
-                env,
-                planner_type,
-                type_cfg,
-                num_rollouts,
-                sim_steps,
-                total_agents,
-                map_sim,
-                map_sim_valid,
-                viz=viz,
-                viz_maps=viz_maps,
-                output_dir=output_dir,
-            )
-
-        else:
-            # Sequential path for other planners (pdm, viz-enabled idm/cv, etc.)
-            step_fns = []
-            for i in range(env.num_envs):
-                cur = env.agent_offsets[i]
-                nxt = env.agent_offsets[i + 1]
-                n_agents = nxt - cur
-                fn = _create_all_agent_planner(
-                    planner_type, type_cfg, env, n_agents, action_config, episode_length,
-                    smart_model=smart_model, smart_codebooks=smart_codebooks,
-                    map_env_index=i,
+            elif planner_type in _PPO_FAMILY_PLANNERS:
+                _run_ppo_family_rollouts(
+                    env,
+                    planner_type,
+                    type_cfg,
+                    num_rollouts,
+                    sim_steps,
+                    total_agents,
+                    map_sim,
+                    map_sim_valid,
+                    viz=viz,
+                    viz_maps=viz_maps,
+                    output_dir=output_dir,
                 )
-                step_fns.append(fn)
 
-            state_bufs = _alloc_state_bufs(env.num_agents)
-            for rollout_idx in range(num_rollouts):
-                obs, _ = env.reset()
+            else:
+                # Sequential path for other planners (pdm, viz-enabled idm/cv, etc.)
+                step_fns = []
+                for i in range(env.num_envs):
+                    cur = env.agent_offsets[i]
+                    nxt = env.agent_offsets[i + 1]
+                    n_agents = nxt - cur
+                    fn = _create_all_agent_planner(
+                        planner_type, type_cfg, env, n_agents, action_config, episode_length,
+                        smart_model=smart_model, smart_codebooks=smart_codebooks,
+                        map_env_index=i,
+                    )
+                    step_fns.append(fn)
+
+                state_bufs = _alloc_state_bufs(env.num_agents)
+                for rollout_idx in range(num_rollouts):
+                    obs, _ = env.reset()
+                    for fn in step_fns:
+                        fn.reset()
+
+                    for step_idx in range(sim_steps):
+                        _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
+
+                        # Compute actions per map, then step all at once
+                        actions = np.zeros((total_agents, 2), dtype=np.float32)
+                        for i, fn in enumerate(step_fns):
+                            cur = env.agent_offsets[i]
+                            nxt = env.agent_offsets[i + 1]
+                            n_agents = nxt - cur
+                            map_obs = np.atleast_2d(obs[cur:nxt] if hasattr(obs, '__getitem__') else obs)
+                            map_actions = fn(step_idx, map_obs)
+                            map_actions = np.atleast_2d(map_actions)
+                            actions[cur:cur + min(map_actions.shape[0], n_agents)] = map_actions[:n_agents]
+
+                        obs, rewards, dones, truncs, infos = env.step(actions[:total_agents])
+
+                        if viz and viz_maps > 0:
+                            _render_viz_step(env, step_idx, rollout_idx, sim_steps, viz_maps, output_dir)
+
+                    # Detect removed agents (x=-10000 means removed/invalid)
+                    map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
+
+                    # Create GIFs for this rollout
+                    if viz and viz_maps > 0:
+                        _save_rollout_gifs(output_dir, rollout_idx, viz_maps, env.num_envs)
+
                 for fn in step_fns:
-                    fn.reset()
+                    del fn
+        finally:
+            if hasattr(env, "report_interval"):
+                env.report_interval = saved_report_interval
+            if enabled_skip_metrics:
+                from pufferlib.ocean.drive import binding as _drive_binding
 
-                for step_idx in range(sim_steps):
-                    _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
-
-                    # Compute actions per map, then step all at once
-                    actions = np.zeros((total_agents, 2), dtype=np.float32)
-                    for i, fn in enumerate(step_fns):
-                        cur = env.agent_offsets[i]
-                        nxt = env.agent_offsets[i + 1]
-                        n_agents = nxt - cur
-                        map_obs = np.atleast_2d(obs[cur:nxt] if hasattr(obs, '__getitem__') else obs)
-                        map_actions = fn(step_idx, map_obs)
-                        map_actions = np.atleast_2d(map_actions)
-                        actions[cur:cur + min(map_actions.shape[0], n_agents)] = map_actions[:n_agents]
-
-                    obs, rewards, dones, truncs, infos = env.step(actions[:total_agents])
-
-                    if viz and viz_maps > 0:
-                        _render_viz_step(env, step_idx, rollout_idx, sim_steps, viz_maps, output_dir)
-
-                # Detect removed agents (x=-10000 means removed/invalid)
-                map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
-
-                # Create GIFs for this rollout
-                if viz and viz_maps > 0:
-                    _save_rollout_gifs(output_dir, rollout_idx, viz_maps, env.num_envs)
-
-            for fn in step_fns:
-                del fn
+                _drive_binding.vec_set_skip_metrics(env.c_envs, saved_skip_metrics)
 
     return gt, map_sim, map_sim_valid, agent_state, road_edges
+
+
+def collect_custom_policy_rollouts(
+    env,
+    policy_fn,
+    num_rollouts: int = 32,
+    sim_steps: int = 81,
+    *,
+    requires_observations: bool | None = None,
+):
+    """Collect multi-rollout WOSAC trajectories for an external custom policy.
+
+    Automatically accelerates all non-policy simulator work using parallel C
+    ``vec_step`` / ``vec_reset`` threads, ``skip_metrics=2`` (keeps GOAL_REMOVE),
+    disabled ``vec_log`` (``report_interval=0``), parallel direct C trajectory
+    recording (``vec_record_global_agent_state_step``), and optional
+    ``skip_observations=True`` when ``requires_observations=False``.
+
+    Args:
+        env: Batched ``Drive`` environment (with ``control_mode="control_wosac"``).
+        policy_fn: Callable ``(step_idx, env, obs) -> actions`` returning an array
+            of shape ``(env.num_agents, 2)`` (continuous) or ``(env.num_agents,)`` (discrete).
+            If ``policy_fn`` has a ``.reset()`` method, it is called before each rollout.
+        num_rollouts: Number of WOSAC rollouts (default 32).
+        sim_steps: Number of recorded timesteps per rollout (default 81).
+        requires_observations: Override whether Drive computes RL observations. If None,
+            defaults to ``bool(getattr(policy_fn, "requires_observations", True))``.
+
+    Returns:
+        Tuple ``(gt, map_sim, map_sim_valid, agent_state, road_edges)`` ready for
+        ``WOSACEvaluator.compute_metrics(...)``.
+    """
+    from pufferlib.ocean.drive import binding
+
+    if requires_observations is None:
+        requires_observations = bool(getattr(policy_fn, "requires_observations", True))
+
+    saved_report_interval = getattr(env, "report_interval", 1)
+    saved_skip_obs = bool(getattr(env, "skip_observations", False))
+    saved_skip_metrics = int(getattr(env, "skip_metrics", 0))
+    enabled_skip_metrics = False
+    toggled_skip_obs = False
+
+    if _wosac_skip_metrics_safe(env) and hasattr(binding, "vec_set_skip_metrics"):
+        binding.vec_set_skip_metrics(env.c_envs, 2)
+        enabled_skip_metrics = True
+    if not requires_observations and hasattr(env, "c_envs") and not saved_skip_obs:
+        binding.vec_set_skip_observations(env.c_envs, 1)
+        toggled_skip_obs = True
+    if hasattr(env, "report_interval"):
+        env.report_interval = 0
+
+    try:
+        obs, _ = env.reset()
+        total_agents = env.num_agents
+        gt = env.get_ground_truth_trajectories()
+        agent_state = env.get_global_agent_state()
+        road_edges = env.get_road_edge_polylines()
+
+        map_sim = {
+            "x": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+            "y": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+            "z": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+            "heading": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+            "id": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.int32),
+        }
+        map_sim_valid = np.ones((total_agents, num_rollouts, sim_steps), dtype=bool)
+        state_bufs = _alloc_state_bufs(total_agents)
+        reset_cb = getattr(policy_fn, "reset", None)
+
+        for rollout_idx in range(num_rollouts):
+            if rollout_idx > 0:
+                obs, _ = env.reset()
+            if callable(reset_cb):
+                reset_cb()
+
+            for step_idx in range(sim_steps):
+                _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
+                actions = policy_fn(step_idx, env, None if not requires_observations else obs)
+                obs, _, _, _, _ = env.step(actions)
+
+            map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
+
+        return gt, map_sim, map_sim_valid, agent_state, road_edges
+    finally:
+        if hasattr(env, "report_interval"):
+            env.report_interval = saved_report_interval
+        if enabled_skip_metrics:
+            binding.vec_set_skip_metrics(env.c_envs, saved_skip_metrics)
+        if toggled_skip_obs:
+            binding.vec_set_skip_observations(env.c_envs, 0)
 
 
 # ---------------------------------------------------------------------------

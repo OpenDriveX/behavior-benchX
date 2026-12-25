@@ -207,14 +207,9 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
             policy = LSTMWrapper(mock_env, base, input_size=hidden_size, hidden_size=hidden_size)
             policy = policy.to(self._device)
 
-            checkpoint = torch.load(weight_path, map_location=self._device, weights_only=False)
-            if "model_state_dict" in checkpoint:
-                sd = checkpoint["model_state_dict"]
-            elif "state_dict" in checkpoint:
-                sd = checkpoint["state_dict"]
-            else:
-                sd = checkpoint
-            cleaned = {k.removeprefix("module."): v for k, v in sd.items()}
+            from pufferlib.checkpoints import load_weights_state_dict
+
+            cleaned = load_weights_state_dict(weight_path, device=self._device)
             policy.load_state_dict(cleaned, strict=False)
             policy.eval()
 

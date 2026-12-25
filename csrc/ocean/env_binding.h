@@ -516,7 +516,7 @@ static PyObject *vec_reset(PyObject *self, PyObject *args) {
     if (all_rand_free) {
         Py_BEGIN_ALLOW_THREADS
 #ifdef BBX_DRIVE_PARALLEL_FOR
-        if (vec->num_workers > 1 && vec->num_envs >= 8) {
+        if (vec->num_workers > 1 && vec->num_envs >= 4) {
             BBX_DRIVE_PARALLEL_FOR(vec->num_envs, vec->num_workers, bbx_vec_reset_cb, vec->envs);
         } else
 #endif
@@ -565,8 +565,15 @@ static PyObject *vec_step(PyObject *self, PyObject *arg) {
     }
     if (all_rand_free) {
         Py_BEGIN_ALLOW_THREADS
-        for (int i = 0; i < vec->num_envs; i++) {
-            c_step(vec->envs[i]);
+#ifdef BBX_VEC_STEP_PARALLEL_FOR
+        if (vec->num_workers > 1 && vec->num_envs >= 4) {
+            BBX_VEC_STEP_PARALLEL_FOR(vec->num_envs, vec->num_workers, bbx_vec_step_cb, vec->envs);
+        } else
+#endif
+        {
+            for (int i = 0; i < vec->num_envs; i++) {
+                c_step(vec->envs[i]);
+            }
         }
         Py_END_ALLOW_THREADS
         Py_RETURN_NONE;
@@ -714,9 +721,16 @@ static PyObject* vec_close(PyObject* self, PyObject* args) {
     }
 
     Py_BEGIN_ALLOW_THREADS
-    for (int i = 0; i < vec->num_envs; i++) {
-        c_close(vec->envs[i]);
-        free(vec->envs[i]);
+#ifdef BBX_VEC_CLOSE_PARALLEL_FOR
+    if (vec->num_workers > 1 && vec->num_envs >= 8) {
+        BBX_VEC_CLOSE_PARALLEL_FOR(vec->num_envs, vec->num_workers, bbx_vec_close_cb, vec->envs);
+    } else
+#endif
+    {
+        for (int i = 0; i < vec->num_envs; i++) {
+            c_close(vec->envs[i]);
+            free(vec->envs[i]);
+        }
     }
     free(vec->envs);
     free(vec);

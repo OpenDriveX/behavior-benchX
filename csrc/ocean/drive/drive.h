@@ -579,6 +579,7 @@ typedef struct LazySegSlab {
 
 typedef struct MapAsset {
     int refcount;
+    uint64_t asset_uid;
     char *map_path;
     int sdc_track_index;
     int num_tracks_to_predict;
@@ -751,6 +752,7 @@ struct Drive {
     int skip_metrics;            // 1 during WOSAC trajectories-only rollouts when collision/offroad/goal_continue are no-ops
     int pdm_ego_only_idx;        // >=0 during vec_rollout_pdm: non-ego agents skip unread lane/reward work
     int obs_ego_only_idx;        // >=0 during eval with C-native traffic: compute_observations only updates ego row
+    int routes_dirty;            // 1 when lazy IDM route build is pending for active MOVEMENT_IDM agents
     unsigned char entities_borrowed; // 1 when env->entities is borrowed from a worker arena (do not free in c_close)
 };
 
@@ -3469,6 +3471,8 @@ static void map_asset_build_obs_locked(MapAsset *asset) {
     pthread_mutex_unlock(&asset->lazy_mutex);
 }
 
+static uint64_t g_map_asset_uid_seq = 0;
+
 static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
     size_t raw_size = 0;
     unsigned char *raw = _slurp_file(filename, &raw_size);
@@ -3482,6 +3486,7 @@ static MapAsset *_map_asset_build_ex(const char *filename, uint64_t *out_hash) {
     MapAsset *asset = (MapAsset *)calloc(1, sizeof(MapAsset));
     if (!asset) { free(raw); return NULL; }
     asset->refcount = 1;
+    asset->asset_uid = __atomic_add_fetch(&g_map_asset_uid_seq, 1, __ATOMIC_RELAXED);
     asset->map_path = strdup(filename);
     if (!asset->map_path) goto fail;
 
@@ -3997,107 +4002,283 @@ static MapAsset *map_asset_get_or_load(const char *filename) {
     return built;
 }
 
-// Fork-safe, zero-semaphore dynamic work-stealing parallel_for over [0, n).
-// Spawns (nthreads - 1) transient pthreads and joins all before returning.
+// Fork-safe persistent spin+condvar dynamic work-stealing thread pool over [0, n).
+// Avoids per-step pthread_create/pthread_join syscall overhead (~1ms/step) during
+// multi-map wavefront evaluation and WOSAC stepping while consuming 0% idle CPU.
 typedef void (*bbx_pfor_fn)(int idx, void *ctx);
 typedef void (*bbx_pfor_tid_fn)(int idx, int worker_id, void *ctx);
-typedef struct BbxPForState {
+
+#define BBX_POOL_MAX_BG 127
+
+static inline void bbx_cpu_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
+typedef struct __attribute__((aligned(64))) BbxPoolWorker {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    pthread_t thread;
+    uint64_t target_gen;
+    int sleeping;
+    int shutdown;
+    int wid;
+} BbxPoolWorker;
+
+typedef struct BbxThreadPool {
+    pthread_mutex_t dispatch_mutex;
+    pthread_mutex_t done_mutex;
+    pthread_cond_t done_cond;
+    int num_spawned;
+    int shutdown;
     int n;
-    int next_idx;
     bbx_pfor_fn fn;
     bbx_pfor_tid_fn tid_fn;
     void *ctx;
-} BbxPForState;
+    int next_idx;
+    int remaining;
+    BbxPoolWorker workers[BBX_POOL_MAX_BG];
+} BbxThreadPool;
 
-typedef struct BbxPForWorkerArg {
-    BbxPForState *st;
-    int worker_id;
-} BbxPForWorkerArg;
+static BbxThreadPool g_bbx_pool = {
+    .dispatch_mutex = PTHREAD_MUTEX_INITIALIZER,
+    .done_mutex = PTHREAD_MUTEX_INITIALIZER,
+    .done_cond = PTHREAD_COND_INITIALIZER,
+    .num_spawned = 0,
+    .shutdown = 0,
+    .n = 0,
+    .fn = NULL,
+    .tid_fn = NULL,
+    .ctx = NULL,
+    .next_idx = 0,
+    .remaining = 0,
+};
 
-static void *_bbx_pfor_worker(void *arg) {
-    BbxPForState *st = (BbxPForState *)arg;
+static pthread_once_t g_bbx_pool_once = PTHREAD_ONCE_INIT;
+static __thread int g_bbx_in_pool_worker = 0;
+
+static void _bbx_pool_atfork_prepare(void) {
+    pthread_mutex_lock(&g_bbx_pool.dispatch_mutex);
+    pthread_mutex_lock(&g_bbx_pool.done_mutex);
+    for (int k = 0; k < g_bbx_pool.num_spawned; k++) {
+        pthread_mutex_lock(&g_bbx_pool.workers[k].mutex);
+    }
+}
+
+static void _bbx_pool_atfork_parent(void) {
+    for (int k = g_bbx_pool.num_spawned - 1; k >= 0; k--) {
+        pthread_mutex_unlock(&g_bbx_pool.workers[k].mutex);
+    }
+    pthread_mutex_unlock(&g_bbx_pool.done_mutex);
+    pthread_mutex_unlock(&g_bbx_pool.dispatch_mutex);
+}
+
+static void _bbx_pool_atfork_child(void) {
+    pthread_mutex_init(&g_bbx_pool.dispatch_mutex, NULL);
+    pthread_mutex_init(&g_bbx_pool.done_mutex, NULL);
+    pthread_cond_init(&g_bbx_pool.done_cond, NULL);
+    int prev = g_bbx_pool.num_spawned;
+    for (int k = 0; k < prev; k++) {
+        pthread_mutex_init(&g_bbx_pool.workers[k].mutex, NULL);
+        pthread_cond_init(&g_bbx_pool.workers[k].cond, NULL);
+        g_bbx_pool.workers[k].target_gen = 0;
+        g_bbx_pool.workers[k].sleeping = 0;
+        g_bbx_pool.workers[k].shutdown = 0;
+    }
+    g_bbx_pool.num_spawned = 0;
+    g_bbx_pool.shutdown = 0;
+    g_bbx_pool.next_idx = 0;
+    g_bbx_pool.remaining = 0;
+    g_bbx_in_pool_worker = 0;
+}
+
+static void _bbx_pool_shutdown_atexit(void) {
+    pthread_mutex_lock(&g_bbx_pool.dispatch_mutex);
+    __atomic_store_n(&g_bbx_pool.shutdown, 1, __ATOMIC_RELEASE);
+    int spawned = g_bbx_pool.num_spawned;
+    for (int k = 0; k < spawned; k++) {
+        BbxPoolWorker *w = &g_bbx_pool.workers[k];
+        pthread_mutex_lock(&w->mutex);
+        __atomic_store_n(&w->shutdown, 1, __ATOMIC_SEQ_CST);
+        pthread_cond_signal(&w->cond);
+        pthread_mutex_unlock(&w->mutex);
+    }
+    for (int k = 0; k < spawned; k++) {
+        pthread_join(g_bbx_pool.workers[k].thread, NULL);
+    }
+    g_bbx_pool.num_spawned = 0;
+    pthread_mutex_unlock(&g_bbx_pool.dispatch_mutex);
+}
+
+static void _bbx_pool_init_once(void) {
+    pthread_atfork(_bbx_pool_atfork_prepare, _bbx_pool_atfork_parent, _bbx_pool_atfork_child);
+    atexit(_bbx_pool_shutdown_atexit);
+}
+
+static void *_bbx_pool_worker_main(void *arg) {
+    BbxPoolWorker *w = (BbxPoolWorker *)arg;
+    int wid = w->wid;
+    uint64_t seen_gen = 0;
+    g_bbx_in_pool_worker = 1;
+
     for (;;) {
-        int i = __atomic_fetch_add(&st->next_idx, 1, __ATOMIC_RELAXED);
-        if (i >= st->n) break;
-        st->fn(i, st->ctx);
+        uint64_t gen = __atomic_load_n(&w->target_gen, __ATOMIC_ACQUIRE);
+        if (gen == seen_gen && !__atomic_load_n(&w->shutdown, __ATOMIC_ACQUIRE)) {
+            for (int spin = 0; spin < 4000; spin++) {
+                bbx_cpu_pause();
+                gen = __atomic_load_n(&w->target_gen, __ATOMIC_ACQUIRE);
+                if (gen != seen_gen || __atomic_load_n(&w->shutdown, __ATOMIC_ACQUIRE)) {
+                    break;
+                }
+            }
+        }
+        if (gen == seen_gen && !__atomic_load_n(&w->shutdown, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&w->mutex);
+            __atomic_store_n(&w->sleeping, 1, __ATOMIC_SEQ_CST);
+            while ((gen = __atomic_load_n(&w->target_gen, __ATOMIC_SEQ_CST)) == seen_gen &&
+                   !__atomic_load_n(&w->shutdown, __ATOMIC_SEQ_CST)) {
+                pthread_cond_wait(&w->cond, &w->mutex);
+            }
+            __atomic_store_n(&w->sleeping, 0, __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&w->mutex);
+        }
+        if (__atomic_load_n(&w->shutdown, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+        seen_gen = gen;
+
+        int n = g_bbx_pool.n;
+        bbx_pfor_fn fn = g_bbx_pool.fn;
+        bbx_pfor_tid_fn tid_fn = g_bbx_pool.tid_fn;
+        void *ctx = g_bbx_pool.ctx;
+        for (;;) {
+            int i = __atomic_fetch_add(&g_bbx_pool.next_idx, 1, __ATOMIC_RELAXED);
+            if (i >= n) break;
+            if (fn) {
+                fn(i, ctx);
+            } else {
+                tid_fn(i, wid, ctx);
+            }
+        }
+        if (__atomic_sub_fetch(&g_bbx_pool.remaining, 1, __ATOMIC_ACQ_REL) == 0) {
+            pthread_mutex_lock(&g_bbx_pool.done_mutex);
+            pthread_cond_signal(&g_bbx_pool.done_cond);
+            pthread_mutex_unlock(&g_bbx_pool.done_mutex);
+        }
     }
     return NULL;
 }
 
-static void *_bbx_pfor_tid_worker(void *arg) {
-    BbxPForWorkerArg *wa = (BbxPForWorkerArg *)arg;
-    BbxPForState *st = wa->st;
-    int wid = wa->worker_id;
-    for (;;) {
-        int i = __atomic_fetch_add(&st->next_idx, 1, __ATOMIC_RELAXED);
-        if (i >= st->n) break;
-        st->tid_fn(i, wid, st->ctx);
+static void _bbx_pool_dispatch(int n, int num_workers, bbx_pfor_fn fn, bbx_pfor_tid_fn tid_fn, void *ctx) {
+    if (n <= 0) return;
+    int nt = num_workers;
+    if (nt > n) nt = n;
+    if (nt > BBX_POOL_MAX_BG + 1) nt = BBX_POOL_MAX_BG + 1;
+    if (nt <= 1 || g_bbx_in_pool_worker) {
+        for (int i = 0; i < n; i++) {
+            if (fn) fn(i, ctx);
+            else tid_fn(i, 0, ctx);
+        }
+        return;
     }
-    return NULL;
+
+    pthread_once(&g_bbx_pool_once, _bbx_pool_init_once);
+    pthread_mutex_lock(&g_bbx_pool.dispatch_mutex);
+
+    if (__atomic_load_n(&g_bbx_pool.shutdown, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&g_bbx_pool.dispatch_mutex);
+        for (int i = 0; i < n; i++) {
+            if (fn) fn(i, ctx);
+            else tid_fn(i, 0, ctx);
+        }
+        return;
+    }
+
+    int want_bg = nt - 1;
+    while (g_bbx_pool.num_spawned < want_bg) {
+        int k = g_bbx_pool.num_spawned;
+        BbxPoolWorker *w = &g_bbx_pool.workers[k];
+        pthread_mutex_init(&w->mutex, NULL);
+        pthread_cond_init(&w->cond, NULL);
+        w->target_gen = 0;
+        w->sleeping = 0;
+        w->shutdown = 0;
+        w->wid = k + 1;
+        if (pthread_create(&w->thread, NULL, _bbx_pool_worker_main, w) == 0) {
+            g_bbx_pool.num_spawned++;
+        } else {
+            pthread_cond_destroy(&w->cond);
+            pthread_mutex_destroy(&w->mutex);
+            break;
+        }
+    }
+    int active_bg = (want_bg < g_bbx_pool.num_spawned) ? want_bg : g_bbx_pool.num_spawned;
+    if (active_bg <= 0) {
+        pthread_mutex_unlock(&g_bbx_pool.dispatch_mutex);
+        for (int i = 0; i < n; i++) {
+            if (fn) fn(i, ctx);
+            else tid_fn(i, 0, ctx);
+        }
+        return;
+    }
+
+    // Publish job descriptors before waking ONLY workers [0, active_bg).
+    // Because every woken worker must decrement `remaining` before dispatch returns,
+    // no thread can ever observe a stale or overwritten job descriptor.
+    g_bbx_pool.n = n;
+    g_bbx_pool.fn = fn;
+    g_bbx_pool.tid_fn = tid_fn;
+    g_bbx_pool.ctx = ctx;
+    __atomic_store_n(&g_bbx_pool.next_idx, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bbx_pool.remaining, active_bg, __ATOMIC_RELEASE);
+
+    for (int k = 0; k < active_bg; k++) {
+        BbxPoolWorker *w = &g_bbx_pool.workers[k];
+        __atomic_fetch_add(&w->target_gen, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&w->sleeping, __ATOMIC_SEQ_CST)) {
+            pthread_mutex_lock(&w->mutex);
+            pthread_cond_signal(&w->cond);
+            pthread_mutex_unlock(&w->mutex);
+        }
+    }
+
+    // Main thread acts as worker_id = 0
+    for (;;) {
+        int i = __atomic_fetch_add(&g_bbx_pool.next_idx, 1, __ATOMIC_RELAXED);
+        if (i >= n) break;
+        if (fn) fn(i, ctx);
+        else tid_fn(i, 0, ctx);
+    }
+
+    // Brief spin wait before condvar sleep for microsecond-scale completion
+    if (__atomic_load_n(&g_bbx_pool.remaining, __ATOMIC_ACQUIRE) > 0) {
+        for (int spin = 0; spin < 4000; spin++) {
+            bbx_cpu_pause();
+            if (__atomic_load_n(&g_bbx_pool.remaining, __ATOMIC_ACQUIRE) == 0) break;
+        }
+    }
+    if (__atomic_load_n(&g_bbx_pool.remaining, __ATOMIC_ACQUIRE) > 0) {
+        pthread_mutex_lock(&g_bbx_pool.done_mutex);
+        while (__atomic_load_n(&g_bbx_pool.remaining, __ATOMIC_ACQUIRE) > 0) {
+            pthread_cond_wait(&g_bbx_pool.done_cond, &g_bbx_pool.done_mutex);
+        }
+        pthread_mutex_unlock(&g_bbx_pool.done_mutex);
+    }
+
+    pthread_mutex_unlock(&g_bbx_pool.dispatch_mutex);
 }
 
 static void bbx_drive_parallel_for(int n, int num_workers, bbx_pfor_fn fn, void *ctx) {
-    if (n <= 0) return;
-    int nt = num_workers;
-    if (nt > n) nt = n;
-    if (nt <= 1) {
-        for (int i = 0; i < n; i++) fn(i, ctx);
-        return;
-    }
-    if (nt > 128) nt = 128;
-    BbxPForState st;
-    st.n = n;
-    st.next_idx = 0;
-    st.fn = fn;
-    st.tid_fn = NULL;
-    st.ctx = ctx;
-    pthread_t tids[128];
-    int spawned = 0;
-    for (int t = 0; t < nt - 1; t++) {
-        if (pthread_create(&tids[spawned], NULL, _bbx_pfor_worker, &st) == 0) {
-            spawned++;
-        } else {
-            break;
-        }
-    }
-    _bbx_pfor_worker(&st);
-    for (int t = 0; t < spawned; t++) {
-        pthread_join(tids[t], NULL);
-    }
+    _bbx_pool_dispatch(n, num_workers, fn, NULL, ctx);
 }
 
 static void bbx_drive_parallel_for_tid(int n, int num_workers, bbx_pfor_tid_fn fn, void *ctx) {
-    if (n <= 0) return;
-    int nt = num_workers;
-    if (nt > n) nt = n;
-    if (nt <= 1) {
-        for (int i = 0; i < n; i++) fn(i, 0, ctx);
-        return;
-    }
-    if (nt > 128) nt = 128;
-    BbxPForState st;
-    st.n = n;
-    st.next_idx = 0;
-    st.fn = NULL;
-    st.tid_fn = fn;
-    st.ctx = ctx;
-    pthread_t tids[128];
-    BbxPForWorkerArg wargs[128];
-    int spawned = 0;
-    for (int t = 0; t < nt - 1; t++) {
-        wargs[spawned].st = &st;
-        wargs[spawned].worker_id = spawned + 1;
-        if (pthread_create(&tids[spawned], NULL, _bbx_pfor_tid_worker, &wargs[spawned]) == 0) {
-            spawned++;
-        } else {
-            break;
-        }
-    }
-    BbxPForWorkerArg main_arg = { &st, 0 };
-    _bbx_pfor_tid_worker(&main_arg);
-    for (int t = 0; t < spawned; t++) {
-        pthread_join(tids[t], NULL);
-    }
+    _bbx_pool_dispatch(n, num_workers, NULL, fn, ctx);
 }
 
 static void attach_map_asset_to_env(Drive *env, MapAsset *asset) {
@@ -4132,6 +4313,7 @@ void init(Drive *env) {
     env->skip_metrics = 0;
     env->pdm_ego_only_idx = -1;
     env->obs_ego_only_idx = -1;
+    env->routes_dirty = 0;
 
     if (env->placeholder_agents == 0) {
         if (env->map_asset != NULL) {
@@ -4186,6 +4368,7 @@ static int init_clone_from_env(Drive *env, Drive *src) {
     env->skip_metrics = 0;
     env->pdm_ego_only_idx = -1;
     env->obs_ego_only_idx = -1;
+    env->routes_dirty = 0;
     MapAsset *asset = map_asset_retain(src->map_asset);
     attach_map_asset_to_env(env, asset);
     // Copy post-init entity header state (width/length shrink, init_goal, active_agent, etc.)
@@ -4856,6 +5039,7 @@ BBX_DRIVE_TARGET_AVX2 static int bbx_drive_collect_partners_avx2(
 #endif
 
 void compute_observations(Drive *env) {
+    if (!env->observations) return;
     map_asset_ensure_obs(env);
     int ego_dim = (env->dynamics_model == JERK || env->emit_jerk_ego_obs) ? EGO_FEATURES_JERK : EGO_FEATURES_CLASSIC;
     int extra = env->include_global_state ? GLOBAL_STATE_FEATURES : 0;
@@ -5843,6 +6027,7 @@ static inline void sample_agent_creward(Drive *env, int agent_idx) {
 
 void c_reset(Drive *env) {
     env->timestep = env->init_steps;
+    env->routes_dirty = 0;
     // TODO: check if this is correct here
     // memset(env->terminals, 0, env->active_agent_count * sizeof(unsigned char));
 
@@ -5890,7 +6075,13 @@ void c_reset(Drive *env) {
             sample_agent_creward(env, agent_idx);
         }
     }
-    if (!env->skip_metrics) {
+    int can_skip_reset_metrics = (
+        env->skip_metrics &&
+        env->collision_behavior == 0 &&
+        env->offroad_behavior == 0 &&
+        !env->reward_conditioning
+    );
+    if (!can_skip_reset_metrics || !env->skip_observations) {
         // Pack collision actors once for reset metrics (same exact order as c_step)
         PackedCollSoA reset_coll_soa;
         reset_coll_soa.count = 0;
@@ -5925,9 +6116,28 @@ void c_reset(Drive *env) {
                 reset_coll_soa.r[cnt + p] = 0.0f;
             }
         }
-        for (int x = 0; x < env->active_agent_count; x++) {
-            int agent_idx = env->active_agent_indices[x];
-            compute_agent_metrics_ex(env, agent_idx, x, &reset_coll_soa);
+        if (can_skip_reset_metrics) {
+            // WOSAC obs=ON fast path: compute exact collision_state for obs[5] while
+            // skipping unread 25-cell lane distance/alignment searches.
+            map_asset_ensure_grid(env);
+            for (int x = 0; x < env->active_agent_count; x++) {
+                int agent_idx = env->active_agent_indices[x];
+                Entity *cur = &env->entities[agent_idx];
+                cur->collision_state = 0;
+                if (cur->x == INVALID_POSITION) continue;
+                int collided = 0;
+                if (collision_check_soa(&reset_coll_soa, env, agent_idx) != -1) {
+                    collided = VEHICLE_COLLISION;
+                } else if (check_offroad_only_fast(env, agent_idx)) {
+                    collided = OFFROAD;
+                }
+                cur->collision_state = collided;
+            }
+        } else {
+            for (int x = 0; x < env->active_agent_count; x++) {
+                int agent_idx = env->active_agent_indices[x];
+                compute_agent_metrics_ex(env, agent_idx, x, &reset_coll_soa);
+            }
         }
     }
     if (!env->skip_observations) {
@@ -6476,6 +6686,18 @@ void build_lane_routes(Drive* env) {
     for (int i = 0; i < env->num_objects; i++) {
         if (env->entities[i].route_size == 0) {
             build_route_for_agent(env, i);
+        }
+    }
+}
+
+static inline void bbx_ensure_idm_routes(Drive* env) {
+    if (__builtin_expect(!env->routes_dirty, 1)) return;
+    env->routes_dirty = 0;
+    for (int i = 0; i < env->active_agent_count; i++) {
+        int agent_idx = env->active_agent_indices[i];
+        Entity* e = &env->entities[agent_idx];
+        if (e->movement_mode == MOVEMENT_IDM && e->route_size == 0) {
+            build_route_for_agent(env, agent_idx);
         }
     }
 }
@@ -7734,6 +7956,8 @@ void c_step(Drive *env) {
         return;
     }
 
+    bbx_ensure_idm_routes(env);
+
     // Pack L1-resident actor kinematics once when any static or active agent uses IDM,
     // updating only each moved agent's slot in O(1) so find_lead_on_route avoids 2KB Entity strides.
     int any_idm = (env->idm_others && env->expert_static_agent_count > 0);
@@ -7895,17 +8119,72 @@ void c_step(Drive *env) {
         }
     }
 
-    if (env->skip_metrics) {
+    if (env->skip_metrics &&
+        env->collision_behavior == 0 &&
+        env->offroad_behavior == 0 &&
+        !env->reward_conditioning &&
+        (env->skip_observations ||
+         (env->skip_metrics == 2 &&
+          (env->goal_behavior == GOAL_REMOVE ||
+           env->goal_behavior == GOAL_STOP ||
+           env->goal_behavior == GOAL_CONTINUE)))) {
+        const int need_obs_collision = !env->skip_observations;
+        PackedCollSoA fast_coll_soa;
+        fast_coll_soa.count = 0;
+        if (need_obs_collision) {
+            int n_act = env->num_actors;
+            int act_cnt = env->active_agent_count;
+            const int *act_idx = env->active_agent_indices;
+            const int *sta_idx = env->static_agent_indices;
+            Entity *ents = env->entities;
+            int cnt = 0;
+            for (int j = 0; j < n_act && cnt < MAX_AGENTS; j++) {
+                int idx = (j < act_cnt) ? act_idx[j] : sta_idx[j - act_cnt];
+                if (idx == -1) continue;
+                Entity *e = &ents[idx];
+                if (e->respawn_timestep != -1) continue;
+                float hl = e->length * 0.5f;
+                float hw = e->width * 0.5f;
+                fast_coll_soa.x[cnt] = e->x;
+                fast_coll_soa.y[cnt] = e->y;
+                fast_coll_soa.hl[cnt] = hl;
+                fast_coll_soa.hw[cnt] = hw;
+                fast_coll_soa.hx[cnt] = e->heading_x;
+                fast_coll_soa.hy[cnt] = e->heading_y;
+                fast_coll_soa.r[cnt] = sqrtf(hl * hl + hw * hw);
+                fast_coll_soa.idx[cnt] = idx;
+                cnt++;
+            }
+            fast_coll_soa.count = cnt;
+            for (int p = 0; p < 8; p++) {
+                fast_coll_soa.x[cnt + p] = NAN;
+                fast_coll_soa.y[cnt + p] = NAN;
+                fast_coll_soa.r[cnt + p] = 0.0f;
+            }
+            map_asset_ensure_grid(env);
+        }
         if (env->skip_metrics == 2 &&
-            (env->goal_behavior == GOAL_REMOVE || env->goal_behavior == GOAL_STOP)) {
+            (env->goal_behavior == GOAL_REMOVE ||
+             env->goal_behavior == GOAL_STOP ||
+             env->goal_behavior == GOAL_CONTINUE)) {
             const float eff_gr = env->goal_radius;
             const float eff_gs = env->goal_speed;
             for (int i = 0; i < env->active_agent_count; i++) {
                 int agent_idx = env->active_agent_indices[i];
                 Entity *cur = &env->entities[agent_idx];
+                cur->collision_state = 0;
                 if (cur->removed == 1 || cur->stopped == 1) {
                     env->terminals[i] = 1;
                     continue;
+                }
+                if (need_obs_collision && cur->x != INVALID_POSITION) {
+                    int collided = 0;
+                    if (collision_check_soa(&fast_coll_soa, env, agent_idx) != -1) {
+                        collided = VEHICLE_COLLISION;
+                    } else if (check_offroad_only_fast(env, agent_idx)) {
+                        collided = OFFROAD;
+                    }
+                    cur->collision_state = collided;
                 }
                 if (!cur->current_goal_reached) {
                     float dist_g = relative_distance_2d(cur->x, cur->y, cur->goal_position_x, cur->goal_position_y);
@@ -7914,8 +8193,10 @@ void c_step(Drive *env) {
                         if (spd <= eff_gs) {
                             if (env->goal_behavior == GOAL_REMOVE) {
                                 cur->removed = 1;
-                            } else {
+                            } else if (env->goal_behavior == GOAL_STOP) {
                                 cur->stopped = 1;
+                            } else {
+                                cur->current_goal_reached = 1;
                             }
                             cur->goals_reached_this_episode += 1.0f;
                             cur->metrics_array[REACHED_GOAL_IDX] = 1.0f;

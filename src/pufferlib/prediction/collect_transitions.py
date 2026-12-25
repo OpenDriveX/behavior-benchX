@@ -50,17 +50,26 @@ def collect_transitions(args):
     # Load policy
     policy = None
     if args.policy_ckpt and os.path.exists(args.policy_ckpt):
+        from pufferlib.checkpoints import is_safetensors_path, load_weights_state_dict
+
         print(f"Loading policy from: {args.policy_ckpt}")
-        ckpt = torch.load(args.policy_ckpt, map_location='cpu', weights_only=False)
-        # The policy loading depends on how your policies are saved
-        # This is a placeholder - adapt to your specific policy format
-        if 'model_state_dict' in ckpt:
+        if is_safetensors_path(args.policy_ckpt):
             from pufferlib.ocean.torch import Policy
+
             policy = Policy(env)
-            policy.load_state_dict(ckpt['model_state_dict'])
+            policy.load_state_dict(load_weights_state_dict(args.policy_ckpt, device='cpu'))
             policy.eval()
         else:
-            policy = ckpt
+            ckpt = torch.load(args.policy_ckpt, map_location='cpu', weights_only=False)
+            # The policy loading depends on how your policies are saved
+            # This is a placeholder - adapt to your specific policy format
+            if 'model_state_dict' in ckpt:
+                from pufferlib.ocean.torch import Policy
+                policy = Policy(env)
+                policy.load_state_dict(ckpt['model_state_dict'])
+                policy.eval()
+            else:
+                policy = ckpt
     else:
         print("No policy checkpoint provided, using random actions")
 

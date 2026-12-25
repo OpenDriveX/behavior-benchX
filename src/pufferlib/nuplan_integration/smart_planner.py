@@ -69,9 +69,11 @@ class SMARTNuPlanPlanner(AbstractPlanner):
         num_historical_steps: int = 11,
         trajectory_steps: int = 80,
         trajectory_dt: float = 0.1,
+        adapter_path: str | None = None,
     ):
         self._scenario = scenario
         self._weights_path = weights_path
+        self._adapter_path = adapter_path
         self._device = device
         self._temperature = temperature
         self._greedy = greedy
@@ -101,13 +103,15 @@ class SMARTNuPlanPlanner(AbstractPlanner):
     def initialize(self, initialization: PlannerInitialization) -> None:
         from pufferlib.planning.smart import load_smart_model, HistoryBuffer
         from pufferlib.prediction.map_tokenizer import tokenize_roads
+        from pufferlib.prediction.smart.peft_utils import assert_no_unmerged_peft_adapters
         from pufferlib.nuplan_integration.nuplan_to_binary import nuplan_to_binary
         from pufferlib.prediction.binary_reader import read_binary_scenario
 
-        # Load model + codebooks
+        # Load model + codebooks (enforces mandatory merge_and_unload() if PEFT adapter is provided)
         self._model, self._motion_codebook_data, self._map_codebook = load_smart_model(
-            self._weights_path, self._device
+            self._weights_path, self._device, adapter_path=self._adapter_path
         )
+        assert_no_unmerged_peft_adapters(self._model, context="SMARTNuPlanPlanner.initialize")
 
         # Create temporary binary from scenario for map tokenization
         tmp_bin = tempfile.mktemp(suffix=".bin")

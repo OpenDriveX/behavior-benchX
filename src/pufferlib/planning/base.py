@@ -29,7 +29,14 @@ class BasePlanner(ABC):
 
     Planners are self-contained and manage their own environment interactions.
     Each planner plans for a single agent.
+
+    Subclasses that do not read Drive's RL observation vector (e.g., scene-state /
+    roadgraph models using ``env.get_state()`` or C snapshots) may set class or
+    instance attribute ``requires_observations = False`` so the evaluator can skip
+    allocating and computing RL observation buffers.
     """
+
+    requires_observations: bool = True
 
     def __init__(
         self,
@@ -92,4 +99,61 @@ class BasePlanner(ABC):
 
     def reset(self):
         """Reset planner state (e.g., clear warm start history)."""
+        pass
+
+
+class BatchPlanner(ABC):
+    """Optional batched planner interface for high-throughput custom model evaluation.
+
+    Custom GPU/CPU models (e.g., transformer/diffusion/flow planners) can implement
+    this interface and pass an instance to ``Evaluator.run_batched(...)`` to receive
+    synchronized multi-map batches from parallel C simulation threads with zero
+    per-map Python overhead.
+
+    Set ``requires_observations = False`` when the model consumes scene snapshots
+    (``snapshots`` dict with ``agents``, ``counts``, ``ego_goals``) and/or roadgraphs
+    (``env.get_batch_roadgraphs()``) instead of Drive's RL observation vectors.
+    Set ``requires_snapshots = True`` (default ``not requires_observations``) to have
+    the evaluator populate C-parallel active-agent snapshots on every step.
+    """
+
+    requires_observations: bool = True
+    requires_snapshots: bool = False
+
+    def reset_batch(
+        self,
+        env,
+        map_ids: list[int],
+        ego_action_indices: np.ndarray,
+    ) -> None:
+        """Called once per wavefront chunk after all sub-envs in ``env`` are reset."""
+        pass
+
+    @abstractmethod
+    def plan_batch(
+        self,
+        current_step: int,
+        active_mask: np.ndarray,
+        obs: Optional[np.ndarray] = None,
+        snapshots: Optional[dict] = None,
+    ) -> np.ndarray:
+        """Compute ego actions for all currently active sub-envs in the chunk.
+
+        Args:
+            current_step: Current episode timestep (0-indexed).
+            active_mask: ``bool``/``uint8`` array of shape ``(B,)`` marking active sub-envs.
+            obs: ``float32`` array of shape ``(B, obs_dim)`` for ego agents when
+                ``requires_observations=True``, else ``None``.
+            snapshots: Dict ``{"agents": float32[B, max_agents, 8], "counts": int32[B],
+                "ego_goals": float64[B, 2]}`` when ``requires_snapshots=True`` or
+                ``requires_observations=False``, else ``None``.
+
+        Returns:
+            Actions array of shape ``(B, 2)`` float32 (continuous) or ``(B,)`` int32 (discrete).
+            Slots where ``active_mask[i] == 0`` are ignored.
+        """
+        pass
+
+    def close_batch(self) -> None:
+        """Called once per wavefront chunk after all sub-envs finish (before env.close())."""
         pass

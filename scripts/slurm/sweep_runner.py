@@ -1,124 +1,184 @@
 # Copyright (c) 2026 Copyright holder of the paper "Scaling RL for Autonomous Driving Is Not Enough: A Behavior Benchmark for True Generalization" submitted to NeurIPS2026 for review.
 # SPDX-License-Identifier: AGPL-3.0
 
-import wandb
+"""Local Trackio-backed hyperparameter sweep runner (replaces legacy WandB agent).
+
+Supports running a single trial or iterating over a JSON/YAML list or Cartesian grid of
+hyperparameter dictionaries, forwarding local-only Trackio flags to ``puffer train``.
+Manual trailing CLI flags take precedence over sweep parameters.
+"""
+
+from __future__ import annotations
+
 import argparse
+import itertools
+import json
+import os
 import subprocess
 import sys
-import os
-# Global variable to hold arguments passed from Slurm/Bash
-MANUAL_ARGS = []
-WANDB_PROJECT = None
-WANDB_GROUP = None
+from pathlib import Path
+from typing import Any
 
 
-# Assuming MANUAL_ARGS is defined globally or passed in
-# MANUAL_ARGS = ["--vec.backend", "native", ...]
+def _load_sweep_trials(config_path: str | None) -> list[dict[str, Any]]:
+    """Load trial parameter dicts from a JSON or YAML file (single dict, list, or grid)."""
+    if not config_path:
+        return [{}]
+    path = Path(config_path)
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() in (".yaml", ".yml"):
+        import yaml
 
-def train_agent():
-    """
-    1. Starts WandB run.
-    2. Combines Manual Args (High Priority) with Sweep Config (Low Priority).
-    3. Executes the training command.
-    """
-    run = wandb.init(
-        resume="allow"
-    )
+        raw = yaml.safe_load(text)
+    else:
+        raw = json.loads(text)
+
+    if isinstance(raw, list):
+        return [dict(item) for item in raw]
+    if isinstance(raw, dict):
+        if "trials" in raw and isinstance(raw["trials"], list):
+            return [dict(item) for item in raw["trials"]]
+        if "grid" in raw and isinstance(raw["grid"], dict):
+            keys = list(raw["grid"].keys())
+            value_lists = [
+                v if isinstance(v, list) else [v] for v in (raw["grid"][k] for k in keys)
+            ]
+            return [dict(zip(keys, combo)) for combo in itertools.product(*value_lists)]
+        return [dict(raw)]
+    raise ValueError(f"Unsupported sweep config structure in {config_path}: {type(raw).__name__}")
 
 
-    env = os.environ.copy()
-    env["WANDB_RUN_ID"] = run.id
-    # Base command
-    cmd = ["puffer", "train", "puffer_drive"]
-    
-    # --- 1. Add Manual Arguments (Priority: HIGH) ---
-    cmd.extend(MANUAL_ARGS)
-    
-    # enable wandb logging	
-    cmd.extend(["--wandb","--wandb-project",WANDB_PROJECT,"--wandb-group",WANDB_GROUP])
-    # Create a set of flags that were manually provided
-    manual_flags = {arg for arg in MANUAL_ARGS if arg.startswith("--")}
-
-    # --- 2. Add Sweep Arguments (Priority: LOW) ---
-    print(f"--- Configuration ---")
-    print(f"Manual Overrides: {manual_flags}")
-
-    def process_param(key_path, value):
-        """
-        Recursive function to handle nested dictionaries and add flags.
-        args:
-            key_path: The current dot-notation key (e.g. "train.steps")
-            value: The value associated with the key
-        """
-        # Case A: Value is a dictionary (Nested Config)
+def _flatten_params(params: dict[str, Any], prefix: str = "") -> list[tuple[str, Any]]:
+    """Recursively flatten nested config dicts into dot-notation ``(key_path, value)`` pairs."""
+    items: list[tuple[str, Any]] = []
+    for key, value in params.items():
+        key_path = f"{prefix}.{key}" if prefix else str(key)
         if isinstance(value, dict):
-            for sub_key, sub_value in value.items():
-                # Create new prefix (e.g. "train" + "." + "steps")
-                new_path = f"{key_path}.{sub_key}"
-                process_param(new_path, sub_value)
-            return
+            items.extend(_flatten_params(value, key_path))
+        else:
+            items.append((key_path, value))
+    return items
 
-        # Case B: Value is a primitive (int, float, string, bool)
-        # Format the flag name. We replace top-level underscores if standard 
-        # CLI args use dashes (e.g., learning_rate -> learning-rate)
-        clean_key = key_path.replace("_", "-") 
+
+def build_train_command(
+    trial_params: dict[str, Any],
+    *,
+    env_name: str = "puffer_drive",
+    trackio_project: str = "puffer-drive",
+    trackio_group: str | None = None,
+    trackio_dir: str | None = None,
+    run_name: str | None = None,
+    manual_args: list[str] | None = None,
+) -> list[str]:
+    """Combine high-priority manual args with low-priority sweep params for ``puffer train``."""
+    manual_args = list(manual_args or [])
+    cmd = ["puffer", "train", env_name]
+    cmd.extend(manual_args)
+    cmd.extend(["--trackio", "--trackio-project", trackio_project])
+    if trackio_group:
+        cmd.extend(["--trackio-group", trackio_group])
+    if trackio_dir:
+        cmd.extend(["--trackio-dir", trackio_dir])
+    if run_name:
+        cmd.extend(["--trackio-name", run_name])
+
+    manual_flags = {arg.split("=", 1)[0] for arg in manual_args if arg.startswith("--")}
+    for key_path, value in _flatten_params(trial_params):
+        clean_key = key_path.replace("_", "-")
         flag_name = f"--{clean_key}"
-
-        # OVERRIDE CHECK:
         if flag_name in manual_flags:
-            print(f"[IGNORING] Sweep param '{key_path}' (Value: {value}) "
-                  f"because '{flag_name}' was passed manually.")
-            return
-
-
+            print(
+                f"[IGNORING] Sweep param '{key_path}' (Value: {value}) "
+                f"because '{flag_name}' was passed manually."
+            )
+            continue
         cmd.append(flag_name)
         cmd.append(str(value))
-
-    # Iterate over the WandB config and start recursion
-    for key, value in wandb.config.items():
-        process_param(key, value)
-
-    wandb.config.update({"slurm_job_id":SLURM_JOB_ID})
+    return cmd
 
 
+def run_trial(
+    trial_params: dict[str, Any],
+    *,
+    env_name: str,
+    trackio_project: str,
+    trackio_group: str | None,
+    trackio_dir: str | None,
+    run_name: str | None,
+    manual_args: list[str],
+    dry_run: bool = False,
+) -> list[str]:
+    """Execute one local sweep trial via ``puffer train`` with isolated Trackio env vars."""
+    env = os.environ.copy()
+    env["TRACKIO_LOGBOOK_AUTONOTE"] = "0"
+    if trackio_dir:
+        resolved = str(Path(trackio_dir).expanduser().resolve())
+        env["TRACKIO_DIR"] = resolved
 
-    run.finish()
-
-    # --- 3. Execute ---
+    cmd = build_train_command(
+        trial_params,
+        env_name=env_name,
+        trackio_project=trackio_project,
+        trackio_group=trackio_group,
+        trackio_dir=trackio_dir,
+        run_name=run_name,
+        manual_args=manual_args,
+    )
     print(f"Final Command: {' '.join(cmd)}")
-    
+    if dry_run:
+        return cmd
     try:
-        subprocess.run(cmd, check=True,env=env)
-    except subprocess.CalledProcessError as e:
-        print(f"Training failed with error: {e}")
-        sys.exit(1) 
-    finally:
-        run.finish()
+        subprocess.run(cmd, check=True, env=env)
+    except subprocess.CalledProcessError as exc:
+        print(f"Training failed with error: {exc}")
+        sys.exit(exc.returncode or 1)
+    return cmd
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Local Trackio-backed hyperparameter sweep runner")
+    parser.add_argument("--sweep-config", type=str, default=None, help="JSON/YAML file with trial dict, list, or grid")
+    parser.add_argument("--env", type=str, default="puffer_drive", help="PufferLib environment name")
+    parser.add_argument("--trackio-project", type=str, default="puffer-drive")
+    parser.add_argument("--trackio-group", type=str, default=None)
+    parser.add_argument("--trackio-dir", type=str, default=None, help="Local directory for Trackio SQLite storage")
+    parser.add_argument("--run-name", type=str, default=None, help="Optional base Trackio run name")
+    parser.add_argument("--trial-index", type=int, default=None, help="Run only this 0-based trial index (e.g. SLURM_ARRAY_TASK_ID)")
+    parser.add_argument("--count", type=int, default=1, help="Number of trials to execute starting from --trial-index (default: 1)")
+    parser.add_argument("--dry-run", action="store_true", help="Print commands without executing training")
+
+    args, manual_args = parser.parse_known_args()
+    trials = _load_sweep_trials(args.sweep_config)
+
+    if args.trial_index is not None:
+        start_idx = args.trial_index
+    else:
+        slurm_array_id = os.environ.get("SLURM_ARRAY_TASK_ID")
+        start_idx = int(slurm_array_id) if slurm_array_id is not None and slurm_array_id.isdigit() else 0
+
+    selected = trials[start_idx : start_idx + max(1, args.count)]
+    if not selected:
+        raise ValueError(f"No trials at index {start_idx} (total trials: {len(trials)})")
+
+    slurm_job_id = os.environ.get("SLURM_JOB_ID")
+    for offset, trial_params in enumerate(selected):
+        idx = start_idx + offset
+        name = args.run_name
+        if name and len(selected) > 1:
+            name = f"{name}_trial{idx:03d}"
+        elif not name and slurm_job_id:
+            name = f"job{slurm_job_id}_trial{idx:03d}"
+        run_trial(
+            trial_params,
+            env_name=args.env,
+            trackio_project=args.trackio_project,
+            trackio_group=args.trackio_group,
+            trackio_dir=args.trackio_dir,
+            run_name=name,
+            manual_args=manual_args,
+            dry_run=args.dry_run,
+        )
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--wandb_sweep_id", type=str, required=True)
-    parser.add_argument("--wandb_project", type=str, default="puffer-drive")
-    parser.add_argument("--wandb_group", type=str, default=None)
-    parser.add_argument("--entity", type=str, default=None)
-    
-    # 'unknown' captures everything else (e.g. --vec.backend Serial)
-    args, unknown = parser.parse_known_args()
-    
-    MANUAL_ARGS = unknown
-    WANDB_PROJECT = args.wandb_project
-    WANDB_GROUP = args.wandb_group
-    SLURM_JOB_ID = os.environ.get("SLURM_JOB_ID")
-
-
-    print(f"Starting WandB Agent for Sweep: {args.wandb_sweep_id}")
-    
-    # count=1 ensures that 1 Slurm Job = 1 Experiment. 
-    # When the experiment finishes, the Slurm job ends.
-    wandb.agent(
-        args.wandb_sweep_id, 
-        function=train_agent, 
-        count=1, 
-        project=args.wandb_project, 
-        entity=args.entity
-    )
+    main()

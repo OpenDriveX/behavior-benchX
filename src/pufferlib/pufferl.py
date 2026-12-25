@@ -464,7 +464,7 @@ class PuffeRL:
         # Decide whether to capture training scene video this epoch. Under DDP
         # every rank must enter the same code path (same NCCL collective order),
         # so the video block runs on all ranks in lockstep; only rank 0 actually
-        # logs to wandb while other ranks have a no-op NoLogger.
+        # logs to Trackio while other ranks have a no-op NoLogger.
         driver_env = getattr(self.vecenv, "driver_env", None)
         video_disabled = os.environ.get("PUFFER_DISABLE_VIDEO", "0") not in ("0", "", "false", "False")
         self._capture_video = (
@@ -730,13 +730,19 @@ class PuffeRL:
                     plt.close(fig)
 
                 if frames:
+                    from pufferlib.tracking import unlink_quietly
+
                     tmp = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+                    tmp_path = tmp.name
                     tmp.close()
-                    _save_video_frames(tmp.name, frames, fps=10)
-                    self.logger.log(
-                        {"training_scene/video": trackio.Video(tmp.name, format="mp4", fps=10)},
-                        self.global_step,
-                    )
+                    try:
+                        _save_video_frames(tmp_path, frames, fps=10)
+                        self.logger.log(
+                            {"training_scene/video": trackio.Video(tmp_path, format="mp4", fps=10)},
+                            self.global_step,
+                        )
+                    finally:
+                        unlink_quietly(tmp_path)
                     print(
                         f"[VideoLogger] Recorded {len(frames)} frames across "
                         f"{self._VIDEO_NUM_SCENARIOS} scenarios on driver_env"
@@ -751,6 +757,16 @@ class PuffeRL:
         self.ep_lengths.zero_()
         profile.end()
         return self.stats
+
+    def _policy_sync_context(self, should_sync: bool):
+        """Suppress DDP gradient sync via ``no_sync()`` on non-final accumulation microbatches."""
+        if should_sync or self.accumulate_minibatches <= 1:
+            return contextlib.nullcontext()
+        ddp_mod = getattr(self.policy, "_orig_mod", self.policy)
+        no_sync_fn = getattr(ddp_mod, "no_sync", None)
+        if callable(no_sync_fn):
+            return no_sync_fn()
+        return contextlib.nullcontext()
 
     @record
     def train(self):
@@ -769,244 +785,263 @@ class PuffeRL:
         self.ratio[:] = 1
 
         for mb in range(self.total_minibatches):
-            profile("train_misc", epoch, nest=True)
-            self.amp_context.__enter__()
-            # if self.truncations.sum() > 0:
-            #     print("Wuhuu there were some truncations!!")
-            shape = self.truncations.shape
-            # advantages are calculated here for priority weighting
-            advantages = torch.zeros(shape, device=device)
-            adv_terminal = torch.empty((self.terminals.shape[0], self.terminals.shape[1]+1), device=device)
-            adv_terminal[:, :-1] = self.terminals
-            adv_terminal[:, -1] = self.terminals[:, -1]
-            advantages = compute_puff_advantage(
-                self.values,
-                self.rewards,
-                adv_terminal, # self.terminals
-                self.truncations,
-                self.ratio,
-                advantages,
-                config["gamma"],
-                config["gae_lambda"],
-                config["vtrace_rho_clip"],
-                config["vtrace_c_clip"],
+            should_sync = (
+                self.accumulate_minibatches <= 1
+                or ((mb + 1) % self.accumulate_minibatches == 0)
+                or (mb + 1 == self.total_minibatches)
             )
+            sync_ctx = self._policy_sync_context(should_sync)
+            sync_ctx.__enter__()
+            amp_entered = False
+            try:
+                profile("train_misc", epoch, nest=True)
+                self.amp_context.__enter__()
+                amp_entered = True
+                # if self.truncations.sum() > 0:
+                #     print("Wuhuu there were some truncations!!")
+                shape = self.truncations.shape
+                # advantages are calculated here for priority weighting
+                advantages = torch.zeros(shape, device=device)
+                adv_terminal = torch.empty((self.terminals.shape[0], self.terminals.shape[1]+1), device=device)
+                adv_terminal[:, :-1] = self.terminals
+                adv_terminal[:, -1] = self.terminals[:, -1]
+                advantages = compute_puff_advantage(
+                    self.values,
+                    self.rewards,
+                    adv_terminal, # self.terminals
+                    self.truncations,
+                    self.ratio,
+                    advantages,
+                    config["gamma"],
+                    config["gae_lambda"],
+                    config["vtrace_rho_clip"],
+                    config["vtrace_c_clip"],
+                )
 
-            profile("train_copy", epoch)
-            # for doing priority sampling, we also need masking, TODO: get invalid value states (if simulation was not fast enough)
-            terminals = self.terminals.bool()
-            terminals_shifted = torch.cat([torch.zeros_like(terminals[:, :1]), terminals[:, :-1]],dim=1)
-            invalid_mask = terminals & terminals_shifted
-            invalid_observations = (self.observations[:, -1, 0] == -1000)# if workers were too slow to perform the action in sync_get_observations function
-            invalid_mask[:, -1] = invalid_mask[:, -1] | invalid_observations
-            invalid_mask = invalid_mask | self.truncations.bool()
+                profile("train_copy", epoch)
+                # for doing priority sampling, we also need masking, TODO: get invalid value states (if simulation was not fast enough)
+                terminals = self.terminals.bool()
+                terminals_shifted = torch.cat([torch.zeros_like(terminals[:, :1]), terminals[:, :-1]],dim=1)
+                invalid_mask = terminals & terminals_shifted
+                invalid_observations = (self.observations[:, -1, 0] == -1000)# if workers were too slow to perform the action in sync_get_observations function
+                invalid_mask[:, -1] = invalid_mask[:, -1] | invalid_observations
+                invalid_mask = invalid_mask | self.truncations.bool()
 
-            # Advantage filtering (Gigaflow paper Alg. 1) — computed once per iteration
-            # on the fresh advantages from mb==0, then reused for all minibatches.
-            if self._adv_filter_enabled and mb == 0:
-                with torch.no_grad():
-                    valid_adv_abs = advantages.abs() * (~invalid_mask).float()
-                    a_max = valid_adv_abs.max().item()
-                    # EWMA update (paper Alg. 1 line 5): Ā = β·A + (1-β)·Ā_old
-                    if not self._ewma_initialized:
-                        self._ewma_a_max = a_max
-                        self._ewma_initialized = True
-                    else:
-                        self._ewma_a_max = (self._adv_filter_beta * a_max
-                                           + (1.0 - self._adv_filter_beta) * self._ewma_a_max)
-                    threshold = self._adv_filter_threshold * self._ewma_a_max
-                    self._adv_filter_mask = (advantages.abs() >= threshold) & ~invalid_mask
-                    self._adv_filter_retention = self._adv_filter_mask.float().mean().item()
-                    self._adv_filter_threshold_value = threshold
+                # Advantage filtering (Gigaflow paper Alg. 1) — computed once per iteration
+                # on the fresh advantages from mb==0, then reused for all minibatches.
+                if self._adv_filter_enabled and mb == 0:
+                    with torch.no_grad():
+                        valid_adv_abs = advantages.abs() * (~invalid_mask).float()
+                        a_max = valid_adv_abs.max().item()
+                        # EWMA update (paper Alg. 1 line 5): Ā = β·A + (1-β)·Ā_old
+                        if not self._ewma_initialized:
+                            self._ewma_a_max = a_max
+                            self._ewma_initialized = True
+                        else:
+                            self._ewma_a_max = (self._adv_filter_beta * a_max
+                                               + (1.0 - self._adv_filter_beta) * self._ewma_a_max)
+                        threshold = self._adv_filter_threshold * self._ewma_a_max
+                        self._adv_filter_mask = (advantages.abs() >= threshold) & ~invalid_mask
+                        self._adv_filter_retention = self._adv_filter_mask.float().mean().item()
+                        self._adv_filter_threshold_value = threshold
 
-            masked_advantages = advantages*~invalid_mask
-            if self._adv_filter_enabled and self._adv_filter_mask is not None:
-                # Zero out transitions below filter threshold (paper Alg. 1 line 7)
-                masked_advantages = masked_advantages * self._adv_filter_mask.float()
-            # Zero out opponent segments so they are not sampled for training
-            if self.opponent_pool:
-                masked_advantages = masked_advantages * ~self.opponent_segments.unsqueeze(1)
-            if self._adv_filter_enabled:
+                masked_advantages = advantages*~invalid_mask
+                if self._adv_filter_enabled and self._adv_filter_mask is not None:
+                    # Zero out transitions below filter threshold (paper Alg. 1 line 7)
+                    masked_advantages = masked_advantages * self._adv_filter_mask.float()
+                # Zero out opponent segments so they are not sampled for training
                 if self.opponent_pool:
-                    valid_seg = (~self.opponent_segments).float()
+                    masked_advantages = masked_advantages * ~self.opponent_segments.unsqueeze(1)
+                if self._adv_filter_enabled:
+                    if self.opponent_pool:
+                        valid_seg = (~self.opponent_segments).float()
+                    else:
+                        valid_seg = torch.ones(self.segments, device=device)
+                    uniform_probs = valid_seg / valid_seg.sum().clamp(min=1e-8)
+                    idx = torch.multinomial(uniform_probs, self.minibatch_segments)
+                    mb_prio = torch.ones(self.minibatch_segments, 1, device=device)
                 else:
-                    valid_seg = torch.ones(self.segments, device=device)
-                uniform_probs = valid_seg / valid_seg.sum().clamp(min=1e-8)
-                idx = torch.multinomial(uniform_probs, self.minibatch_segments)
-                mb_prio = torch.ones(self.minibatch_segments, 1, device=device)
-            else:
-                adv = masked_advantages.abs().sum(axis=1) # sum across sequence length
-                valid_steps = (~invalid_mask).sum(axis=1) +1e-6
-                adv_avg = adv / valid_steps
-                # TODO: This may be to harsh -> normalizing it before can help to not produce extreme probabilities with **a!
-                prio_weights = torch.nan_to_num(adv_avg**a, 0, 0, 0)
-                prio_probs = (prio_weights + 1e-6) / (prio_weights.sum() + 1e-6)
-                idx = torch.multinomial(prio_probs, self.minibatch_segments) # indices are drawn by important agents and not timesteps
-                mb_prio = (self.segments * prio_probs[idx, None]) ** -anneal_beta
-            # Slice the advantage-filter mask (Gigaflow paper Alg. 1) for this minibatch
-            mb_filter_mask = (self._adv_filter_mask[idx]
-                              if self._adv_filter_enabled and self._adv_filter_mask is not None
-                              else None)
-            mb_obs = self.observations[idx]
-            mb_actions = self.actions[idx]
-            mb_logprobs = self.logprobs[idx]
-            mb_rewards = self.rewards[idx]
-            mb_terminals = self.terminals[idx]
-            mb_truncations = self.truncations[idx]
-            mb_ratio = self.ratio[idx]
-            mb_values = self.values[idx]
-            mb_returns = advantages[idx] + mb_values[:, :-1]
-            mb_advantages = advantages[idx]
+                    adv = masked_advantages.abs().sum(axis=1) # sum across sequence length
+                    valid_steps = (~invalid_mask).sum(axis=1) +1e-6
+                    adv_avg = adv / valid_steps
+                    # TODO: This may be to harsh -> normalizing it before can help to not produce extreme probabilities with **a!
+                    prio_weights = torch.nan_to_num(adv_avg**a, 0, 0, 0)
+                    prio_probs = (prio_weights + 1e-6) / (prio_weights.sum() + 1e-6)
+                    idx = torch.multinomial(prio_probs, self.minibatch_segments) # indices are drawn by important agents and not timesteps
+                    mb_prio = (self.segments * prio_probs[idx, None]) ** -anneal_beta
+                # Slice the advantage-filter mask (Gigaflow paper Alg. 1) for this minibatch
+                mb_filter_mask = (self._adv_filter_mask[idx]
+                                  if self._adv_filter_enabled and self._adv_filter_mask is not None
+                                  else None)
+                mb_obs = self.observations[idx]
+                mb_actions = self.actions[idx]
+                mb_logprobs = self.logprobs[idx]
+                mb_rewards = self.rewards[idx]
+                mb_terminals = self.terminals[idx]
+                mb_truncations = self.truncations[idx]
+                mb_ratio = self.ratio[idx]
+                mb_values = self.values[idx]
+                mb_returns = advantages[idx] + mb_values[:, :-1]
+                mb_advantages = advantages[idx]
 
-            profile("train_forward", epoch)
-            state = dict(
-                action=mb_actions,
-                lstm_h=None,
-                lstm_c=None,
-            )
-            trunc_or_term_before = torch.zeros(mb_truncations.shape, device=mb_truncations.device) # truncated at previous timestep
-            trunc_or_term_before[:, 1:] = mb_truncations[:, :-1].bool() | mb_terminals[:, :-1].bool()
-            if config["use_rnn"]:
-                policy_obs = mb_obs[:, :-1]
-            else:
-                # Feedforward policy: flatten (S, T, D) -> (S*T, D) after dropping the last timestep.
-                policy_obs = mb_obs[:, :-1].reshape(-1, *self.vecenv.single_observation_space.shape)
-            result = self.policy(policy_obs, state, trunc_or_term_before)
-            logits, newvalue = result[0], result[1]
-            actions, newlogprob, entropy = pufferlib.pytorch.sample_logits(logits, action=mb_actions)
+                profile("train_forward", epoch)
+                state = dict(
+                    action=mb_actions,
+                    lstm_h=None,
+                    lstm_c=None,
+                )
+                trunc_or_term_before = torch.zeros(mb_truncations.shape, device=mb_truncations.device) # truncated at previous timestep
+                trunc_or_term_before[:, 1:] = mb_truncations[:, :-1].bool() | mb_terminals[:, :-1].bool()
+                if config["use_rnn"]:
+                    policy_obs = mb_obs[:, :-1]
+                else:
+                    # Feedforward policy: flatten (S, T, D) -> (S*T, D) after dropping the last timestep.
+                    policy_obs = mb_obs[:, :-1].reshape(-1, *self.vecenv.single_observation_space.shape)
+                result = self.policy(policy_obs, state, trunc_or_term_before)
+                logits, newvalue = result[0], result[1]
+                actions, newlogprob, entropy = pufferlib.pytorch.sample_logits(logits, action=mb_actions)
 
-            profile("train_misc", epoch)
-            newlogprob = newlogprob.reshape(mb_logprobs.shape)
-            logratio = newlogprob - mb_logprobs
-            ratio = logratio.exp()
-            self.ratio[idx] = ratio.detach()
+                profile("train_misc", epoch)
+                newlogprob = newlogprob.reshape(mb_logprobs.shape)
+                logratio = newlogprob - mb_logprobs
+                ratio = logratio.exp()
+                self.ratio[idx] = ratio.detach()
 
-            with torch.no_grad():
-                old_approx_kl = (-logratio).mean()
-                approx_kl = ((ratio - 1) - logratio).mean()
-                clipfrac = ((ratio - 1.0).abs() > config["clip_coef"]).float().mean()
+                with torch.no_grad():
+                    old_approx_kl = (-logratio).mean()
+                    approx_kl = ((ratio - 1) - logratio).mean()
+                    clipfrac = ((ratio - 1.0).abs() > config["clip_coef"]).float().mean()
 
-            adv = advantages[idx]
-            terminals_extended = torch.cat((mb_terminals, mb_terminals[:, -1:]), dim=1)
-            # is this really necessary??
-            adv = compute_puff_advantage(
-                mb_values,
-                mb_rewards,
-                terminals_extended,
-                mb_truncations,
-                ratio,
-                adv,
-                config["gamma"],
-                config["gae_lambda"],
-                config["vtrace_rho_clip"],
-                config["vtrace_c_clip"],
-            )
-            # after a terminal, we do not want to use it for the policy gradient loss
-            terminals = mb_terminals.bool()
-            truncations = mb_truncations.bool()
-            terminals_shifted = torch.cat([torch.zeros_like(terminals[:, :1]), terminals[:, :-1]],dim=1)
-            invalid_mb_mask = terminals & terminals_shifted # this happens, if goal_behavior=2 or =3, these steps should not be valid anymore.
-            # valid_mask[:, -1] = True # last step is always invalid, since the advantage cannot be calculated for this step (by now!!)
-            invalid_mb_mask = invalid_mb_mask | truncations # at the truncation step, we do not have the next state and therefore no approximation of V(s_t+1)
-            invalid_mb_obs = (mb_obs[:, -1, 0] == -1000) # invalid observation due to delay in workers (sync_get_observation function)
-            invalid_mb_mask[:, -1] = invalid_mb_mask[:, -1] | invalid_mb_obs
+                adv = advantages[idx]
+                terminals_extended = torch.cat((mb_terminals, mb_terminals[:, -1:]), dim=1)
+                # is this really necessary??
+                adv = compute_puff_advantage(
+                    mb_values,
+                    mb_rewards,
+                    terminals_extended,
+                    mb_truncations,
+                    ratio,
+                    adv,
+                    config["gamma"],
+                    config["gae_lambda"],
+                    config["vtrace_rho_clip"],
+                    config["vtrace_c_clip"],
+                )
+                # after a terminal, we do not want to use it for the policy gradient loss
+                terminals = mb_terminals.bool()
+                truncations = mb_truncations.bool()
+                terminals_shifted = torch.cat([torch.zeros_like(terminals[:, :1]), terminals[:, :-1]],dim=1)
+                invalid_mb_mask = terminals & terminals_shifted # this happens, if goal_behavior=2 or =3, these steps should not be valid anymore.
+                # valid_mask[:, -1] = True # last step is always invalid, since the advantage cannot be calculated for this step (by now!!)
+                invalid_mb_mask = invalid_mb_mask | truncations # at the truncation step, we do not have the next state and therefore no approximation of V(s_t+1)
+                invalid_mb_obs = (mb_obs[:, -1, 0] == -1000) # invalid observation due to delay in workers (sync_get_observation function)
+                invalid_mb_mask[:, -1] = invalid_mb_mask[:, -1] | invalid_mb_obs
 
-            terminals_shifted_left = torch.cat([terminals[:, 1:], torch.ones_like(terminals[:, :1])],dim=1)
-            invalid_terminals = ~terminals_shifted_left & terminals & ~truncations # terminals shifted illegally from 1 to 0 without truncation, then the above terminal_mask calculation is not valid anymore!
-            # if invalid_terminals.any():
-            #     raise ValueError("Invalid terminal/truncation sequence detected! Check in drive.h that a car, which is removed will always have the flag terminated=1!")
-            # terminal_flag_occured = torch.cumsum(mb_terminals == 1.0, dim=1) > 0
-            # terminal_mask = torch.zeros_like(terminal_flag_occured)
-            # terminal_mask[:, 1:] = terminal_flag_occured[:, :-1]
+                terminals_shifted_left = torch.cat([terminals[:, 1:], torch.ones_like(terminals[:, :1])],dim=1)
+                invalid_terminals = ~terminals_shifted_left & terminals & ~truncations # terminals shifted illegally from 1 to 0 without truncation, then the above terminal_mask calculation is not valid anymore!
+                # if invalid_terminals.any():
+                #     raise ValueError("Invalid terminal/truncation sequence detected! Check in drive.h that a car, which is removed will always have the flag terminated=1!")
+                # terminal_flag_occured = torch.cumsum(mb_terminals == 1.0, dim=1) > 0
+                # terminal_mask = torch.zeros_like(terminal_flag_occured)
+                # terminal_mask[:, 1:] = terminal_flag_occured[:, :-1]
 
-            # if a truncation appeared, afterwards the termination flags are not valid anymore (all the agents are reset until they get terminated again.)
-            
+                # if a truncation appeared, afterwards the termination flags are not valid anymore (all the agents are reset until they get terminated again.)
 
-            # avoiding a dilution, if most of the batch is after terminals
-            adv = mb_advantages
-            # valid_adv = adv*(~valid_mask)
-            # if valid_adv.numel() > 0:
-            #     mean = valid_adv.mean()
-            #     std = valid_adv.std()
-            #     # 3. Normalize the whole tensor using the 'clean' stats
-            #     adv = (adv - mean) / (std + 1e-8)
-            # else:
-            #     # Fallback for an empty batch (unlikely, but safe)
-            #     adv = adv - adv.mean()
-            # adv = mb_prio * adv
-            # # adv = mb_prio * (adv - adv.mean()) / (adv.std() + 1e-8)
+                # avoiding a dilution, if most of the batch is after terminals
+                adv = mb_advantages
+                # valid_adv = adv*(~valid_mask)
+                # if valid_adv.numel() > 0:
+                #     mean = valid_adv.mean()
+                #     std = valid_adv.std()
+                #     # 3. Normalize the whole tensor using the 'clean' stats
+                #     adv = (adv - mean) / (std + 1e-8)
+                # else:
+                #     # Fallback for an empty batch (unlikely, but safe)
+                #     adv = adv - adv.mean()
+                # adv = mb_prio * adv
+                # # adv = mb_prio * (adv - adv.mean()) / (adv.std() + 1e-8)
 
-            # Losses
-            # check, if any advantage was set to 0.0 even though there was no truncation. (Can it be 0.0 by coincidence?)
-            # if ((adv == 0.0) & ~truncations).any():
-            #     raise ValueError("The advantage was 0.0, however, there was no truncation, what went wrong here?")
-            mb_prio = mb_prio / (mb_prio.max() + 1e-8) 
+                # Losses
+                # check, if any advantage was set to 0.0 even though there was no truncation. (Can it be 0.0 by coincidence?)
+                # if ((adv == 0.0) & ~truncations).any():
+                #     raise ValueError("The advantage was 0.0, however, there was no truncation, what went wrong here?")
+                mb_prio = mb_prio / (mb_prio.max() + 1e-8)
 
-            pg_loss1 = -adv * ratio
-            pg_loss2 = -adv * torch.clamp(ratio, 1 - clip_coef, 1 + clip_coef)
+                pg_loss1 = -adv * ratio
+                pg_loss2 = -adv * torch.clamp(ratio, 1 - clip_coef, 1 + clip_coef)
 
+                pg_loss_individual = torch.max(pg_loss1, pg_loss2)
+                # Strict advantage filter (paper Alg. 1): combine invalid-mask + filter-mask
+                if mb_filter_mask is not None:
+                    loss_mask = (~invalid_mb_mask) & mb_filter_mask
+                else:
+                    loss_mask = (~invalid_mb_mask)
+                loss_mask_f = loss_mask.float()
 
-            pg_loss_individual = torch.max(pg_loss1, pg_loss2)
-            # Strict advantage filter (paper Alg. 1): combine invalid-mask + filter-mask
-            if mb_filter_mask is not None:
-                loss_mask = (~invalid_mb_mask) & mb_filter_mask
-            else:
-                loss_mask = (~invalid_mb_mask)
-            loss_mask_f = loss_mask.float()
+                pg_denom = (loss_mask_f * mb_prio).sum().clamp(min=1e-8)
+                pg_loss = (pg_loss_individual * loss_mask_f * mb_prio).sum() / pg_denom
 
-            pg_denom = (loss_mask_f * mb_prio).sum().clamp(min=1e-8)
-            pg_loss = (pg_loss_individual * loss_mask_f * mb_prio).sum() / pg_denom
+                newvalue = newvalue.view(mb_returns.shape)
+                v_clipped = mb_values[:, :-1] + torch.clamp(newvalue - mb_values[:, :-1], -vf_clip, vf_clip)
+                v_loss_unclipped = (newvalue - mb_returns) ** 2
+                v_loss_clipped = (v_clipped - mb_returns) ** 2
+                v_loss_individual = torch.max(v_loss_unclipped, v_loss_clipped)
+                v_loss = ((0.5 * (v_loss_individual * loss_mask_f)) * mb_prio).sum() / pg_denom
 
-            newvalue = newvalue.view(mb_returns.shape)
-            v_clipped = mb_values[:, :-1] + torch.clamp(newvalue - mb_values[:, :-1], -vf_clip, vf_clip)
-            v_loss_unclipped = (newvalue - mb_returns) ** 2
-            v_loss_clipped = (v_clipped - mb_returns) ** 2
-            v_loss_individual = torch.max(v_loss_unclipped, v_loss_clipped)
-            v_loss = ((0.5 * (v_loss_individual * loss_mask_f)) * mb_prio).sum() / pg_denom
+                entropy = entropy.reshape(mb_terminals.shape)
+                ent_denom = loss_mask_f.sum().clamp(min=1e-8)
+                entropy_loss = (entropy * loss_mask_f).sum() / ent_denom
 
-            entropy = entropy.reshape(mb_terminals.shape)
-            ent_denom = loss_mask_f.sum().clamp(min=1e-8)
-            entropy_loss = (entropy * loss_mask_f).sum() / ent_denom
+                loss = pg_loss + config["vf_coef"] * v_loss - config["ent_coef"] * entropy_loss
+                if self.extra_loss_fn is not None:
+                    extra_loss, extra_logs = self.extra_loss_fn(logits, mb_obs[:, :-1], loss_mask)
+                    loss = loss + extra_loss
+                    for k, v in extra_logs.items():
+                        losses[k] = losses.get(k, 0.0) + v / self.total_minibatches
+                if hasattr(self.uncompiled_policy, 'compute_auxiliary_loss'):
+                    aux_loss, aux_logs = self.uncompiled_policy.compute_auxiliary_loss()
+                    loss = loss + aux_loss
+                    for k, v in aux_logs.items():
+                        losses[k] = losses.get(k, 0.0) + v / self.total_minibatches
+                self.amp_context.__exit__(None, None, None)
+                amp_entered = False
 
-            loss = pg_loss + config["vf_coef"] * v_loss - config["ent_coef"] * entropy_loss
-            if self.extra_loss_fn is not None:
-                extra_loss, extra_logs = self.extra_loss_fn(logits, mb_obs[:, :-1], loss_mask)
-                loss = loss + extra_loss
-                for k, v in extra_logs.items():
-                    losses[k] = losses.get(k, 0.0) + v / self.total_minibatches
-            if hasattr(self.uncompiled_policy, 'compute_auxiliary_loss'):
-                aux_loss, aux_logs = self.uncompiled_policy.compute_auxiliary_loss()
-                loss = loss + aux_loss
-                for k, v in aux_logs.items():
-                    losses[k] = losses.get(k, 0.0) + v / self.total_minibatches
-            self.amp_context.__exit__(None, None, None)
+                # This breaks vloss clipping?
+                self.values[idx, :-1] = newvalue.detach().float()
+                # TODO: check that the right hidden state is taken here from before!
+                if config["use_rnn"]:
+                    bootstrap_obs = mb_obs[:, -1:]
+                else:
+                    # Feedforward: flatten (S, 1, D) -> (S, D).
+                    bootstrap_obs = mb_obs[:, -1:].reshape(-1, *self.vecenv.single_observation_space.shape)
+                result = self.policy(bootstrap_obs, state, mb_truncations[:, -1:], episode_ended=True)
+                last_newvalue = result[1]
+                self.values[idx, -1:] = last_newvalue.detach().float()
 
-            # This breaks vloss clipping?
-            self.values[idx, :-1] = newvalue.detach().float()
-            # TODO: check that the right hidden state is taken here from before!
-            if config["use_rnn"]:
-                bootstrap_obs = mb_obs[:, -1:]
-            else:
-                # Feedforward: flatten (S, 1, D) -> (S, D).
-                bootstrap_obs = mb_obs[:, -1:].reshape(-1, *self.vecenv.single_observation_space.shape)
-            result = self.policy(bootstrap_obs, state, mb_truncations[:, -1:], episode_ended=True)
-            last_newvalue = result[1]
-            self.values[idx, -1:] = last_newvalue.detach().float()
+                # Logging
+                profile("train_misc", epoch)
+                losses["policy_loss"] += pg_loss.item() / self.total_minibatches
+                losses["value_loss"] += v_loss.item() / self.total_minibatches
+                losses["entropy"] += entropy_loss.item() / self.total_minibatches
+                losses["old_approx_kl"] += old_approx_kl.item() / self.total_minibatches
+                losses["approx_kl"] += approx_kl.item() / self.total_minibatches
+                losses["clipfrac"] += clipfrac.item() / self.total_minibatches
+                losses["importance"] += ratio.mean().item() / self.total_minibatches
 
-            # Logging
-            profile("train_misc", epoch)
-            losses["policy_loss"] += pg_loss.item() / self.total_minibatches
-            losses["value_loss"] += v_loss.item() / self.total_minibatches
-            losses["entropy"] += entropy_loss.item() / self.total_minibatches
-            losses["old_approx_kl"] += old_approx_kl.item() / self.total_minibatches
-            losses["approx_kl"] += approx_kl.item() / self.total_minibatches
-            losses["clipfrac"] += clipfrac.item() / self.total_minibatches
-            losses["importance"] += ratio.mean().item() / self.total_minibatches
+                # Learn on accumulated minibatches
+                profile("learn", epoch)
+                if self.accumulate_minibatches > 1:
+                    group_start = (mb // self.accumulate_minibatches) * self.accumulate_minibatches
+                    accum_denom = min(self.accumulate_minibatches, self.total_minibatches - group_start)
+                    (loss / accum_denom).backward()
+                else:
+                    loss.backward()
+            finally:
+                if amp_entered:
+                    self.amp_context.__exit__(None, None, None)
+                sync_ctx.__exit__(None, None, None)
 
-            # Learn on accumulated minibatches
-            profile("learn", epoch)
-            loss.backward()
-            if (mb + 1) % self.accumulate_minibatches == 0:
+            if should_sync:
                 torch.nn.utils.clip_grad_norm_(self.policy.parameters(), config["max_grad_norm"])
                 self.optimizer.step()
                 self.optimizer.zero_grad()
@@ -1048,7 +1083,9 @@ class PuffeRL:
 
             if self.render and self.epoch % self.render_interval == 0:
                 model_dir = os.path.join(self.config["data_dir"], f"{self.config['env']}_{self.logger.run_id}")
-                model_files = glob.glob(os.path.join(model_dir, "model_*.pt"))
+                model_files = glob.glob(os.path.join(model_dir, "model_*.safetensors")) + glob.glob(
+                    os.path.join(model_dir, "model_*.pt")
+                )
 
                 if model_files:
                     # Take the latest checkpoint
@@ -1133,7 +1170,8 @@ class PuffeRL:
         if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
             return None
         run_id = self.logger.run_id
-        path = os.path.join(self.config["data_dir"], f"{self.config['env']}_{run_id}.pt")
+        ext = os.path.splitext(model_path)[1] or ".safetensors"
+        path = os.path.join(self.config["data_dir"], f"{self.config['env']}_{run_id}{ext}")
         shutil.copy(model_path, path)
         return path
 
@@ -1147,12 +1185,23 @@ class PuffeRL:
         if not os.path.exists(path):
             os.makedirs(path)
 
-        model_name = f"model_{self.config['env']}_{self.epoch:06d}.pt"
+        model_name = f"model_{self.config['env']}_{self.epoch:06d}.safetensors"
         model_path = os.path.join(path, model_name)
         if os.path.exists(model_path):
             return model_path
 
-        torch.save(self.uncompiled_policy.state_dict(), model_path)
+        from pufferlib.checkpoints import save_safetensors_shared
+
+        save_safetensors_shared(
+            self.uncompiled_policy.state_dict(),
+            model_path,
+            metadata={
+                "env": str(self.config["env"]),
+                "epoch": int(self.epoch),
+                "global_step": int(self.global_step),
+                "run_id": str(run_id),
+            },
+        )
 
         state = {
             "optimizer_state_dict": self.optimizer.state_dict(),
@@ -1164,7 +1213,7 @@ class PuffeRL:
         }
         state_path = os.path.join(path, "trainer_state.pt")
         torch.save(state, state_path + ".tmp")
-        os.rename(state_path + ".tmp", state_path)
+        os.replace(state_path + ".tmp", state_path)
         return model_path
 
     def print_dashboard(self, clear=False, idx=[0], c1="[cyan]", c2="[white]", b1="[bright_cyan]", b2="[bright_white]"):
@@ -1457,10 +1506,14 @@ class NoLogger:
 
 
 class TrackioLogger:
-    """Experiment logger backed by Trackio (replaces deprecated Neptune and WandB)."""
+    """Local-only experiment logger backed by Trackio (replaces deprecated Neptune and WandB)."""
 
     def __init__(self, args, load_id=None, mode="async", resume="allow"):
-        import trackio
+        from pufferlib.tracking import (
+            init_trackio_local,
+            restore_trackio_state,
+            snapshot_trackio_state,
+        )
 
         project = (
             args.get("trackio_project")
@@ -1475,17 +1528,43 @@ class TrackioLogger:
             or args.get("tag")
         )
         group = args.get("trackio_group") or args.get("wandb_group")
-        space_id = args.get("trackio_space_id")
+        space_id = args.get("trackio_space_id") or args.get("space_id")
+        bucket_id = args.get("trackio_bucket_id") or args.get("bucket_id")
+        server_url = args.get("trackio_server_url") or args.get("server_url")
+        webhook_url = args.get("trackio_webhook_url") or args.get("webhook_url")
+        trackio_dir = args.get("trackio_dir")
+        data_dir = (
+            (args.get("train") or {}).get("data_dir")
+            if isinstance(args.get("train"), dict)
+            else None
+        ) or args.get("data_dir") or "experiments"
+        fallback_dir = os.path.join(str(data_dir), "trackio")
         flat_cfg = {k: v for k, v in pufferlib.unroll_nested_dict(args) if isinstance(v, (int, float, str, bool))}
-        init_kwargs = {"project": project, "name": run_name, "config": flat_cfg}
-        if group:
-            init_kwargs["group"] = group
-        if space_id:
-            init_kwargs["space_id"] = space_id
-        if load_id:
-            init_kwargs["resume"] = resume
-        self.run = trackio.init(**init_kwargs)
-        self.trackio = trackio
+
+        self._prev_trackio_state = snapshot_trackio_state()
+        self._managed_trackio_dir = bool(trackio_dir) or not os.environ.get("TRACKIO_DIR")
+        try:
+            trackio_mod, run, resolved_dir = init_trackio_local(
+                project=project,
+                name=run_name,
+                group=group,
+                config=flat_cfg,
+                resume=resume if load_id else "allow",
+                trackio_dir=trackio_dir,
+                fallback_dir=fallback_dir,
+                space_id=space_id,
+                bucket_id=bucket_id,
+                server_url=server_url,
+                webhook_url=webhook_url,
+            )
+        except BaseException:
+            if self._managed_trackio_dir:
+                restore_trackio_state(self._prev_trackio_state)
+            raise
+
+        self.run = run
+        self.trackio = trackio_mod
+        self.trackio_dir = resolved_dir
         self.run_id = getattr(self.run, "name", None) or load_id or str(int(100 * time.time()))
         self._model_path = None
 
@@ -1510,7 +1589,14 @@ class TrackioLogger:
 
     def close(self, model_path):
         self._model_path = model_path
-        self.trackio.finish()
+        try:
+            self.trackio.finish()
+        finally:
+            if self._managed_trackio_dir:
+                from pufferlib.tracking import restore_trackio_state
+
+                restore_trackio_state(self._prev_trackio_state)
+                self._managed_trackio_dir = False
 
     def download(self):
         if self._model_path and os.path.exists(self._model_path):
@@ -1523,6 +1609,51 @@ NeptuneLogger = TrackioLogger
 WandbLogger = TrackioLogger
 
 
+def _configure_ddp_cuda_device(
+    local_rank: int,
+    env: dict[str, str] | os._Environ[str] | None = None,
+    *,
+    cuda_is_initialized: bool | None = None,
+    cuda_is_available: bool | None = None,
+    set_device_fn=None,
+) -> int:
+    """Configure ``CUDA_VISIBLE_DEVICES`` before ``torch.cuda.set_device`` for torchrun DDP.
+
+    Avoids mutating ``CUDA_VISIBLE_DEVICES`` after CUDA initialization, preserves scheduler
+    GPU masks (e.g. ``CUDA_VISIBLE_DEVICES=2,3``), and never touches GPUs when masked off.
+    """
+    target_env = os.environ if env is None else env
+    raw_visible = target_env.get("CUDA_VISIBLE_DEVICES")
+    if raw_visible is not None:
+        stripped = raw_visible.strip()
+        if stripped in ("", "-1", "NoDevFiles"):
+            return 0
+
+    is_init = torch.cuda.is_initialized() if cuda_is_initialized is None else bool(cuda_is_initialized)
+    device_setter = torch.cuda.set_device if set_device_fn is None else set_device_fn
+
+    if not is_init:
+        if raw_visible is None or not raw_visible.strip():
+            target_env["CUDA_VISIBLE_DEVICES"] = str(local_rank)
+            device_idx = 0
+        else:
+            tokens = [tok.strip() for tok in raw_visible.split(",") if tok.strip()]
+            if len(tokens) == 1:
+                device_idx = 0
+            elif 0 <= local_rank < len(tokens):
+                target_env["CUDA_VISIBLE_DEVICES"] = tokens[local_rank]
+                device_idx = 0
+            else:
+                device_idx = local_rank
+    else:
+        device_idx = local_rank
+
+    is_avail = torch.cuda.is_available() if cuda_is_available is None else bool(cuda_is_available)
+    if is_avail:
+        device_setter(device_idx)
+    return device_idx
+
+
 def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
     # Default to "training" split if not overridden via --env.split
@@ -1530,6 +1661,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         args["env"]["split"] = "training"
 
     # Assume TorchRun DDP is used if LOCAL_RANK is set
+    ddp_device_idx = 0
     if "LOCAL_RANK" in os.environ:
         world_size = int(os.environ.get("WORLD_SIZE", 1))
         print("World size", world_size)
@@ -1537,28 +1669,29 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         master_port = os.environ.get("MASTER_PORT", "29500")
         local_rank = int(os.environ["LOCAL_RANK"])
         print(f"rank: {local_rank}, MASTER_ADDR={master_addr}, MASTER_PORT={master_port}")
-        torch.cuda.set_device(local_rank)
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(local_rank)
+        ddp_device_idx = _configure_ddp_cuda_device(local_rank)
 
     vecenv = vecenv or load_env(env_name, args)
     policy = policy or load_policy(args, vecenv, env_name)
 
     if "LOCAL_RANK" in os.environ:
-        current_dev = torch.cuda.current_device()
+        current_dev = torch.cuda.current_device() if torch.cuda.is_available() else ddp_device_idx
         args["train"]["device"] = current_dev
         torch.distributed.init_process_group(
             backend="nccl",
             world_size=world_size,
             device_id=torch.device("cuda", current_dev),
         )
-        policy = policy.to(local_rank)
-        model = torch.nn.parallel.DistributedDataParallel(policy, device_ids=[local_rank], output_device=local_rank)
+        policy = policy.to(current_dev)
+        model = torch.nn.parallel.DistributedDataParallel(
+            policy, device_ids=[current_dev], output_device=current_dev
+        )
         if hasattr(policy, "lstm"):
             # model.lstm = policy.lstm
             model.hidden_size = policy.hidden_size
 
         model.forward_eval = policy.forward_eval
-        policy = model.to(local_rank)
+        policy = model.to(current_dev)
 
     # Use train.name as run name if not explicitly set
     if not args.get("trackio_name") and not args.get("wandb_name") and args.get("train", {}).get("name"):
@@ -2016,22 +2149,23 @@ def load_policy(args, vecenv, env_name=""):
     load_id = args["load_id"]
     load_path = args["load_model_path"]
 
-    # Download weights from wandb/trackio only if no local checkpoint is provided
+    # Load weights from local checkpoint (Safetensors with legacy .pt fallback)
+    from pufferlib.checkpoints import load_weights_state_dict
+
     if load_id is not None and load_path is None:
         if args.get("trackio") or args.get("wandb") or args.get("neptune"):
             path = TrackioLogger(args, load_id, mode="read-only").download()
         else:
             raise pufferlib.APIUsageError("No run id provided for eval")
 
-        state_dict = torch.load(path, map_location="cpu", weights_only=True)
-        state_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
+        state_dict = load_weights_state_dict(path, device="cpu", weights_only=True)
         policy.load_state_dict(state_dict)
     if load_path == "latest":
-        load_path = max(glob.glob(f"experiments/{env_name}*.pt"), key=os.path.getctime)
+        candidates = glob.glob(f"experiments/{env_name}*.safetensors") + glob.glob(f"experiments/{env_name}*.pt")
+        load_path = max(candidates, key=os.path.getctime)
 
     if load_path is not None:
-        state_dict = torch.load(load_path, map_location="cpu", weights_only=True)
-        state_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
+        state_dict = load_weights_state_dict(load_path, device="cpu", weights_only=True)
         policy.load_state_dict(state_dict)
         # state_path = os.path.join(*load_path.split('/')[:-1], 'state.pt')
         # optim_state = torch.load(state_path)['optimizer_state_dict']
@@ -2062,10 +2196,11 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--wandb-project", type=str, default=None)
     parser.add_argument("--wandb-group", type=str, default="debug")
     parser.add_argument("--trackio", action="store_true", help="Use trackio for logging")
+    parser.add_argument("--trackio-dir", type=str, default=None, help="Local directory for Trackio SQLite/media storage")
     parser.add_argument("--trackio-name", type=str, default=None)
     parser.add_argument("--trackio-project", type=str, default="behavior-benchX")
     parser.add_argument("--trackio-group", type=str, default=None)
-    parser.add_argument("--trackio-space-id", type=str, default=None)
+    parser.add_argument("--trackio-space-id", type=str, default=None, help="Disabled (remote uploads blocked)")
     parser.add_argument("--neptune", action="store_true", help="Deprecated alias for --trackio")
     parser.add_argument("--neptune-name", type=str, default="pufferai")
     parser.add_argument("--neptune-project", type=str, default="ablations")

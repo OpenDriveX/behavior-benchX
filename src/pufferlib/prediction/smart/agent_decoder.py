@@ -449,7 +449,8 @@ class SMARTAgentDecoder(nn.Module):
         return feat_a
 
     def forward(self, data: HeteroData,
-                map_enc: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+                map_enc: Mapping[str, torch.Tensor],
+                skip_token_head: bool = False) -> dict[str, torch.Tensor]:
         """Training forward pass (teacher-forced) on token-level data.
 
         Data shapes (token-level, shift=5):
@@ -482,8 +483,8 @@ class SMARTAgentDecoder(nn.Module):
             data, map_enc, feat_a, pos_a, head_a, head_vector_a,
             num_agent, num_tokens, mask, pl2a_mask, batch_s, batch_pl)
 
-        # Predict next motion token
-        next_token_prob = self.token_predict_head(feat_a)
+        # Predict next motion token (skipped when fused linear CE consumes x_a directly)
+        next_token_prob = None if skip_token_head else self.token_predict_head(feat_a)
 
         # GT: next token is the token at k+1
         next_token_index_gt = agent_token_index.roll(shifts=-1, dims=1)

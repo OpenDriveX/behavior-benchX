@@ -180,27 +180,10 @@ class PPOPlanner(BasePlanner):
             self._load_weights(config.weights_path)
 
     def _load_weights(self, weights_path: str):
-        """Load policy weights from checkpoint."""
-        checkpoint = torch.load(weights_path, map_location=self.device, weights_only=False)
+        """Load policy weights from ``.safetensors`` or legacy ``.pt`` checkpoint."""
+        from pufferlib.checkpoints import load_weights_state_dict
 
-        # Handle different checkpoint formats
-        if "model_state_dict" in checkpoint:
-            state_dict = checkpoint["model_state_dict"]
-        elif "state_dict" in checkpoint:
-            state_dict = checkpoint["state_dict"]
-        else:
-            # Assume the checkpoint is the state dict directly
-            state_dict = checkpoint
-
-        # Remove prefixes
-        new_state_dict = {}
-        for k, v in state_dict.items():
-            new_key = k
-            # Remove 'module.' prefix (from DataParallel)
-            if new_key.startswith("module."):
-                new_key = new_key[7:]
-            new_state_dict[new_key] = v
-
+        new_state_dict = load_weights_state_dict(weights_path, device=self.device)
         result = self.policy.load_state_dict(new_state_dict, strict=False)
         if result.missing_keys:
             log.warning("Missing keys when loading weights: %s", result.missing_keys)
@@ -455,23 +438,10 @@ class WorldModelPlanner(BasePlanner):
             self._load_weights(config.weights_path)
 
     def _load_weights(self, weights_path: str):
-        """Load policy weights from checkpoint."""
-        checkpoint = torch.load(weights_path, map_location=self.device, weights_only=False)
+        """Load policy weights from ``.safetensors`` or legacy ``.pt`` checkpoint."""
+        from pufferlib.checkpoints import load_weights_state_dict
 
-        if "model_state_dict" in checkpoint:
-            state_dict = checkpoint["model_state_dict"]
-        elif "state_dict" in checkpoint:
-            state_dict = checkpoint["state_dict"]
-        else:
-            state_dict = checkpoint
-
-        new_state_dict = {}
-        for k, v in state_dict.items():
-            new_key = k
-            if new_key.startswith("module."):
-                new_key = new_key[7:]
-            new_state_dict[new_key] = v
-
+        new_state_dict = load_weights_state_dict(weights_path, device=self.device)
         result = self.policy.load_state_dict(new_state_dict, strict=False)
         if result.missing_keys:
             log.warning("Missing keys when loading weights: %s", result.missing_keys)

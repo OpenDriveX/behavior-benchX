@@ -49,15 +49,9 @@ def _load_policy(weights_path, input_size=64, hidden_size=256, device="cpu"):
     device = torch.device(device if torch.cuda.is_available() else "cpu")
     policy = policy.to(device)
 
-    checkpoint = torch.load(weights_path, map_location=device, weights_only=False)
-    if "model_state_dict" in checkpoint:
-        state_dict = checkpoint["model_state_dict"]
-    elif "state_dict" in checkpoint:
-        state_dict = checkpoint["state_dict"]
-    else:
-        state_dict = checkpoint
+    from pufferlib.checkpoints import load_weights_state_dict
 
-    cleaned = {k.removeprefix("module."): v for k, v in state_dict.items()}
+    cleaned = load_weights_state_dict(weights_path, device=device)
     policy.load_state_dict(cleaned, strict=False)
     policy.eval()
     return policy, device

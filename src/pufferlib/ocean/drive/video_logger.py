@@ -4,7 +4,7 @@
 """Matplotlib-based video logger for traffic mix visualization.
 
 Renders top-down episodes with roads (from viz.py) and agents colored by
-movement mode (PPO=blue, IDM=green, Expert=gold). Logs GIF videos to wandb.
+movement mode (PPO=blue, IDM=green, Expert=gold). Logs GIF videos to Trackio.
 """
 
 import numpy as np
@@ -120,7 +120,7 @@ def _render_frame_on_ax(ax, state, axis_limits=None):
 
 
 def run_and_log_episodes(policy, driver_env, device, num_episodes=5):
-    """Run episodes directly on driver_env, render frames, log to wandb.
+    """Run episodes directly on driver_env, render frames, log to Trackio.
 
     Uses the actual training env (driver_env) so the visualization reflects
     the exact same agent distribution (PPO/IDM/Expert) as in training.
@@ -132,7 +132,7 @@ def run_and_log_episodes(policy, driver_env, device, num_episodes=5):
         num_episodes: Number of scenarios to record.
 
     Returns:
-        dict of wandb-loggable videos.
+        dict of Trackio-loggable videos (temporary GIF files auto-unlink after ingestion/GC).
     """
     import torch
 
@@ -212,13 +212,20 @@ def run_and_log_episodes(policy, driver_env, device, num_episodes=5):
                 break
 
         if frames:
+            from pufferlib.tracking import make_autocleanup_trackio_video, unlink_quietly
+
             pil_frames = [Image.fromarray(f[:, :, :3]) for f in frames]
-            tmp = tempfile.NamedTemporaryFile(suffix=".gif", delete=False)
-            pil_frames[0].save(
-                tmp.name, save_all=True, append_images=pil_frames[1:],
-                duration=100, loop=0,
-            )
-            logs[f"traffic_mix/episode_{ep}"] = trackio.Video(tmp.name, format="gif")
+            with tempfile.NamedTemporaryFile(suffix=".gif", delete=False) as tmp:
+                tmp_path = tmp.name
+            try:
+                pil_frames[0].save(
+                    tmp_path, save_all=True, append_images=pil_frames[1:],
+                    duration=100, loop=0,
+                )
+                logs[f"traffic_mix/episode_{ep}"] = make_autocleanup_trackio_video(tmp_path, format="gif")
+            except BaseException:
+                unlink_quietly(tmp_path)
+                raise
             print(f"[VideoLogger] Episode {ep}: {len(frames)} frames")
 
     return logs

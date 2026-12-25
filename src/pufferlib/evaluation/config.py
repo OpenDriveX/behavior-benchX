@@ -89,8 +89,13 @@ class EvaluatorConfig:
     split: str = "testing"
 
     # Parallel worker count: "auto" (conservative CPU ceiling for rule-based
-    # planners, 1 for GPU neural planners) or explicit positive int override.
+    # planners and C wavefront threads, 1 for sequential fallback) or explicit positive int override.
     num_workers: Union[int, str] = "auto"
+
+    # Wavefront multi-map batch size for custom / neural model evaluation:
+    # "auto" (RAM- and core-adaptive up to 128) or explicit positive int override.
+    # Setting batch_size=1 forces classic single-map sequential execution.
+    batch_size: Union[int, str] = "auto"
 
     # Uncertainty estimation
     compute_uncertainty: bool = False
@@ -143,4 +148,22 @@ class EvaluatorConfig:
         elif isinstance(self.num_workers, bool) or not isinstance(self.num_workers, int) or self.num_workers < 1:
             raise ValueError(
                 f"num_workers must be 'auto' or a positive integer, got {self.num_workers!r}"
+            )
+        if isinstance(self.batch_size, str):
+            stripped_bs = self.batch_size.strip()
+            if stripped_bs.lower() == "auto":
+                self.batch_size = "auto"
+            else:
+                try:
+                    parsed_bs = int(stripped_bs)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"batch_size must be 'auto' or a positive integer, got {self.batch_size!r}"
+                    ) from exc
+                if parsed_bs < 1:
+                    raise ValueError(f"batch_size must be >= 1, got {parsed_bs}")
+                self.batch_size = parsed_bs
+        elif isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int) or self.batch_size < 1:
+            raise ValueError(
+                f"batch_size must be 'auto' or a positive integer, got {self.batch_size!r}"
             )

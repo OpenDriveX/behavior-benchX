@@ -30,9 +30,78 @@ from pufferlib.prediction.trajectory_tokenizer import compute_token_data, load_m
 log = logging.getLogger(__name__)
 
 
-def load_smart_model(weights_path, device="auto"):
+def _load_smart_model_from_path(weights_path, device, adapter_path=None):
+    """Build and load a SMART PredictionModel from ``.safetensors``, legacy ``.pt``, or PEFT adapter.
+
+    Enforces mandatory ``merge_and_unload()`` and a hard runtime assertion guard so unmerged
+    PEFT/LoRA adapters can never enter packed C++/CUDA SMART evaluation.
+    """
+    from pufferlib.checkpoints import (
+        is_safetensors_path,
+        load_safetensors_shared,
+        peek_checkpoint_metadata,
+    )
+    from pufferlib.prediction.smart.peft_utils import (
+        assert_no_unmerged_peft_adapters,
+        is_peft_adapter_dir,
+        load_and_merge_smart_adapter,
+        read_peft_adapter_config,
+    )
+
+    resolved_weights = weights_path
+    resolved_adapter = adapter_path
+    if weights_path and is_peft_adapter_dir(weights_path):
+        if resolved_adapter is not None:
+            raise ValueError(
+                f"Both weights_path ({weights_path}) and adapter_path ({adapter_path}) point to PEFT adapters."
+            )
+        resolved_adapter = weights_path
+        adapter_cfg = read_peft_adapter_config(weights_path)
+        base_from_cfg = adapter_cfg.get("base_model_name_or_path")
+        if base_from_cfg and os.path.exists(str(base_from_cfg)):
+            resolved_weights = str(base_from_cfg)
+        else:
+            raise ValueError(
+                f"weights_path={weights_path!r} is a PEFT adapter directory without an existing "
+                "base_model_name_or_path; pass the base weights as weights_path and the adapter as adapter_path."
+            )
+
+    if is_safetensors_path(resolved_weights):
+        meta = peek_checkpoint_metadata(resolved_weights)
+        model_cfg = meta.get("config", {})
+        if "model" in model_cfg and isinstance(model_cfg["model"], dict):
+            model_cfg = model_cfg["model"]
+        model = PredictionModel(model_cfg).eval().to(device)
+        state_dict = load_safetensors_shared(resolved_weights, device=device)
+        model.load_state_dict(state_dict)
+        epoch = meta.get("epoch", -1)
+    else:
+        ckpt = torch.load(resolved_weights, map_location="cpu", weights_only=False)
+        model_cfg = ckpt.get("config", {})
+        # Config may be nested with 'model' key (from .ini) or flat
+        if "model" in model_cfg and isinstance(model_cfg["model"], dict):
+            model_cfg = model_cfg["model"]
+        model = PredictionModel(model_cfg)
+        model.load_state_dict(ckpt["model_state_dict"])
+        model.eval()
+        model.to(device)
+        epoch = ckpt.get("epoch", -1)
+
+    if resolved_adapter:
+        model = load_and_merge_smart_adapter(model, resolved_adapter, device=device)
+
+    assert_no_unmerged_peft_adapters(model, context="_load_smart_model_from_path")
+    log.info("Loaded SMART model from %s (epoch %d)", resolved_weights, epoch)
+    return model
+
+
+def load_smart_model(weights_path, device="auto", adapter_path=None):
     """Load SMART model and codebooks once. Returns (model, motion_codebook_data, map_codebook)."""
     from pufferlib.hardware import is_auto, resolve_device
+    from pufferlib.prediction.smart.peft_utils import (
+        assert_no_unmerged_peft_adapters,
+        load_and_merge_smart_adapter,
+    )
 
     if is_auto(device):
         resolved = resolve_device("auto", workload="smart_inference")
@@ -43,21 +112,16 @@ def load_smart_model(weights_path, device="auto"):
     device = torch.device(resolved)
 
     if weights_path:
-        ckpt = torch.load(weights_path, map_location="cpu", weights_only=False)
-        model_cfg = ckpt.get("config", {})
-        # Config may be nested with 'model' key (from .ini) or flat
-        if 'model' in model_cfg and isinstance(model_cfg['model'], dict):
-            model_cfg = model_cfg['model']
-        model = PredictionModel(model_cfg)
-        model.load_state_dict(ckpt["model_state_dict"])
-        log.info("Loaded SMART model from %s (epoch %d)", weights_path, ckpt.get("epoch", -1))
+        model = _load_smart_model_from_path(weights_path, device, adapter_path=adapter_path)
     else:
         model = PredictionModel({})
+        model.eval()
+        model.to(device)
+        if adapter_path:
+            model = load_and_merge_smart_adapter(model, adapter_path, device=device)
         log.info("Created SMART model with random weights (no checkpoint)")
 
-    model.eval()
-    model.to(device)
-
+    assert_no_unmerged_peft_adapters(model, context="load_smart_model")
     motion_codebook_data = load_motion_codebook()
     map_codebook = load_map_codebook()
     return model, motion_codebook_data, map_codebook
@@ -68,6 +132,7 @@ class SMARTConfig:
     """Configuration for SMART planner."""
 
     weights_path: str = ""
+    adapter_path: str = ""
     device: str = "auto"
     batch_size: int | str = "auto"
     temperature: float = 1.0
@@ -172,6 +237,9 @@ class SMARTPlanner(BasePlanner):
         self.map_env_index = map_env_index
 
         if model is not None:
+            from pufferlib.prediction.smart.peft_utils import assert_no_unmerged_peft_adapters
+
+            assert_no_unmerged_peft_adapters(model, context="SMARTPlanner.__init__")
             self.model = model
             self.device = next(model.parameters()).device
         else:
@@ -184,16 +252,11 @@ class SMARTPlanner(BasePlanner):
                 if resolved_dev.lower().startswith("cuda") and not torch.cuda.is_available():
                     resolved_dev = "cpu"
             self.device = torch.device(resolved_dev)
-            ckpt = torch.load(config.weights_path, map_location="cpu", weights_only=False)
-            model_cfg = ckpt.get("config", {})
-            if 'model' in model_cfg and isinstance(model_cfg['model'], dict):
-                model_cfg = model_cfg['model']
-            self.model = PredictionModel(model_cfg)
-            self.model.load_state_dict(ckpt["model_state_dict"])
-            self.model.eval()
-            self.model.to(self.device)
-            log.info("Loaded SMART model from %s (epoch %d)",
-                     config.weights_path, ckpt.get("epoch", -1))
+            self.model = _load_smart_model_from_path(
+                config.weights_path,
+                self.device,
+                adapter_path=config.adapter_path or None,
+            )
 
         if motion_codebook_data is not None:
             self.motion_codebook_data = motion_codebook_data

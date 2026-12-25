@@ -143,17 +143,9 @@ class ConditionedPaperPlanner(BasePlanner):
             self._load_weights(config.weights_path)
 
     def _load_weights(self, weights_path):
-        checkpoint = torch.load(weights_path, map_location=self.device, weights_only=False)
-        if "model_state_dict" in checkpoint:
-            state_dict = checkpoint["model_state_dict"]
-        elif "state_dict" in checkpoint:
-            state_dict = checkpoint["state_dict"]
-        else:
-            state_dict = checkpoint
-        new_state_dict = {}
-        for k, v in state_dict.items():
-            new_k = k[len("module."):] if k.startswith("module.") else k
-            new_state_dict[new_k] = v
+        from pufferlib.checkpoints import load_weights_state_dict
+
+        new_state_dict = load_weights_state_dict(weights_path, device=self.device)
         result = self.policy.load_state_dict(new_state_dict, strict=False)
         if result.missing_keys:
             log.warning("Missing keys when loading DriveConditionedPaper weights: %s",

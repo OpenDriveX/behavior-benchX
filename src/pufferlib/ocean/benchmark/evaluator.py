@@ -396,36 +396,89 @@ class WOSACEvaluator:
             "id": np.zeros((num_agents, self.num_rollouts, self.sim_steps), dtype=np.int32),
         }
 
-        for rollout_idx in range(self.num_rollouts):
-            print(f"\rCollecting rollout {rollout_idx + 1}/{self.num_rollouts}...", end="", flush=True)
-            obs, info = puffer_env.reset()
-            state = {}
-            if args["train"]["use_rnn"]:
-                state = dict(
-                    lstm_h=torch.zeros(num_agents, policy.hidden_size, device=device),
-                    lstm_c=torch.zeros(num_agents, policy.hidden_size, device=device),
-                )
+        from pufferlib.ocean.drive import binding as _drive_binding
 
-            for time_idx in range(self.sim_steps):
-                # Get global state
-                agent_state = driver.get_global_agent_state()
-                trajectories["x"][:, rollout_idx, time_idx] = agent_state["x"]
-                trajectories["y"][:, rollout_idx, time_idx] = agent_state["y"]
-                trajectories["z"][:, rollout_idx, time_idx] = agent_state["z"]
-                trajectories["heading"][:, rollout_idx, time_idx] = agent_state["heading"]
-                trajectories["id"][:, rollout_idx, time_idx] = agent_state["id"]
+        has_c_fast = (
+            hasattr(driver, "c_envs")
+            and driver.c_envs is not None
+            and hasattr(_drive_binding, "vec_record_global_agent_state_step")
+        )
+        saved_report_interval = getattr(driver, "report_interval", 1)
+        saved_skip_obs = bool(getattr(driver, "skip_observations", False))
+        saved_skip_metrics = int(getattr(driver, "skip_metrics", 0))
+        enabled_skip_metrics = False
+        toggled_skip_obs = False
+        if has_c_fast:
+            if (
+                getattr(driver, "collision_behavior", 1) == 0
+                and getattr(driver, "offroad_behavior", 1) == 0
+                and getattr(driver, "goal_behavior", 0) in (2, 3)
+                and not getattr(driver, "reward_conditioning", 0)
+                and hasattr(_drive_binding, "vec_set_skip_metrics")
+            ):
+                _drive_binding.vec_set_skip_metrics(driver.c_envs, 2)
+                enabled_skip_metrics = True
+            if not getattr(policy, "requires_observations", True) and not saved_skip_obs:
+                _drive_binding.vec_set_skip_observations(driver.c_envs, 1)
+                toggled_skip_obs = True
+            if hasattr(driver, "report_interval"):
+                driver.report_interval = 0
 
-                # Step policy
-                with torch.no_grad():
-                    ob_tensor = torch.as_tensor(obs).to(device)
-                    logits, value = policy.forward_eval(ob_tensor, state)
-                    action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
-                    action_np = action.cpu().numpy().reshape(puffer_env.action_space.shape)
+        id_1d = np.empty(num_agents, dtype=np.int32) if has_c_fast else None
 
-                if isinstance(logits, torch.distributions.Normal):
-                    action_np = np.clip(action_np, puffer_env.action_space.low, puffer_env.action_space.high)
+        try:
+            for rollout_idx in range(self.num_rollouts):
+                print(f"\rCollecting rollout {rollout_idx + 1}/{self.num_rollouts}...", end="", flush=True)
+                obs, info = puffer_env.reset()
+                state = {}
+                if args["train"]["use_rnn"]:
+                    state = dict(
+                        lstm_h=torch.zeros(num_agents, policy.hidden_size, device=device),
+                        lstm_c=torch.zeros(num_agents, policy.hidden_size, device=device),
+                    )
 
-                obs, _, _, _, _ = puffer_env.step(action_np)
+                for time_idx in range(self.sim_steps):
+                    if has_c_fast:
+                        cur_id_buf = id_1d if (rollout_idx == 0 and time_idx == 0) else None
+                        _drive_binding.vec_record_global_agent_state_step(
+                            driver.c_envs,
+                            int(rollout_idx),
+                            int(time_idx),
+                            trajectories["x"],
+                            trajectories["y"],
+                            trajectories["z"],
+                            trajectories["heading"],
+                            cur_id_buf,
+                        )
+                        if cur_id_buf is not None:
+                            trajectories["id"][:] = cur_id_buf[:, None, None]
+                    else:
+                        agent_state = driver.get_global_agent_state()
+                        trajectories["x"][:, rollout_idx, time_idx] = agent_state["x"]
+                        trajectories["y"][:, rollout_idx, time_idx] = agent_state["y"]
+                        trajectories["z"][:, rollout_idx, time_idx] = agent_state["z"]
+                        trajectories["heading"][:, rollout_idx, time_idx] = agent_state["heading"]
+                        trajectories["id"][:, rollout_idx, time_idx] = agent_state["id"]
+
+                    # Step policy
+                    with torch.inference_mode():
+                        ob_tensor = torch.as_tensor(obs).to(device)
+                        logits, value = policy.forward_eval(ob_tensor, state)
+                        action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
+                        action_np = action.cpu().numpy().reshape(puffer_env.action_space.shape)
+
+                    if isinstance(logits, torch.distributions.Normal):
+                        action_np = np.clip(action_np, puffer_env.action_space.low, puffer_env.action_space.high)
+
+                    obs, _, _, _, _ = puffer_env.step(action_np)
+        finally:
+            if has_c_fast:
+                if hasattr(driver, "report_interval"):
+                    driver.report_interval = saved_report_interval
+                if enabled_skip_metrics:
+                    _drive_binding.vec_set_skip_metrics(driver.c_envs, saved_skip_metrics)
+                if toggled_skip_obs:
+                    _drive_binding.vec_set_skip_observations(driver.c_envs, 0)
 
         return trajectories
 
