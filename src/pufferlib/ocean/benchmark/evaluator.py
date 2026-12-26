@@ -19,7 +19,7 @@ import pandas as pd
 import torch
 
 import pufferlib
-from pufferlib.hardware import resolve_device, resolve_wosac_metric_workers
+from pufferlib.hardware import is_auto, resolve_device, resolve_num_workers, resolve_wosac_metric_workers
 from pufferlib.ocean.benchmark import estimators, metrics
 
 
@@ -184,6 +184,7 @@ _METRIC_FIELD_NAMES = [
 
 _WOSAC_BATCH_CPU_OPS_LOADED = False
 _WOSAC_BATCH_CPU_OPS = None
+_WOSAC_HIST_REDUCE_CPU_OP = None
 _WOSAC_BATCH_CUDA_OPS_LOADED = False
 _WOSAC_BATCH_CUDA_OPS = None
 
@@ -308,7 +309,7 @@ def _get_wosac_batch_cuda_ops():
 
 def _get_wosac_batch_cpu_ops():
     """Return tuple of in-process multi-threaded C++ WOSAC batch ops, or None if unavailable."""
-    global _WOSAC_BATCH_CPU_OPS_LOADED, _WOSAC_BATCH_CPU_OPS
+    global _WOSAC_BATCH_CPU_OPS_LOADED, _WOSAC_BATCH_CPU_OPS, _WOSAC_HIST_REDUCE_CPU_OP
     if not _WOSAC_BATCH_CPU_OPS_LOADED:
         _WOSAC_BATCH_CPU_OPS_LOADED = True
         try:
@@ -324,8 +325,12 @@ def _get_wosac_batch_cpu_ops():
             )
             if all(op is not None for op in ops):
                 _WOSAC_BATCH_CPU_OPS = ops
+                _WOSAC_HIST_REDUCE_CPU_OP = getattr(
+                    torch.ops.pufferlib, "wosac_histogram_ll_reduce_mt_cpu", None
+                )
         except (ImportError, AttributeError):
             _WOSAC_BATCH_CPU_OPS = None
+            _WOSAC_HIST_REDUCE_CPU_OP = None
     return _WOSAC_BATCH_CPU_OPS
 
 
@@ -388,21 +393,42 @@ class WOSACEvaluator:
         num_agents = puffer_env.observation_space.shape[0]
         device = resolve_device(args["train"]["device"], workload="ppo_inference")
 
-        trajectories = {
-            "x": np.zeros((num_agents, self.num_rollouts, self.sim_steps), dtype=np.float32),
-            "y": np.zeros((num_agents, self.num_rollouts, self.sim_steps), dtype=np.float32),
-            "z": np.zeros((num_agents, self.num_rollouts, self.sim_steps), dtype=np.float32),
-            "heading": np.zeros((num_agents, self.num_rollouts, self.sim_steps), dtype=np.float32),
-            "id": np.zeros((num_agents, self.num_rollouts, self.sim_steps), dtype=np.int32),
-        }
-
         from pufferlib.ocean.drive import binding as _drive_binding
+        from pufferlib.ocean.drive.drive import Drive as _DriveCls
 
         has_c_fast = (
             hasattr(driver, "c_envs")
             and driver.c_envs is not None
             and hasattr(_drive_binding, "vec_record_global_agent_state_step")
         )
+        can_stage = (
+            has_c_fast
+            and hasattr(_drive_binding, "vec_wosac_record_stage_step")
+            and hasattr(_drive_binding, "vec_wosac_commit_rollout")
+            and num_agents == getattr(driver, "num_agents", num_agents)
+        )
+        driver_rf = int(getattr(driver, "resample_frequency", 0) or 0)
+        can_fused_step = (
+            can_stage
+            and puffer_env is driver
+            and type(driver).step is _DriveCls.step
+            and not getattr(driver, "placeholder_agents", False)
+            and (driver_rf <= 0 or driver_rf >= self.sim_steps)
+            and hasattr(_drive_binding, "vec_wosac_record_and_step")
+        )
+
+        trajectories = {
+            "x": np.empty((num_agents, self.num_rollouts, self.sim_steps), dtype=np.float32),
+            "y": np.empty((num_agents, self.num_rollouts, self.sim_steps), dtype=np.float32),
+            "z": np.empty((num_agents, self.num_rollouts, self.sim_steps), dtype=np.float32),
+            "heading": np.empty((num_agents, self.num_rollouts, self.sim_steps), dtype=np.float32),
+            "id": (
+                np.zeros((num_agents, self.num_rollouts, self.sim_steps), dtype=np.int32)
+                if not can_stage
+                else None
+            ),
+        }
+
         saved_report_interval = getattr(driver, "report_interval", 1)
         saved_skip_obs = bool(getattr(driver, "skip_observations", False))
         saved_skip_metrics = int(getattr(driver, "skip_metrics", 0))
@@ -410,9 +436,9 @@ class WOSACEvaluator:
         toggled_skip_obs = False
         if has_c_fast:
             if (
-                getattr(driver, "collision_behavior", 1) == 0
-                and getattr(driver, "offroad_behavior", 1) == 0
-                and getattr(driver, "goal_behavior", 0) in (2, 3)
+                getattr(driver, "collision_behavior", 1) in (0, 1, 2)
+                and getattr(driver, "offroad_behavior", 1) in (0, 1, 2)
+                and getattr(driver, "goal_behavior", 0) in (2, 3, 4)
                 and not getattr(driver, "reward_conditioning", 0)
                 and hasattr(_drive_binding, "vec_set_skip_metrics")
             ):
@@ -425,6 +451,13 @@ class WOSACEvaluator:
                 driver.report_interval = 0
 
         id_1d = np.empty(num_agents, dtype=np.int32) if has_c_fast else None
+        if can_stage:
+            stage_x = np.empty((self.sim_steps, num_agents), dtype=np.float32)
+            stage_y = np.empty((self.sim_steps, num_agents), dtype=np.float32)
+            stage_z = np.empty((self.sim_steps, num_agents), dtype=np.float32)
+            stage_h = np.empty((self.sim_steps, num_agents), dtype=np.float32)
+            commit_nw = int(getattr(driver, "num_workers", 1))
+            is_cont = bool(getattr(driver, "_action_type_flag", 1) == 1)
 
         try:
             for rollout_idx in range(self.num_rollouts):
@@ -438,27 +471,45 @@ class WOSACEvaluator:
                     )
 
                 for time_idx in range(self.sim_steps):
-                    if has_c_fast:
-                        cur_id_buf = id_1d if (rollout_idx == 0 and time_idx == 0) else None
-                        _drive_binding.vec_record_global_agent_state_step(
-                            driver.c_envs,
-                            int(rollout_idx),
-                            int(time_idx),
-                            trajectories["x"],
-                            trajectories["y"],
-                            trajectories["z"],
-                            trajectories["heading"],
-                            cur_id_buf,
-                        )
-                        if cur_id_buf is not None:
-                            trajectories["id"][:] = cur_id_buf[:, None, None]
-                    else:
-                        agent_state = driver.get_global_agent_state()
-                        trajectories["x"][:, rollout_idx, time_idx] = agent_state["x"]
-                        trajectories["y"][:, rollout_idx, time_idx] = agent_state["y"]
-                        trajectories["z"][:, rollout_idx, time_idx] = agent_state["z"]
-                        trajectories["heading"][:, rollout_idx, time_idx] = agent_state["heading"]
-                        trajectories["id"][:, rollout_idx, time_idx] = agent_state["id"]
+                    cur_id_buf = id_1d if (rollout_idx == 0 and time_idx == 0) else None
+                    if not can_fused_step:
+                        if can_stage:
+                            _drive_binding.vec_wosac_record_stage_step(
+                                driver.c_envs,
+                                int(time_idx),
+                                stage_x,
+                                stage_y,
+                                stage_z,
+                                stage_h,
+                                cur_id_buf,
+                            )
+                            if cur_id_buf is not None:
+                                out_id = np.empty((num_agents, self.num_rollouts, self.sim_steps), dtype=np.int32)
+                                if hasattr(_drive_binding, "vec_wosac_fill_id"):
+                                    _drive_binding.vec_wosac_fill_id(id_1d, out_id, commit_nw)
+                                else:
+                                    out_id[:] = id_1d[:, np.newaxis, np.newaxis]
+                                trajectories["id"] = out_id
+                        elif has_c_fast:
+                            _drive_binding.vec_record_global_agent_state_step(
+                                driver.c_envs,
+                                int(rollout_idx),
+                                int(time_idx),
+                                trajectories["x"],
+                                trajectories["y"],
+                                trajectories["z"],
+                                trajectories["heading"],
+                                cur_id_buf,
+                            )
+                            if cur_id_buf is not None:
+                                trajectories["id"][:] = cur_id_buf[:, None, None]
+                        else:
+                            agent_state = driver.get_global_agent_state()
+                            trajectories["x"][:, rollout_idx, time_idx] = agent_state["x"]
+                            trajectories["y"][:, rollout_idx, time_idx] = agent_state["y"]
+                            trajectories["z"][:, rollout_idx, time_idx] = agent_state["z"]
+                            trajectories["heading"][:, rollout_idx, time_idx] = agent_state["heading"]
+                            trajectories["id"][:, rollout_idx, time_idx] = agent_state["id"]
 
                     # Step policy
                     with torch.inference_mode():
@@ -470,7 +521,66 @@ class WOSACEvaluator:
                     if isinstance(logits, torch.distributions.Normal):
                         action_np = np.clip(action_np, puffer_env.action_space.low, puffer_env.action_space.high)
 
-                    obs, _, _, _, _ = puffer_env.step(action_np)
+                    if can_fused_step:
+                        act_arr = None
+                        if isinstance(action_np, np.ndarray) and action_np.flags.c_contiguous:
+                            if (
+                                is_cont
+                                and action_np.dtype == np.float32
+                                and action_np.ndim == 2
+                                and action_np.shape[0] == num_agents
+                                and action_np.shape[1] == 2
+                            ):
+                                act_arr = action_np
+                            elif (
+                                not is_cont
+                                and action_np.dtype in (np.int32, np.int64)
+                                and action_np.ndim == 1
+                                and action_np.shape[0] == num_agents
+                            ):
+                                act_arr = action_np
+                        if act_arr is None:
+                            driver.actions[:] = action_np
+                        _drive_binding.vec_wosac_record_and_step(
+                            driver.c_envs,
+                            act_arr,
+                            int(time_idx),
+                            stage_x,
+                            stage_y,
+                            stage_z,
+                            stage_h,
+                            cur_id_buf,
+                        )
+                        driver.tick += 1
+                        if driver_rf > 0 and driver.tick % driver_rf == 0:
+                            driver.truncations[:] = 1.0
+                        obs = driver.observations
+                        if cur_id_buf is not None:
+                            out_id = np.empty((num_agents, self.num_rollouts, self.sim_steps), dtype=np.int32)
+                            if hasattr(_drive_binding, "vec_wosac_fill_id"):
+                                _drive_binding.vec_wosac_fill_id(id_1d, out_id, commit_nw)
+                            else:
+                                out_id[:] = id_1d[:, np.newaxis, np.newaxis]
+                            trajectories["id"] = out_id
+                    else:
+                        obs, _, _, _, _ = puffer_env.step(action_np)
+
+                if can_stage:
+                    _drive_binding.vec_wosac_commit_rollout(
+                        stage_x,
+                        stage_y,
+                        stage_z,
+                        stage_h,
+                        int(rollout_idx),
+                        trajectories["x"],
+                        trajectories["y"],
+                        trajectories["z"],
+                        trajectories["heading"],
+                        None,
+                        commit_nw,
+                    )
+            if trajectories["id"] is None:
+                trajectories["id"] = np.zeros((num_agents, self.num_rollouts, self.sim_steps), dtype=np.int32)
         finally:
             if has_c_fast:
                 if hasattr(driver, "report_interval"):
@@ -521,6 +631,8 @@ class WOSACEvaluator:
         eval_mask = np.asarray(ground_truth_trajectories["id"])[:, 0] >= 0
         sids_flat = np.asarray(ground_truth_trajectories["scenario_id"]).reshape(-1)
         num_unique = int(np.unique(sids_flat[eval_mask]).size)
+        num_eval = int(np.count_nonzero(eval_mask))
+        num_agents = int(eval_mask.shape[0])
         num_rollouts = int(simulated_trajectories["x"].shape[1])
         effective_workers = self._resolve_metric_workers(num_unique, num_rollouts, num_workers=num_workers)
         resolved_workers = max(1, min(effective_workers, num_unique)) if num_unique > 0 else 1
@@ -530,12 +642,26 @@ class WOSACEvaluator:
         batch_ops = _get_wosac_batch_cpu_ops() if dev_str == "cpu" else None
         cuda_ops = _get_wosac_batch_cuda_ops() if dev_str.startswith("cuda") else None
         if batch_ops is not None and num_unique > 0:
+            req_w = self._raw_num_workers if num_workers is None else num_workers
+            if not is_auto(req_w):
+                explicit_w = resolve_num_workers(req_w, workload="wosac_metrics", device="cpu", in_process=True)
+                internal_workers = max(1, min(explicit_w, max(num_unique * num_rollouts, num_eval)))
+            elif num_agents >= 128 or num_eval * num_rollouts >= 256:
+                internal_workers = resolve_num_workers(
+                    "auto",
+                    workload="wosac_metrics",
+                    device="cpu",
+                    num_items=max(num_unique * num_rollouts, num_eval),
+                    in_process=True,
+                )
+            else:
+                internal_workers = resolved_workers
             scene_level_results = self._compute_metrics_scene_df_fast_cpu(
                 ground_truth_trajectories,
                 simulated_trajectories,
                 agent_state,
                 road_edge_polylines,
-                num_workers=resolved_workers,
+                num_workers=internal_workers,
                 batch_ops=batch_ops,
             )
         elif cuda_ops is not None and num_unique > 0:
@@ -1201,42 +1327,68 @@ class WOSACEvaluator:
         ade = ade_t.numpy()
         min_ade = min_ade_t.numpy()
 
-        # 6. Multi-threaded Histogram Log-Likelihoods (supports R_stored=1, R_effective=num_rollouts)
-        def _hist_ll(name: str, ref_t: torch.Tensor, sim_t: torch.Tensor) -> np.ndarray:
-            min_v, max_v, n_bins, smooth, indep = self._get_histogram_params(name)
-            return hist_mt_op(
-                ref_t, sim_t, num_rollouts,
-                float(min_v), float(max_v), int(n_bins), float(smooth), bool(indep), nw,
-            ).numpy()
-
-        linear_speed_ll = _hist_ll("linear_speed", ref_ls_t, sim_ls_t)
-        linear_accel_ll = _hist_ll("linear_acceleration", ref_la_t, sim_la_t)
-        angular_speed_ll = _hist_ll("angular_speed", ref_as_t, sim_as_t)
-        angular_accel_ll = _hist_ll("angular_acceleration", ref_aa_t, sim_aa_t)
-        dist_obj_ll = _hist_ll("distance_to_nearest_object", ref_sd_t, sim_sd_t)
-        ttc_ll = _hist_ll("time_to_collision", ref_ttc_t, sim_ttc_t)
-        dist_re_ll = _hist_ll("distance_to_road_edge", ref_re_t, sim_re_t)
-
-        speed_log_ll = metrics._reduce_average_with_validity(linear_speed_ll, speed_validity[:, 0, :], axis=1)
-        accel_log_ll = metrics._reduce_average_with_validity(linear_accel_ll, acceleration_validity[:, 0, :], axis=1)
-        angular_speed_log_ll = metrics._reduce_average_with_validity(angular_speed_ll, speed_validity[:, 0, :], axis=1)
-        angular_accel_log_ll = metrics._reduce_average_with_validity(
-            angular_accel_ll, acceleration_validity[:, 0, :], axis=1
-        )
-        distance_to_nearest_object_log_ll = metrics._reduce_average_with_validity(
-            dist_obj_ll, eval_ref_valid[:, 0, :], axis=1
-        )
-
         # TTC is computed only for vehicles (preserve 1D (N,) and 2D (N, 1) invariance)
         if is_vehicle is not None:
             eval_is_vehicle = np.asarray(is_vehicle)[eval_indices]
             ttc_valid = eval_ref_valid & eval_is_vehicle.reshape(-1, 1, 1).astype(bool)
         else:
             ttc_valid = eval_ref_valid
-        time_to_collision_log_ll = metrics._reduce_average_with_validity(ttc_ll, ttc_valid[:, 0, :], axis=1)
-        distance_to_road_edge_log_ll = metrics._reduce_average_with_validity(
-            dist_re_ll, eval_ref_valid[:, 0, :], axis=1
-        )
+
+        # 6. Multi-threaded Histogram Log-Likelihoods (supports R_stored=1, R_effective=num_rollouts)
+        hist_reduce_op = _WOSAC_HIST_REDUCE_CPU_OP
+        if hist_reduce_op is not None:
+            spd_v_t = torch.from_numpy(np.ascontiguousarray(speed_validity[:, 0, :], dtype=bool))
+            acc_v_t = torch.from_numpy(np.ascontiguousarray(acceleration_validity[:, 0, :], dtype=bool))
+            ref_v2_t = torch.from_numpy(np.ascontiguousarray(eval_ref_valid[:, 0, :], dtype=bool))
+            ttc_v_t = torch.from_numpy(np.ascontiguousarray(ttc_valid[:, 0, :], dtype=bool))
+
+            def _hist_ll_reduced(name: str, ref_t: torch.Tensor, sim_t: torch.Tensor, valid_t: torch.Tensor) -> np.ndarray:
+                min_v, max_v, n_bins, smooth, indep = self._get_histogram_params(name)
+                return hist_reduce_op(
+                    ref_t, sim_t, valid_t, num_rollouts,
+                    float(min_v), float(max_v), int(n_bins), float(smooth), bool(indep), nw,
+                ).numpy()
+
+            speed_log_ll = _hist_ll_reduced("linear_speed", ref_ls_t, sim_ls_t, spd_v_t)
+            accel_log_ll = _hist_ll_reduced("linear_acceleration", ref_la_t, sim_la_t, acc_v_t)
+            angular_speed_log_ll = _hist_ll_reduced("angular_speed", ref_as_t, sim_as_t, spd_v_t)
+            angular_accel_log_ll = _hist_ll_reduced("angular_acceleration", ref_aa_t, sim_aa_t, acc_v_t)
+            distance_to_nearest_object_log_ll = _hist_ll_reduced(
+                "distance_to_nearest_object", ref_sd_t, sim_sd_t, ref_v2_t
+            )
+            time_to_collision_log_ll = _hist_ll_reduced("time_to_collision", ref_ttc_t, sim_ttc_t, ttc_v_t)
+            distance_to_road_edge_log_ll = _hist_ll_reduced(
+                "distance_to_road_edge", ref_re_t, sim_re_t, ref_v2_t
+            )
+        else:
+            def _hist_ll(name: str, ref_t: torch.Tensor, sim_t: torch.Tensor) -> np.ndarray:
+                min_v, max_v, n_bins, smooth, indep = self._get_histogram_params(name)
+                return hist_mt_op(
+                    ref_t, sim_t, num_rollouts,
+                    float(min_v), float(max_v), int(n_bins), float(smooth), bool(indep), nw,
+                ).numpy()
+
+            linear_speed_ll = _hist_ll("linear_speed", ref_ls_t, sim_ls_t)
+            linear_accel_ll = _hist_ll("linear_acceleration", ref_la_t, sim_la_t)
+            angular_speed_ll = _hist_ll("angular_speed", ref_as_t, sim_as_t)
+            angular_accel_ll = _hist_ll("angular_acceleration", ref_aa_t, sim_aa_t)
+            dist_obj_ll = _hist_ll("distance_to_nearest_object", ref_sd_t, sim_sd_t)
+            ttc_ll = _hist_ll("time_to_collision", ref_ttc_t, sim_ttc_t)
+            dist_re_ll = _hist_ll("distance_to_road_edge", ref_re_t, sim_re_t)
+
+            speed_log_ll = metrics._reduce_average_with_validity(linear_speed_ll, speed_validity[:, 0, :], axis=1)
+            accel_log_ll = metrics._reduce_average_with_validity(linear_accel_ll, acceleration_validity[:, 0, :], axis=1)
+            angular_speed_log_ll = metrics._reduce_average_with_validity(angular_speed_ll, speed_validity[:, 0, :], axis=1)
+            angular_accel_log_ll = metrics._reduce_average_with_validity(
+                angular_accel_ll, acceleration_validity[:, 0, :], axis=1
+            )
+            distance_to_nearest_object_log_ll = metrics._reduce_average_with_validity(
+                dist_obj_ll, eval_ref_valid[:, 0, :], axis=1
+            )
+            time_to_collision_log_ll = metrics._reduce_average_with_validity(ttc_ll, ttc_valid[:, 0, :], axis=1)
+            distance_to_road_edge_log_ll = metrics._reduce_average_with_validity(
+                dist_re_ll, eval_ref_valid[:, 0, :], axis=1
+            )
 
         # 7. Scenario-level collision & offroad Bernoulli log-likelihoods
         sim_coll_np = sim_coll_ind_t.numpy()

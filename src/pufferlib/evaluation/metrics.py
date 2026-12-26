@@ -20,6 +20,22 @@ def _safe_std(vals) -> float:
     return float(np.std(arr))
 
 
+def _safe_mean(vals) -> float:
+    """Compute mean without emitting RuntimeWarning on mixed +inf/-inf values."""
+    arr = np.asarray(vals, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0
+    if np.all(np.isfinite(arr)):
+        return float(np.mean(arr))
+    if np.any(np.isnan(arr)):
+        return float("nan")
+    has_pos = bool(np.any(np.isposinf(arr)))
+    has_neg = bool(np.any(np.isneginf(arr)))
+    if has_pos and has_neg:
+        return float("nan")
+    return float("inf") if has_pos else float("-inf")
+
+
 @dataclass
 class MapMetrics:
     """Metrics for a single map evaluation."""
@@ -170,20 +186,20 @@ class MetricsWriter:
         n = len(metrics)
 
         stats = [
-            ("total_reward", np.mean(rewards), _safe_std(rewards), np.min(rewards), np.max(rewards)),
-            ("num_steps", np.mean(steps), _safe_std(steps), np.min(steps), np.max(steps)),
-            ("final_goal_distance", np.mean(goal_dists), _safe_std(goal_dists), np.min(goal_dists), np.max(goal_dists)),
-            ("avg_planning_time_ms", np.mean(planning_times), _safe_std(planning_times), np.min(planning_times), np.max(planning_times)),
-            ("map_time_s", np.mean(map_times), _safe_std(map_times), np.min(map_times), np.max(map_times)),
+            ("total_reward", _safe_mean(rewards), _safe_std(rewards), np.min(rewards), np.max(rewards)),
+            ("num_steps", _safe_mean(steps), _safe_std(steps), np.min(steps), np.max(steps)),
+            ("final_goal_distance", _safe_mean(goal_dists), _safe_std(goal_dists), np.min(goal_dists), np.max(goal_dists)),
+            ("avg_planning_time_ms", _safe_mean(planning_times), _safe_std(planning_times), np.min(planning_times), np.max(planning_times)),
+            ("map_time_s", _safe_mean(map_times), _safe_std(map_times), np.min(map_times), np.max(map_times)),
             ("goal_reached_rate", goal_reached_count / n, "", "", ""),
-            ("collision_rate", np.mean(collision_rates) if collision_rates else -1, "", "", ""),
-            ("at_fault_collision_rate", np.mean(at_fault_collision_rates) if at_fault_collision_rates else -1, "", "", ""),
-            ("offroad_rate", np.mean(offroad_rates) if offroad_rates else -1, "", "", ""),
+            ("collision_rate", _safe_mean(collision_rates) if collision_rates else -1, "", "", ""),
+            ("at_fault_collision_rate", _safe_mean(at_fault_collision_rates) if at_fault_collision_rates else -1, "", "", ""),
+            ("offroad_rate", _safe_mean(offroad_rates) if offroad_rates else -1, "", "", ""),
         ]
         for key in ("score_comfort", "score_l_align", "score_l_center"):
             vals = [getattr(m, key) for m in metrics if getattr(m, key) >= 0]
             if vals:
-                stats.append((key, np.mean(vals), _safe_std(vals), np.min(vals), np.max(vals)))
+                stats.append((key, _safe_mean(vals), _safe_std(vals), np.min(vals), np.max(vals)))
         # Per-component reward stats (ego, sum-over-episode per map).
         component_names: List[str] = []
         for m in metrics:
@@ -194,7 +210,7 @@ class MetricsWriter:
             vals = [m.reward_components.get(name, 0.0) for m in metrics]
             stats.append((
                 f"r_{name}",
-                np.mean(vals), _safe_std(vals), np.min(vals), np.max(vals),
+                _safe_mean(vals), _safe_std(vals), np.min(vals), np.max(vals),
             ))
         # Raw behavior metrics (α-less). Union of keys in case some maps
         # don't have them populated (e.g. pre-feature envs).
@@ -207,7 +223,7 @@ class MetricsWriter:
             vals = [m.reward_components_raw.get(name, 0.0) for m in metrics]
             stats.append((
                 f"raw_{name}",
-                np.mean(vals), _safe_std(vals), np.min(vals), np.max(vals),
+                _safe_mean(vals), _safe_std(vals), np.min(vals), np.max(vals),
             ))
 
         with open(path, "w", newline="") as f:
@@ -251,52 +267,52 @@ class MetricsWriter:
         return {
             "num_maps": len(metrics),
             "reward": {
-                "mean": float(np.mean(rewards)),
+                "mean": _safe_mean(rewards),
                 "std": _safe_std(rewards),
                 "min": float(np.min(rewards)),
                 "max": float(np.max(rewards)),
             },
             "steps": {
-                "mean": float(np.mean(steps)),
+                "mean": _safe_mean(steps),
                 "total": int(np.sum(steps)),
             },
             "goal_distance": {
-                "mean": float(np.mean(goal_dists)),
+                "mean": _safe_mean(goal_dists),
                 "std": _safe_std(goal_dists),
                 "min": float(np.min(goal_dists)),
             },
             "goal_reached_count": goal_reached_count,
             "goal_reached_rate": goal_reached_count / len(metrics),
-            "collision_rate": float(np.mean(collision_rates)) if collision_rates else -1,
-            "at_fault_collision_rate": float(np.mean(at_fault_collision_rates)) if at_fault_collision_rates else -1,
-            "offroad_rate": float(np.mean(offroad_rates)) if offroad_rates else -1,
+            "collision_rate": _safe_mean(collision_rates) if collision_rates else -1,
+            "at_fault_collision_rate": _safe_mean(at_fault_collision_rates) if at_fault_collision_rates else -1,
+            "offroad_rate": _safe_mean(offroad_rates) if offroad_rates else -1,
             "episode_return": {
-                "mean": float(np.mean(episode_returns)) if episode_returns else -1,
+                "mean": _safe_mean(episode_returns) if episode_returns else -1,
                 "std": _safe_std(episode_returns) if episode_returns else -1,
             },
             "score": {
-                "mean": float(np.mean(scores)) if scores else -1,
+                "mean": _safe_mean(scores) if scores else -1,
                 "std": _safe_std(scores) if scores else -1,
             },
             "lane_alignment_rate": {
-                "mean": float(np.mean(lane_alignments)) if lane_alignments else -1,
+                "mean": _safe_mean(lane_alignments) if lane_alignments else -1,
             },
             "planning_time_ms": {
-                "mean": float(np.mean(planning_times)),
+                "mean": _safe_mean(planning_times),
                 "std": _safe_std(planning_times),
             },
             "map_time_s": {
-                "mean": float(np.mean(map_times)),
+                "mean": _safe_mean(map_times),
                 "std": _safe_std(map_times),
                 "min": float(np.min(map_times)),
                 "max": float(np.max(map_times)),
             },
             "aleatoric": {
-                "mean": float(np.mean(aleatoric_vals)) if aleatoric_vals else -1,
+                "mean": _safe_mean(aleatoric_vals) if aleatoric_vals else -1,
                 "std": _safe_std(aleatoric_vals) if aleatoric_vals else -1,
             },
             "epistemic": {
-                "mean": float(np.mean(epistemic_vals)) if epistemic_vals else -1,
+                "mean": _safe_mean(epistemic_vals) if epistemic_vals else -1,
                 "std": _safe_std(epistemic_vals) if epistemic_vals else -1,
             },
         }

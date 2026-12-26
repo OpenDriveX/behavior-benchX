@@ -227,6 +227,8 @@ def find_unmerged_peft_modules(module: nn.Module) -> list[str]:
     offenders: list[str] = []
     if hasattr(module, "peft_config") or hasattr(module, "merge_and_unload"):
         offenders.append(f"<root:{type(module).__name__}>")
+    if not hasattr(module, "named_modules"):
+        return offenders
     for name, sub in module.named_modules():
         if not name:
             continue

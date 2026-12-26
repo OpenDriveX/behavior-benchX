@@ -1469,10 +1469,9 @@ __global__ void wosac_disp_error_cuda_kernel(
         if (exact_t) {
             for (int64_t t = tid; t < T; t += blockDim.x) {
                 if (rv[t]) {
-                    const double dx = static_cast<double>(__fsub_rn(sx[t], rx[t]));
-                    const double dy = static_cast<double>(__fsub_rn(sy[t], ry[t]));
-                    const float h = static_cast<float>(sqrt(__dadd_rn(__dmul_rn(dx, dx), __dmul_rn(dy, dy))));
-                    s_buf[t] = static_cast<double>(h);
+                    const double dx = __dsub_rn(static_cast<double>(sx[t]), static_cast<double>(rx[t]));
+                    const double dy = __dsub_rn(static_cast<double>(sy[t]), static_cast<double>(ry[t]));
+                    s_buf[t] = ::hypot(dx, dy);
                 } else {
                     s_buf[t] = 0.0;
                 }
@@ -1493,10 +1492,9 @@ __global__ void wosac_disp_error_cuda_kernel(
             double local_sum = 0.0;
             for (int64_t t = tid; t < T; t += blockDim.x) {
                 if (rv[t]) {
-                    const double dx = static_cast<double>(__fsub_rn(sx[t], rx[t]));
-                    const double dy = static_cast<double>(__fsub_rn(sy[t], ry[t]));
-                    const float h = static_cast<float>(sqrt(__dadd_rn(__dmul_rn(dx, dx), __dmul_rn(dy, dy))));
-                    local_sum = __dadd_rn(local_sum, static_cast<double>(h));
+                    const double dx = __dsub_rn(static_cast<double>(sx[t]), static_cast<double>(rx[t]));
+                    const double dy = __dsub_rn(static_cast<double>(sy[t]), static_cast<double>(ry[t]));
+                    local_sum = __dadd_rn(local_sum, ::hypot(dx, dy));
                 }
             }
             s_buf[tid] = local_sum;

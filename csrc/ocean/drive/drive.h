@@ -753,6 +753,7 @@ struct Drive {
     int pdm_ego_only_idx;        // >=0 during vec_rollout_pdm: non-ego agents skip unread lane/reward work
     int obs_ego_only_idx;        // >=0 during eval with C-native traffic: compute_observations only updates ego row
     int routes_dirty;            // 1 when lazy IDM route build is pending for active MOVEMENT_IDM agents
+    int obs_stream_stores;       // 1 when multi-map vec obs buffer > L3 cache: use non-temporal streaming stores
     unsigned char entities_borrowed; // 1 when env->entities is borrowed from a worker arena (do not free in c_close)
 };
 
@@ -4030,6 +4031,11 @@ typedef struct __attribute__((aligned(64))) BbxPoolWorker {
     int wid;
 } BbxPoolWorker;
 
+typedef struct __attribute__((aligned(64))) BbxPoolSlice {
+    int cur;
+    int end;
+} BbxPoolSlice;
+
 typedef struct BbxThreadPool {
     pthread_mutex_t dispatch_mutex;
     pthread_mutex_t done_mutex;
@@ -4037,11 +4043,13 @@ typedef struct BbxThreadPool {
     int num_spawned;
     int shutdown;
     int n;
+    int active_nt;
     bbx_pfor_fn fn;
     bbx_pfor_tid_fn tid_fn;
     void *ctx;
     int next_idx;
     int remaining;
+    BbxPoolSlice slices[BBX_POOL_MAX_BG + 1];
     BbxPoolWorker workers[BBX_POOL_MAX_BG];
 } BbxThreadPool;
 
@@ -4052,6 +4060,7 @@ static BbxThreadPool g_bbx_pool = {
     .num_spawned = 0,
     .shutdown = 0,
     .n = 0,
+    .active_nt = 0,
     .fn = NULL,
     .tid_fn = NULL,
     .ctx = NULL,
@@ -4120,6 +4129,35 @@ static void _bbx_pool_init_once(void) {
     atexit(_bbx_pool_shutdown_atexit);
 }
 
+static inline void _bbx_pool_run_worker(int wid) {
+    int nt_eff = g_bbx_pool.active_nt;
+    bbx_pfor_fn fn = g_bbx_pool.fn;
+    bbx_pfor_tid_fn tid_fn = g_bbx_pool.tid_fn;
+    void *ctx = g_bbx_pool.ctx;
+
+    // Phase 1: process worker's own NUMA-affine contiguous slice [cur, end)
+    int own_end = g_bbx_pool.slices[wid].end;
+    for (;;) {
+        int i = __atomic_fetch_add(&g_bbx_pool.slices[wid].cur, 1, __ATOMIC_RELAXED);
+        if (i >= own_end) break;
+        if (fn) fn(i, ctx);
+        else tid_fn(i, wid, ctx);
+    }
+
+    // Phase 2: lock-free work-stealing from peers to balance uneven maps
+    for (int off = 1; off < nt_eff; off++) {
+        int v = wid + off;
+        if (v >= nt_eff) v -= nt_eff;
+        int vend = g_bbx_pool.slices[v].end;
+        while (__atomic_load_n(&g_bbx_pool.slices[v].cur, __ATOMIC_RELAXED) < vend) {
+            int i = __atomic_fetch_add(&g_bbx_pool.slices[v].cur, 1, __ATOMIC_RELAXED);
+            if (i >= vend) break;
+            if (fn) fn(i, ctx);
+            else tid_fn(i, wid, ctx);
+        }
+    }
+}
+
 static void *_bbx_pool_worker_main(void *arg) {
     BbxPoolWorker *w = (BbxPoolWorker *)arg;
     int wid = w->wid;
@@ -4152,19 +4190,7 @@ static void *_bbx_pool_worker_main(void *arg) {
         }
         seen_gen = gen;
 
-        int n = g_bbx_pool.n;
-        bbx_pfor_fn fn = g_bbx_pool.fn;
-        bbx_pfor_tid_fn tid_fn = g_bbx_pool.tid_fn;
-        void *ctx = g_bbx_pool.ctx;
-        for (;;) {
-            int i = __atomic_fetch_add(&g_bbx_pool.next_idx, 1, __ATOMIC_RELAXED);
-            if (i >= n) break;
-            if (fn) {
-                fn(i, ctx);
-            } else {
-                tid_fn(i, wid, ctx);
-            }
-        }
+        _bbx_pool_run_worker(wid);
         if (__atomic_sub_fetch(&g_bbx_pool.remaining, 1, __ATOMIC_ACQ_REL) == 0) {
             pthread_mutex_lock(&g_bbx_pool.done_mutex);
             pthread_cond_signal(&g_bbx_pool.done_cond);
@@ -4227,13 +4253,19 @@ static void _bbx_pool_dispatch(int n, int num_workers, bbx_pfor_fn fn, bbx_pfor_
         return;
     }
 
-    // Publish job descriptors before waking ONLY workers [0, active_bg).
+    // Publish job descriptors & NUMA-affine static slices before waking ONLY workers [0, active_bg).
     // Because every woken worker must decrement `remaining` before dispatch returns,
     // no thread can ever observe a stale or overwritten job descriptor.
+    int nt_eff = active_bg + 1;
     g_bbx_pool.n = n;
+    g_bbx_pool.active_nt = nt_eff;
     g_bbx_pool.fn = fn;
     g_bbx_pool.tid_fn = tid_fn;
     g_bbx_pool.ctx = ctx;
+    for (int t = 0; t < nt_eff; t++) {
+        g_bbx_pool.slices[t].cur = (int)(((int64_t)t * (int64_t)n) / (int64_t)nt_eff);
+        g_bbx_pool.slices[t].end = (int)(((int64_t)(t + 1) * (int64_t)n) / (int64_t)nt_eff);
+    }
     __atomic_store_n(&g_bbx_pool.next_idx, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_bbx_pool.remaining, active_bg, __ATOMIC_RELEASE);
 
@@ -4248,12 +4280,7 @@ static void _bbx_pool_dispatch(int n, int num_workers, bbx_pfor_fn fn, bbx_pfor_
     }
 
     // Main thread acts as worker_id = 0
-    for (;;) {
-        int i = __atomic_fetch_add(&g_bbx_pool.next_idx, 1, __ATOMIC_RELAXED);
-        if (i >= n) break;
-        if (fn) fn(i, ctx);
-        else tid_fn(i, 0, ctx);
-    }
+    _bbx_pool_run_worker(0);
 
     // Brief spin wait before condvar sleep for microsecond-scale completion
     if (__atomic_load_n(&g_bbx_pool.remaining, __ATOMIC_ACQUIRE) > 0) {
@@ -4314,6 +4341,7 @@ void init(Drive *env) {
     env->pdm_ego_only_idx = -1;
     env->obs_ego_only_idx = -1;
     env->routes_dirty = 0;
+    env->obs_stream_stores = 0;
 
     if (env->placeholder_agents == 0) {
         if (env->map_asset != NULL) {
@@ -4369,6 +4397,7 @@ static int init_clone_from_env(Drive *env, Drive *src) {
     env->pdm_ego_only_idx = -1;
     env->obs_ego_only_idx = -1;
     env->routes_dirty = 0;
+    env->obs_stream_stores = 0;
     MapAsset *asset = map_asset_retain(src->map_asset);
     attach_map_asset_to_env(env, asset);
     // Copy post-init entity header state (width/length shrink, init_goal, active_agent, etc.)
@@ -4899,6 +4928,234 @@ static inline const float *map_asset_get_cell_segs_soa(MapAsset *asset, int grid
 }
 
 #if BBX_HAVE_X86_SIMD
+BBX_DRIVE_TARGET_AVX512 static void bbx_drive_write_road_obs_avx512(
+    float *dst,
+    const float *soa,
+    int list_size,
+    float ex0,
+    float ey0,
+    float cos_heading,
+    float sin_heading,
+    float width_norm) {
+    const float *mx = soa;
+    const float *my = soa + list_size;
+    const float *ln = soa + 2 * list_size;
+    const float *dxn = soa + 3 * list_size;
+    const float *dyn = soa + 4 * list_size;
+    const float *tm4 = soa + 5 * list_size;
+
+    const __m512 vex = _mm512_set1_ps(ex0);
+    const __m512 vey = _mm512_set1_ps(ey0);
+    const __m512 vc = _mm512_set1_ps(cos_heading);
+    const __m512 vs = _mm512_set1_ps(sin_heading);
+    const __m512 v002 = _mm512_set1_ps(0.02f);
+    const __m512 vw = _mm512_set1_ps(width_norm);
+    const __m512i vsign_i = _mm512_set1_epi32((int)0x80000000u);
+    const __m512 vzero = _mm512_setzero_ps();
+
+    int k = 0;
+    for (; k + 16 <= list_size; k += 16, dst += 112) {
+        __m512 vrx = _mm512_sub_ps(_mm512_loadu_ps(mx + k), vex);
+        __m512 vry = _mm512_sub_ps(_mm512_loadu_ps(my + k), vey);
+        __m512 v0 = _mm512_mul_ps(_mm512_add_ps(_mm512_mul_ps(vrx, vc), _mm512_mul_ps(vry, vs)), v002);
+        __m512 vneg_rx = _mm512_castsi512_ps(_mm512_xor_epi32(_mm512_castps_si512(vrx), vsign_i));
+        __m512 v1 = _mm512_mul_ps(_mm512_add_ps(_mm512_mul_ps(vneg_rx, vs), _mm512_mul_ps(vry, vc)), v002);
+        __m512 v2 = _mm512_loadu_ps(ln + k);
+        __m512 vdx = _mm512_loadu_ps(dxn + k);
+        __m512 vdy = _mm512_loadu_ps(dyn + k);
+        __m512 v4 = _mm512_add_ps(_mm512_mul_ps(vdx, vc), _mm512_mul_ps(vdy, vs));
+        __m512 vneg_dx = _mm512_castsi512_ps(_mm512_xor_epi32(_mm512_castps_si512(vdx), vsign_i));
+        __m512 v5 = _mm512_add_ps(_mm512_mul_ps(vneg_dx, vs), _mm512_mul_ps(vdy, vc));
+        __m512 v6 = _mm512_loadu_ps(tm4 + k);
+
+        __m512 t0 = _mm512_unpacklo_ps(v0, v1);
+        __m512 t1 = _mm512_unpackhi_ps(v0, v1);
+        __m512 t2 = _mm512_unpacklo_ps(v2, vw);
+        __m512 t3 = _mm512_unpackhi_ps(v2, vw);
+        __m512 t4 = _mm512_unpacklo_ps(v4, v5);
+        __m512 t5 = _mm512_unpackhi_ps(v4, v5);
+        __m512 t6 = _mm512_unpacklo_ps(v6, vzero);
+        __m512 t7 = _mm512_unpackhi_ps(v6, vzero);
+
+        __m512 s0 = _mm512_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+        __m512 s1 = _mm512_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+        __m512 s2 = _mm512_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+        __m512 s3 = _mm512_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+        __m512 s4 = _mm512_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+        __m512 s5 = _mm512_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+        __m512 s6 = _mm512_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+        __m512 s7 = _mm512_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+        __m256 a0 = _mm512_castps512_ps256(s0), b0 = _mm512_castps512_ps256(s4);
+        __m256 a1 = _mm512_castps512_ps256(s1), b1 = _mm512_castps512_ps256(s5);
+        __m256 a2 = _mm512_castps512_ps256(s2), b2 = _mm512_castps512_ps256(s6);
+        __m256 a3 = _mm512_castps512_ps256(s3), b3 = _mm512_castps512_ps256(s7);
+
+        // Emit segments 0..7 in strictly ascending order so each 8-float store overwrites the previous trailing 0
+        _mm256_storeu_ps(dst + 0,  _mm256_permute2f128_ps(a0, b0, 0x20));
+        _mm256_storeu_ps(dst + 7,  _mm256_permute2f128_ps(a1, b1, 0x20));
+        _mm256_storeu_ps(dst + 14, _mm256_permute2f128_ps(a2, b2, 0x20));
+        _mm256_storeu_ps(dst + 21, _mm256_permute2f128_ps(a3, b3, 0x20));
+        _mm256_storeu_ps(dst + 28, _mm256_permute2f128_ps(a0, b0, 0x31));
+        _mm256_storeu_ps(dst + 35, _mm256_permute2f128_ps(a1, b1, 0x31));
+        _mm256_storeu_ps(dst + 42, _mm256_permute2f128_ps(a2, b2, 0x31));
+        _mm256_storeu_ps(dst + 49, _mm256_permute2f128_ps(a3, b3, 0x31));
+
+        __m256 c0 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s0), 1));
+        __m256 d0 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s4), 1));
+        __m256 c1 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s1), 1));
+        __m256 d1 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s5), 1));
+        __m256 c2 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s2), 1));
+        __m256 d2 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s6), 1));
+        __m256 c3 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s3), 1));
+        __m256 d3 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s7), 1));
+
+        _mm256_storeu_ps(dst + 56,  _mm256_permute2f128_ps(c0, d0, 0x20));
+        _mm256_storeu_ps(dst + 63,  _mm256_permute2f128_ps(c1, d1, 0x20));
+        _mm256_storeu_ps(dst + 70,  _mm256_permute2f128_ps(c2, d2, 0x20));
+        _mm256_storeu_ps(dst + 77,  _mm256_permute2f128_ps(c3, d3, 0x20));
+        _mm256_storeu_ps(dst + 84,  _mm256_permute2f128_ps(c0, d0, 0x31));
+        _mm256_storeu_ps(dst + 91,  _mm256_permute2f128_ps(c1, d1, 0x31));
+        _mm256_storeu_ps(dst + 98,  _mm256_permute2f128_ps(c2, d2, 0x31));
+        __m256 r15 = _mm256_permute2f128_ps(c3, d3, 0x31);
+        __m128 r15_lo = _mm256_castps256_ps128(r15);
+        __m128 r15_hi = _mm256_extractf128_ps(r15, 1);
+        _mm_storeu_ps(dst + 105, r15_lo);
+        _mm_storel_pi((__m64 *)(dst + 109), r15_hi);
+        dst[111] = _mm_cvtss_f32(_mm_movehl_ps(r15_hi, r15_hi));
+    }
+    if (k + 8 <= list_size) {
+        const __m256 vex2 = _mm256_set1_ps(ex0);
+        const __m256 vey2 = _mm256_set1_ps(ey0);
+        const __m256 vc2 = _mm256_set1_ps(cos_heading);
+        const __m256 vs2 = _mm256_set1_ps(sin_heading);
+        const __m256 v002_2 = _mm256_set1_ps(0.02f);
+        const __m256 vw2 = _mm256_set1_ps(width_norm);
+        const __m256 vsign2 = _mm256_set1_ps(-0.0f);
+        const __m256 vzero2 = _mm256_setzero_ps();
+        __m256 vrx = _mm256_sub_ps(_mm256_loadu_ps(mx + k), vex2);
+        __m256 vry = _mm256_sub_ps(_mm256_loadu_ps(my + k), vey2);
+        __m256 v0 = _mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(vrx, vc2), _mm256_mul_ps(vry, vs2)), v002_2);
+        __m256 vneg_rx = _mm256_xor_ps(vrx, vsign2);
+        __m256 v1 = _mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(vneg_rx, vs2), _mm256_mul_ps(vry, vc2)), v002_2);
+        __m256 v2 = _mm256_loadu_ps(ln + k);
+        __m256 vdx = _mm256_loadu_ps(dxn + k);
+        __m256 vdy = _mm256_loadu_ps(dyn + k);
+        __m256 v4 = _mm256_add_ps(_mm256_mul_ps(vdx, vc2), _mm256_mul_ps(vdy, vs2));
+        __m256 vneg_dx = _mm256_xor_ps(vdx, vsign2);
+        __m256 v5 = _mm256_add_ps(_mm256_mul_ps(vneg_dx, vs2), _mm256_mul_ps(vdy, vc2));
+        __m256 v6 = _mm256_loadu_ps(tm4 + k);
+        __m256 t0 = _mm256_unpacklo_ps(v0, v1), t1 = _mm256_unpackhi_ps(v0, v1);
+        __m256 t2 = _mm256_unpacklo_ps(v2, vw2), t3 = _mm256_unpackhi_ps(v2, vw2);
+        __m256 t4 = _mm256_unpacklo_ps(v4, v5), t5 = _mm256_unpackhi_ps(v4, v5);
+        __m256 t6 = _mm256_unpacklo_ps(v6, vzero2), t7 = _mm256_unpackhi_ps(v6, vzero2);
+        __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+        __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+        __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+        __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+        __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+        __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+        __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+        __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+        _mm256_storeu_ps(dst + 0,  _mm256_permute2f128_ps(s0, s4, 0x20));
+        _mm256_storeu_ps(dst + 7,  _mm256_permute2f128_ps(s1, s5, 0x20));
+        _mm256_storeu_ps(dst + 14, _mm256_permute2f128_ps(s2, s6, 0x20));
+        _mm256_storeu_ps(dst + 21, _mm256_permute2f128_ps(s3, s7, 0x20));
+        _mm256_storeu_ps(dst + 28, _mm256_permute2f128_ps(s0, s4, 0x31));
+        _mm256_storeu_ps(dst + 35, _mm256_permute2f128_ps(s1, s5, 0x31));
+        _mm256_storeu_ps(dst + 42, _mm256_permute2f128_ps(s2, s6, 0x31));
+        __m256 r7 = _mm256_permute2f128_ps(s3, s7, 0x31);
+        __m128 r7_lo = _mm256_castps256_ps128(r7);
+        __m128 r7_hi = _mm256_extractf128_ps(r7, 1);
+        _mm_storeu_ps(dst + 49, r7_lo);
+        _mm_storel_pi((__m64 *)(dst + 53), r7_hi);
+        dst[55] = _mm_cvtss_f32(_mm_movehl_ps(r7_hi, r7_hi));
+        k += 8;
+        dst += 56;
+    }
+    for (; k < list_size; k++, dst += 7) {
+        float rel_x = mx[k] - ex0;
+        float rel_y = my[k] - ey0;
+        dst[0] = (rel_x * cos_heading + rel_y * sin_heading) * 0.02f;
+        dst[1] = (-rel_x * sin_heading + rel_y * cos_heading) * 0.02f;
+        dst[2] = ln[k];
+        dst[3] = width_norm;
+        dst[4] = dxn[k] * cos_heading + dyn[k] * sin_heading;
+        dst[5] = -dxn[k] * sin_heading + dyn[k] * cos_heading;
+        dst[6] = tm4[k];
+    }
+}
+
+BBX_DRIVE_TARGET_AVX512 static void bbx_drive_stream_obs_row_avx512(
+    float *dst,
+    float *src,
+    int n,
+    int zero_from) {
+    if (zero_from > n) zero_from = n;
+    uintptr_t addr = (uintptr_t)dst;
+    if ((addr & 3u) != 0u) {
+        if (zero_from > 0) memcpy(dst, src, (size_t)zero_from * sizeof(float));
+        if (zero_from < n) memset(dst + zero_from, 0, (size_t)(n - zero_from) * sizeof(float));
+        return;
+    }
+    if (zero_from < n) {
+        int z_end = zero_from + 16;
+        if (z_end > n) z_end = n;
+        for (int z = zero_from; z < z_end; z++) src[z] = 0.0f;
+    }
+    int head = (int)(((64u - (addr & 63u)) & 63u) >> 2);
+    if (head > n) head = n;
+    for (int i = 0; i < head; i++) {
+        dst[i] = (i < zero_from) ? src[i] : 0.0f;
+    }
+    int i = head;
+    for (; i < zero_from && i + 16 <= n; i += 16) {
+        _mm512_stream_ps(dst + i, _mm512_loadu_ps(src + i));
+    }
+    const __m512 vzero = _mm512_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        _mm512_stream_ps(dst + i, vzero);
+    }
+    for (; i < n; i++) {
+        dst[i] = (i < zero_from) ? src[i] : 0.0f;
+    }
+}
+
+BBX_DRIVE_TARGET_AVX2 static void bbx_drive_stream_obs_row_avx2(
+    float *dst,
+    float *src,
+    int n,
+    int zero_from) {
+    if (zero_from > n) zero_from = n;
+    uintptr_t addr = (uintptr_t)dst;
+    if ((addr & 3u) != 0u) {
+        if (zero_from > 0) memcpy(dst, src, (size_t)zero_from * sizeof(float));
+        if (zero_from < n) memset(dst + zero_from, 0, (size_t)(n - zero_from) * sizeof(float));
+        return;
+    }
+    if (zero_from < n) {
+        int z_end = zero_from + 8;
+        if (z_end > n) z_end = n;
+        for (int z = zero_from; z < z_end; z++) src[z] = 0.0f;
+    }
+    int head = (int)(((32u - (addr & 31u)) & 31u) >> 2);
+    if (head > n) head = n;
+    for (int i = 0; i < head; i++) {
+        dst[i] = (i < zero_from) ? src[i] : 0.0f;
+    }
+    int i = head;
+    for (; i < zero_from && i + 8 <= n; i += 8) {
+        _mm256_stream_ps(dst + i, _mm256_loadu_ps(src + i));
+    }
+    const __m256 vzero = _mm256_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        _mm256_stream_ps(dst + i, vzero);
+    }
+    for (; i < n; i++) {
+        dst[i] = (i < zero_from) ? src[i] : 0.0f;
+    }
+}
+
 BBX_DRIVE_TARGET_AVX2 static void bbx_drive_write_road_obs_avx2(
     float *dst,
     const float *soa,
@@ -5012,16 +5269,65 @@ BBX_DRIVE_TARGET_AVX2 static int bbx_drive_collect_partners_avx2(
         __m256 vdy = _mm256_sub_ps(_mm256_loadu_ps(actor_y + a), vey);
         __m256 vd2 = _mm256_add_ps(_mm256_mul_ps(vdx, vdx), _mm256_mul_ps(vdy, vdy));
         uint32_t m = (uint32_t)_mm256_movemask_ps(_mm256_cmp_ps(vd2, vlim, _CMP_LE_OQ));
-        while (m) {
-            int bit = __builtin_ctz(m);
-            m &= m - 1u;
-            int slot = a + bit;
-            if (actor_indices[slot] == ego_ent_idx) continue;
-            float dx = actor_x[slot] - ex0;
-            float dy = actor_y[slot] - ey0;
-            out_slots[num_candidates] = slot;
-            out_dists[num_candidates] = dx * dx + dy * dy;
-            num_candidates++;
+        if (m) {
+            float d2_buf[8];
+            _mm256_storeu_ps(d2_buf, vd2);
+            while (m) {
+                int bit = __builtin_ctz(m);
+                m &= m - 1u;
+                int slot = a + bit;
+                if (actor_indices[slot] == ego_ent_idx) continue;
+                out_slots[num_candidates] = slot;
+                out_dists[num_candidates] = d2_buf[bit];
+                num_candidates++;
+            }
+        }
+    }
+    for (; a < valid_actor_count; a++) {
+        if (actor_indices[a] == ego_ent_idx) continue;
+        float dx = actor_x[a] - ex0;
+        float dy = actor_y[a] - ey0;
+        float dist_sq = dx * dx + dy * dy;
+        if (!(dist_sq <= 2500.0f)) continue;
+        out_slots[num_candidates] = a;
+        out_dists[num_candidates] = dist_sq;
+        num_candidates++;
+    }
+    return num_candidates;
+}
+
+BBX_DRIVE_TARGET_AVX512 static int bbx_drive_collect_partners_avx512(
+    const float *actor_x,
+    const float *actor_y,
+    const int *actor_indices,
+    int valid_actor_count,
+    int ego_ent_idx,
+    float ex0,
+    float ey0,
+    int *out_slots,
+    float *out_dists) {
+    const __m512 vex = _mm512_set1_ps(ex0);
+    const __m512 vey = _mm512_set1_ps(ey0);
+    const __m512 vlim = _mm512_set1_ps(2500.0f);
+    int num_candidates = 0;
+    int a = 0;
+    for (; a + 16 <= valid_actor_count; a += 16) {
+        __m512 vdx = _mm512_sub_ps(_mm512_loadu_ps(actor_x + a), vex);
+        __m512 vdy = _mm512_sub_ps(_mm512_loadu_ps(actor_y + a), vey);
+        __m512 vd2 = _mm512_add_ps(_mm512_mul_ps(vdx, vdx), _mm512_mul_ps(vdy, vdy));
+        uint32_t m = (uint32_t)_mm512_cmp_ps_mask(vd2, vlim, _CMP_LE_OQ);
+        if (m) {
+            float d2_buf[16];
+            _mm512_storeu_ps(d2_buf, vd2);
+            while (m) {
+                int bit = __builtin_ctz(m);
+                m &= m - 1u;
+                int slot = a + bit;
+                if (actor_indices[slot] == ego_ent_idx) continue;
+                out_slots[num_candidates] = slot;
+                out_dists[num_candidates] = d2_buf[bit];
+                num_candidates++;
+            }
         }
     }
     for (; a < valid_actor_count; a++) {
@@ -5049,7 +5355,9 @@ void compute_observations(Drive *env) {
     const float width_norm = 0.1f / MAX_ROAD_SCALE;
     MapAsset *asset = env->map_asset;
     const int num_cells = env->grid_map->grid_cols * env->grid_map->grid_rows;
+    const int use_avx512 = bbx_drive_has_avx512();
     const int use_avx2 = bbx_drive_has_avx2();
+    (void)use_avx512;
     (void)use_avx2;
 
     // Pack valid actor state once in O(num_actors) into L1-resident contiguous arrays
@@ -5120,14 +5428,38 @@ void compute_observations(Drive *env) {
         i_end = target_i + 1;
     }
 
+#if BBX_HAVE_X86_SIMD
+    const int use_stream = (env->obs_stream_stores && max_obs <= 1216 && (use_avx512 || use_avx2));
+    float row_buf[1216] __attribute__((aligned(64)));
+    int did_stream = 0;
+#else
+    const int use_stream = 0;
+#endif
+
     for (int i = i_start; i < i_end; i++) {
-        float *obs = &observations[i][0];
+        float *obs_dst = &observations[i][0];
         int ego_ent_idx = env->active_agent_indices[i];
         Entity *ego_entity = &env->entities[ego_ent_idx];
         if (ego_entity->type > 3) {
-            memset(&observations[i][0], 0, (size_t)(i_end - i) * max_obs * sizeof(float));
+#if BBX_HAVE_X86_SIMD
+            if (use_stream) {
+                for (int r = i; r < i_end; r++) {
+                    if (use_avx512) bbx_drive_stream_obs_row_avx512(&observations[r][0], row_buf, max_obs, 0);
+                    else bbx_drive_stream_obs_row_avx2(&observations[r][0], row_buf, max_obs, 0);
+                }
+                did_stream = 1;
+            } else
+#endif
+            {
+                memset(&observations[i][0], 0, (size_t)(i_end - i) * max_obs * sizeof(float));
+            }
             break;
         }
+#if BBX_HAVE_X86_SIMD
+        float *obs = use_stream ? row_buf : obs_dst;
+#else
+        float *obs = obs_dst;
+#endif
 
         float cos_heading = ego_entity->heading_x;
         float sin_heading = ego_entity->heading_y;
@@ -5168,7 +5500,7 @@ void compute_observations(Drive *env) {
             obs[6] = (ego_entity->respawn_timestep != -1) ? 1 : 0;
         }
 
-        // Collect candidate partners with distances, then sort by distance
+        // Collect candidate partners with distances, then sort top max_obs_partners by distance
         int obs_idx = ego_dim;
         int num_candidates = 0;
         int cand_slot[MAX_AGENTS];
@@ -5178,7 +5510,11 @@ void compute_observations(Drive *env) {
             !(ex0 < actor_min_x - 50.01f || ex0 > actor_max_x + 50.01f ||
               ey0 < actor_min_y - 50.01f || ey0 > actor_max_y + 50.01f)) {
 #if BBX_HAVE_X86_SIMD
-            if (use_avx2 && valid_actor_count >= 8) {
+            if (use_avx512 && valid_actor_count >= 16) {
+                num_candidates = bbx_drive_collect_partners_avx512(
+                    actor_x, actor_y, actor_indices, valid_actor_count,
+                    ego_ent_idx, ex0, ey0, cand_slot, cand_dist);
+            } else if (use_avx2 && valid_actor_count >= 8) {
                 num_candidates = bbx_drive_collect_partners_avx2(
                     actor_x, actor_y, actor_indices, valid_actor_count,
                     ego_ent_idx, ex0, ey0, cand_slot, cand_dist);
@@ -5198,23 +5534,35 @@ void compute_observations(Drive *env) {
             }
         }
 
-        // Simple insertion sort by distance (small N, stable on exact ties)
-        for (int a = 1; a < num_candidates; a++) {
+        // Stable top-K insertion sort by distance (exact tie order preserved)
+        const int max_p = env->max_obs_partners;
+        int limit = 0;
+        for (int a = 0; a < num_candidates; a++) {
             int tmp_slot = cand_slot[a];
             float tmp_dist = cand_dist[a];
-            int b = a - 1;
-            while (b >= 0 && cand_dist[b] > tmp_dist) {
-                cand_slot[b + 1] = cand_slot[b];
-                cand_dist[b + 1] = cand_dist[b];
-                b--;
+            if (limit < max_p) {
+                int b = limit - 1;
+                while (b >= 0 && cand_dist[b] > tmp_dist) {
+                    cand_slot[b + 1] = cand_slot[b];
+                    cand_dist[b + 1] = cand_dist[b];
+                    b--;
+                }
+                cand_slot[b + 1] = tmp_slot;
+                cand_dist[b + 1] = tmp_dist;
+                limit++;
+            } else if (max_p > 0 && tmp_dist < cand_dist[max_p - 1]) {
+                int b = max_p - 2;
+                while (b >= 0 && cand_dist[b] > tmp_dist) {
+                    cand_slot[b + 1] = cand_slot[b];
+                    cand_dist[b + 1] = cand_dist[b];
+                    b--;
+                }
+                cand_slot[b + 1] = tmp_slot;
+                cand_dist[b + 1] = tmp_dist;
             }
-            cand_slot[b + 1] = tmp_slot;
-            cand_dist[b + 1] = tmp_dist;
         }
 
         // Write the closest max_obs_partners into observation
-        int cars_seen = 0;
-        int limit = (num_candidates < env->max_obs_partners) ? num_candidates : env->max_obs_partners;
         for (int c = 0; c < limit; c++) {
             int slot = cand_slot[c];
             float dx = actor_x[slot] - ex0;
@@ -5231,23 +5579,42 @@ void compute_observations(Drive *env) {
             obs[obs_idx + 5] = ohy * cos_heading - ohx * sin_heading;
             obs[obs_idx + 6] = actor_speed_norm[slot];
             obs[obs_idx + 7] = actor_type_f[slot];
-            cars_seen++;
             obs_idx += PARTNER_FEATURES;
         }
-        int remaining_partner_obs = (env->max_obs_partners - cars_seen) * PARTNER_FEATURES;
+        int partner_filled_end = obs_idx;
+        int remaining_partner_obs = (max_p - limit) * PARTNER_FEATURES;
+        // Map observations
+        int grid_idx = getGridIndex(env, ex0, ey0);
+        int list_size = 0;
+        const float *soa = NULL;
+        if (asset != NULL && grid_idx >= 0 && grid_idx < num_cells) {
+            soa = map_asset_get_cell_segs_soa(asset, grid_idx, &list_size);
+        }
+
+        const int has_trailing_fields = (env->reward_conditioning || env->include_global_state);
+        if (use_stream && !has_trailing_fields && asset != NULL && list_size == 0) {
+            // Fast path: no roads and no trailing fields -> stream directly from row_buf[0..partner_filled_end) + vzero
+#if BBX_HAVE_X86_SIMD
+            if (use_avx512) bbx_drive_stream_obs_row_avx512(obs_dst, row_buf, max_obs, partner_filled_end);
+            else bbx_drive_stream_obs_row_avx2(obs_dst, row_buf, max_obs, partner_filled_end);
+            did_stream = 1;
+#endif
+            continue;
+        }
+
         if (remaining_partner_obs > 0) {
             memset(&obs[obs_idx], 0, (size_t)remaining_partner_obs * sizeof(float));
         }
         obs_idx += remaining_partner_obs;
-        // map observations
-        int grid_idx = getGridIndex(env, ex0, ey0);
-        int list_size = 0;
 
         if (asset != NULL && grid_idx >= 0 && grid_idx < num_cells) {
-            const float *soa = map_asset_get_cell_segs_soa(asset, grid_idx, &list_size);
             if (list_size > 0) {
 #if BBX_HAVE_X86_SIMD
-                if (use_avx2 && list_size >= 8) {
+                if (use_avx512 && list_size >= 16) {
+                    bbx_drive_write_road_obs_avx512(
+                        &obs[obs_idx], soa, list_size, ex0, ey0, cos_heading, sin_heading, width_norm);
+                    obs_idx += list_size * 7;
+                } else if (use_avx2 && list_size >= 8) {
                     bbx_drive_write_road_obs_avx2(
                         &obs[obs_idx], soa, list_size, ex0, ey0, cos_heading, sin_heading, width_norm);
                     obs_idx += list_size * 7;
@@ -5311,6 +5678,15 @@ void compute_observations(Drive *env) {
                 obs_idx += 7;
             }
         }
+        int road_filled_end = obs_idx;
+        if (use_stream && !has_trailing_fields) {
+#if BBX_HAVE_X86_SIMD
+            if (use_avx512) bbx_drive_stream_obs_row_avx512(obs_dst, row_buf, max_obs, road_filled_end);
+            else bbx_drive_stream_obs_row_avx2(obs_dst, row_buf, max_obs, road_filled_end);
+            did_stream = 1;
+#endif
+            continue;
+        }
         int remaining_obs = (MAX_ROAD_SEGMENT_OBSERVATIONS - list_size) * 7;
         if (remaining_obs > 0) {
             memset(&obs[obs_idx], 0, (size_t)remaining_obs * sizeof(float));
@@ -5341,7 +5717,19 @@ void compute_observations(Drive *env) {
             obs[obs_idx + 5] = ego_entity->vy;
             obs[obs_idx + 6] = (float)env->map_id;
         }
+#if BBX_HAVE_X86_SIMD
+        if (use_stream) {
+            if (use_avx512) bbx_drive_stream_obs_row_avx512(obs_dst, row_buf, max_obs, max_obs);
+            else bbx_drive_stream_obs_row_avx2(obs_dst, row_buf, max_obs, max_obs);
+            did_stream = 1;
+        }
+#endif
     }
+#if BBX_HAVE_X86_SIMD
+    if (did_stream) {
+        _mm_sfence();
+    }
+#endif
 }
 
 void sample_new_goal(Drive *env, int agent_idx) {
@@ -6077,15 +6465,31 @@ void c_reset(Drive *env) {
     }
     int can_skip_reset_metrics = (
         env->skip_metrics &&
-        env->collision_behavior == 0 &&
-        env->offroad_behavior == 0 &&
-        !env->reward_conditioning
+        !env->reward_conditioning &&
+        ((env->collision_behavior == 0 && env->offroad_behavior == 0) ||
+         (env->skip_metrics == 2 &&
+          (env->collision_behavior == 0 || env->collision_behavior == STOP_AGENT || env->collision_behavior == REMOVE_AGENT) &&
+          (env->offroad_behavior == 0 || env->offroad_behavior == STOP_AGENT || env->offroad_behavior == REMOVE_AGENT)))
     );
-    if (!can_skip_reset_metrics || !env->skip_observations) {
+    int reset_need_offr = (
+        !env->skip_observations ||
+        env->offroad_behavior == STOP_AGENT ||
+        env->offroad_behavior == REMOVE_AGENT
+    );
+    // In compute_agent_metrics_ex, VEHICLE_COLLISION always overwrites OFFROAD.
+    // Whenever offroad is evaluated, vehicle collision must also be checked first so
+    // simultaneous vehicle+road_edge contact is never misclassified as OFFROAD.
+    int reset_need_coll = (
+        !env->skip_observations ||
+        env->collision_behavior == STOP_AGENT ||
+        env->collision_behavior == REMOVE_AGENT ||
+        reset_need_offr
+    );
+    if (!can_skip_reset_metrics || reset_need_coll || reset_need_offr) {
         // Pack collision actors once for reset metrics (same exact order as c_step)
         PackedCollSoA reset_coll_soa;
         reset_coll_soa.count = 0;
-        {
+        if (!can_skip_reset_metrics || reset_need_coll) {
             int n_act = env->num_actors;
             int act_cnt = env->active_agent_count;
             const int *act_idx = env->active_agent_indices;
@@ -6117,21 +6521,28 @@ void c_reset(Drive *env) {
             }
         }
         if (can_skip_reset_metrics) {
-            // WOSAC obs=ON fast path: compute exact collision_state for obs[5] while
-            // skipping unread 25-cell lane distance/alignment searches.
-            map_asset_ensure_grid(env);
+            // WOSAC physics-only fast path: compute exact collision_state / stopped / removed
+            // while skipping unread 25-cell lane distance/alignment searches.
+            if (reset_need_offr) map_asset_ensure_grid(env);
             for (int x = 0; x < env->active_agent_count; x++) {
                 int agent_idx = env->active_agent_indices[x];
                 Entity *cur = &env->entities[agent_idx];
                 cur->collision_state = 0;
                 if (cur->x == INVALID_POSITION) continue;
                 int collided = 0;
-                if (collision_check_soa(&reset_coll_soa, env, agent_idx) != -1) {
+                if (reset_need_coll && collision_check_soa(&reset_coll_soa, env, agent_idx) != -1) {
                     collided = VEHICLE_COLLISION;
-                } else if (check_offroad_only_fast(env, agent_idx)) {
+                } else if (reset_need_offr && check_offroad_only_fast(env, agent_idx)) {
                     collided = OFFROAD;
                 }
                 cur->collision_state = collided;
+                if (collided == VEHICLE_COLLISION) {
+                    if (env->collision_behavior == STOP_AGENT && !cur->stopped) cur->stopped = 1;
+                    else if (env->collision_behavior == REMOVE_AGENT && !cur->removed) cur->removed = 1;
+                } else if (collided == OFFROAD) {
+                    if (env->offroad_behavior == STOP_AGENT && !cur->stopped) cur->stopped = 1;
+                    else if (env->offroad_behavior == REMOVE_AGENT && !cur->removed) cur->removed = 1;
+                }
             }
         } else {
             for (int x = 0; x < env->active_agent_count; x++) {
@@ -7934,10 +8345,27 @@ void c_step(Drive *env) {
     if (env->jerk_rewards) memset(env->jerk_rewards, 0, env->active_agent_count * sizeof(float));
     if (env->lane_distances) memset(env->lane_distances, 0, env->active_agent_count * sizeof(float));
     if (env->lane_alignments) memset(env->lane_alignments, 0, env->active_agent_count * sizeof(float));
-    if (env->reward_components) memset(env->reward_components, 0,
-        env->active_agent_count * REWARD_COMPONENT_COUNT * sizeof(float));
-    if (env->reward_components_raw) memset(env->reward_components_raw, 0,
-        env->active_agent_count * REWARD_COMPONENT_COUNT * sizeof(float));
+    const int fast_skip_metrics = (
+        env->skip_metrics &&
+        !env->reward_conditioning &&
+        (((env->collision_behavior == 0 && env->offroad_behavior == 0) &&
+          (env->skip_observations ||
+           (env->skip_metrics == 2 &&
+            (env->goal_behavior == GOAL_REMOVE ||
+             env->goal_behavior == GOAL_STOP ||
+             env->goal_behavior == GOAL_CONTINUE)))) ||
+         (env->skip_metrics == 2 &&
+          (env->collision_behavior == 0 || env->collision_behavior == STOP_AGENT || env->collision_behavior == REMOVE_AGENT) &&
+          (env->offroad_behavior == 0 || env->offroad_behavior == STOP_AGENT || env->offroad_behavior == REMOVE_AGENT) &&
+          (env->goal_behavior == GOAL_REMOVE ||
+           env->goal_behavior == GOAL_STOP ||
+           env->goal_behavior == GOAL_CONTINUE))));
+    if (!fast_skip_metrics) {
+        if (env->reward_components) memset(env->reward_components, 0,
+            env->active_agent_count * REWARD_COMPONENT_COUNT * sizeof(float));
+        if (env->reward_components_raw) memset(env->reward_components_raw, 0,
+            env->active_agent_count * REWARD_COMPONENT_COUNT * sizeof(float));
+    }
     env->timestep++;
 
     int originals_remaining = 0;
@@ -8089,8 +8517,9 @@ void c_step(Drive *env) {
             idm_soa.vy[slot] = o->vy;
         }
 
-        // Compute acceleration and jerk for classic dynamics (needed for comfort reward)
-        if (env->dynamics_model == CLASSIC) {
+        // Compute acceleration and jerk for classic dynamics (needed for comfort reward / jerk obs)
+        if (env->dynamics_model == CLASSIC &&
+            (!fast_skip_metrics || env->emit_jerk_ego_obs || env->reward_jerk_legacy != 0.0f)) {
             float delta_vx = env->entities[agent_idx].vx - prev_vx;
             float delta_vy = env->entities[agent_idx].vy - prev_vy;
 
@@ -8119,19 +8548,24 @@ void c_step(Drive *env) {
         }
     }
 
-    if (env->skip_metrics &&
-        env->collision_behavior == 0 &&
-        env->offroad_behavior == 0 &&
-        !env->reward_conditioning &&
-        (env->skip_observations ||
-         (env->skip_metrics == 2 &&
-          (env->goal_behavior == GOAL_REMOVE ||
-           env->goal_behavior == GOAL_STOP ||
-           env->goal_behavior == GOAL_CONTINUE)))) {
-        const int need_obs_collision = !env->skip_observations;
+    if (fast_skip_metrics) {
+        const int need_offr = (
+            !env->skip_observations ||
+            env->offroad_behavior == STOP_AGENT ||
+            env->offroad_behavior == REMOVE_AGENT
+        );
+        // In compute_agent_metrics_ex, VEHICLE_COLLISION always overwrites OFFROAD.
+        // Whenever offroad is evaluated, vehicle collision must also be checked first so
+        // simultaneous vehicle+road_edge contact is never misclassified as OFFROAD.
+        const int need_coll = (
+            !env->skip_observations ||
+            env->collision_behavior == STOP_AGENT ||
+            env->collision_behavior == REMOVE_AGENT ||
+            need_offr
+        );
         PackedCollSoA fast_coll_soa;
         fast_coll_soa.count = 0;
-        if (need_obs_collision) {
+        if (need_coll) {
             int n_act = env->num_actors;
             int act_cnt = env->active_agent_count;
             const int *act_idx = env->active_agent_indices;
@@ -8161,6 +8595,8 @@ void c_step(Drive *env) {
                 fast_coll_soa.y[cnt + p] = NAN;
                 fast_coll_soa.r[cnt + p] = 0.0f;
             }
+        }
+        if (need_offr) {
             map_asset_ensure_grid(env);
         }
         if (env->skip_metrics == 2 &&
@@ -8177,14 +8613,21 @@ void c_step(Drive *env) {
                     env->terminals[i] = 1;
                     continue;
                 }
-                if (need_obs_collision && cur->x != INVALID_POSITION) {
+                if ((need_coll || need_offr) && cur->x != INVALID_POSITION) {
                     int collided = 0;
-                    if (collision_check_soa(&fast_coll_soa, env, agent_idx) != -1) {
+                    if (need_coll && collision_check_soa(&fast_coll_soa, env, agent_idx) != -1) {
                         collided = VEHICLE_COLLISION;
-                    } else if (check_offroad_only_fast(env, agent_idx)) {
+                    } else if (need_offr && check_offroad_only_fast(env, agent_idx)) {
                         collided = OFFROAD;
                     }
                     cur->collision_state = collided;
+                    if (collided == VEHICLE_COLLISION) {
+                        if (env->collision_behavior == STOP_AGENT && !cur->stopped) cur->stopped = 1;
+                        else if (env->collision_behavior == REMOVE_AGENT && !cur->removed) cur->removed = 1;
+                    } else if (collided == OFFROAD) {
+                        if (env->offroad_behavior == STOP_AGENT && !cur->stopped) cur->stopped = 1;
+                        else if (env->offroad_behavior == REMOVE_AGENT && !cur->removed) cur->removed = 1;
+                    }
                 }
                 if (!cur->current_goal_reached) {
                     float dist_g = relative_distance_2d(cur->x, cur->y, cur->goal_position_x, cur->goal_position_y);
@@ -8192,13 +8635,19 @@ void c_step(Drive *env) {
                         float spd = sqrtf(cur->vx * cur->vx + cur->vy * cur->vy);
                         if (spd <= eff_gs) {
                             if (env->goal_behavior == GOAL_REMOVE) {
-                                cur->removed = 1;
+                                if (cur->removed != 1) {
+                                    cur->removed = 1;
+                                    cur->goals_reached_this_episode += 1.0f;
+                                }
                             } else if (env->goal_behavior == GOAL_STOP) {
-                                cur->stopped = 1;
+                                if (cur->stopped != 1) {
+                                    cur->stopped = 1;
+                                    cur->goals_reached_this_episode += 1.0f;
+                                }
                             } else {
                                 cur->current_goal_reached = 1;
+                                cur->goals_reached_this_episode += 1.0f;
                             }
-                            cur->goals_reached_this_episode += 1.0f;
                             cur->metrics_array[REACHED_GOAL_IDX] = 1.0f;
                         }
                     }

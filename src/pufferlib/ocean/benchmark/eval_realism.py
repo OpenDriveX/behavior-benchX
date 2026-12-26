@@ -530,14 +530,29 @@ def _record_state_step(env, state_bufs, map_sim, rollout_idx: int, step_idx: int
 
 
 def _wosac_skip_metrics_safe(env) -> bool:
-    """Return True when skip_metrics=2 (skip metrics, keep GOAL_REMOVE) is bit-exact for WOSAC."""
+    """Return True when skip_metrics=2 (physics-only fast path, no reward/lane math) is bit-exact for WOSAC."""
     return (
         hasattr(env, "c_envs")
-        and getattr(env, "collision_behavior", 1) == 0
-        and getattr(env, "offroad_behavior", 1) == 0
-        and getattr(env, "goal_behavior", 0) in (2, 3)
+        and getattr(env, "collision_behavior", 1) in (0, 1, 2)
+        and getattr(env, "offroad_behavior", 1) in (0, 1, 2)
+        and getattr(env, "goal_behavior", 0) in (2, 3, 4)
         and not getattr(env, "reward_conditioning", 0)
     )
+
+
+def _alloc_and_fill_sim_id(id_1d: np.ndarray, num_rollouts: int, sim_steps: int, num_workers: int = 1) -> np.ndarray:
+    """Allocate a writeable C-contiguous int32 (N, R, T) id array filled in parallel C."""
+    from pufferlib.ocean.drive import binding
+
+    src = np.ascontiguousarray(id_1d, dtype=np.int32).reshape(-1)
+    n = int(src.shape[0])
+    out = np.empty((n, int(num_rollouts), int(sim_steps)), dtype=np.int32)
+    if n > 0 and num_rollouts > 0 and sim_steps > 0:
+        if hasattr(binding, "vec_wosac_fill_id"):
+            binding.vec_wosac_fill_id(src, out, max(1, int(num_workers)))
+        else:
+            out[:] = src[:, np.newaxis, np.newaxis]
+    return out
 
 
 _CONDITIONED_PLANNERS = (
@@ -641,6 +656,29 @@ def _run_ppo_family_rollouts(
     accel_norm = accel_vals / np.max(np.abs(accel_vals))
     ppo_temperature = float(type_cfg.get("temperature", 1.0))
 
+    from pufferlib.ocean.drive import binding as _drive_binding
+    from pufferlib.ocean.drive.drive import Drive as _DriveCls
+
+    env_rf = int(getattr(env, "resample_frequency", 0) or 0)
+    use_staged = (
+        hasattr(env, "c_envs")
+        and env.c_envs is not None
+        and hasattr(_drive_binding, "vec_wosac_record_and_step")
+        and hasattr(_drive_binding, "vec_wosac_commit_rollout")
+        and map_sim["x"].flags.c_contiguous
+        and map_sim["x"].shape[0] == getattr(env, "num_agents", total_agents)
+        and type(env).step is _DriveCls.step
+        and not getattr(env, "placeholder_agents", False)
+        and (env_rf <= 0 or env_rf >= sim_steps)
+    )
+    if use_staged:
+        stage_x = np.empty((sim_steps, total_agents), dtype=np.float32)
+        stage_y = np.empty((sim_steps, total_agents), dtype=np.float32)
+        stage_z = np.empty((sim_steps, total_agents), dtype=np.float32)
+        stage_h = np.empty((sim_steps, total_agents), dtype=np.float32)
+        commit_nw = int(getattr(env, "num_workers", 1))
+        cont_actions_buf = np.empty((total_agents, 2), dtype=np.float32)
+
     for rollout_idx in range(num_rollouts):
         obs, _ = env.reset()
         lstm_state = {
@@ -650,7 +688,8 @@ def _run_ppo_family_rollouts(
         t_rollout = time.perf_counter()
 
         for step_idx in range(sim_steps):
-            _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
+            if not use_staged:
+                _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
 
             with torch.inference_mode():
                 if total_agents <= ppo_batch_size:
@@ -685,14 +724,34 @@ def _run_ppo_family_rollouts(
                 action, _, _ = pufferlib.pytorch.sample_logits(logits)
 
             # Convert discrete action index → continuous (accel, steer)
-            flat_idx = action.cpu().numpy().flatten()
+            flat_idx = action.cpu().numpy().reshape(-1)[:total_agents]
             accel_idx = flat_idx // num_steer
             steer_idx = flat_idx % num_steer
-            accel = accel_norm[accel_idx]
-            steer = steer_vals[steer_idx]
-            cont_actions = np.stack([accel, steer], axis=-1).astype(np.float32)
-
-            obs, _, _, _, _ = env.step(cont_actions[:total_agents])
+            if use_staged:
+                cont_actions_buf[:, 0] = accel_norm[accel_idx]
+                cont_actions_buf[:, 1] = steer_vals[steer_idx]
+                id_buf = state_bufs["id"] if (rollout_idx == 0 and step_idx == 0) else None
+                _drive_binding.vec_wosac_record_and_step(
+                    env.c_envs,
+                    cont_actions_buf,
+                    int(step_idx),
+                    stage_x,
+                    stage_y,
+                    stage_z,
+                    stage_h,
+                    id_buf,
+                )
+                env.tick += 1
+                if env_rf > 0 and env.tick % env_rf == 0:
+                    env.truncations[:] = 1.0
+                obs = env.observations
+                if id_buf is not None:
+                    map_sim["id"][:] = id_buf[:total_agents, None, None]
+            else:
+                accel = accel_norm[accel_idx]
+                steer = steer_vals[steer_idx]
+                cont_actions = np.stack([accel, steer], axis=-1).astype(np.float32)
+                obs, _, _, _, _ = env.step(cont_actions[:total_agents])
 
             if viz and viz_maps > 0:
                 _render_viz_step(env, step_idx, rollout_idx, sim_steps, viz_maps, output_dir)
@@ -710,8 +769,23 @@ def _run_ppo_family_rollouts(
                 eta,
             )
 
-        # Detect removed agents (x=-10000 means removed/invalid)
-        map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
+        if use_staged:
+            _drive_binding.vec_wosac_commit_rollout(
+                stage_x,
+                stage_y,
+                stage_z,
+                stage_h,
+                int(rollout_idx),
+                map_sim["x"],
+                map_sim["y"],
+                map_sim["z"],
+                map_sim["heading"],
+                map_sim_valid,
+                commit_nw,
+            )
+        else:
+            # Detect removed agents (x=-10000 means removed/invalid)
+            map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
 
         if viz and viz_maps > 0:
             _save_rollout_gifs(output_dir, rollout_idx, viz_maps, env.num_envs)
@@ -864,7 +938,14 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
                     )
                     planners.append(planner)
 
-                model_dev = next(smart_model.parameters()).device
+                _first_p = (
+                    next(smart_model.parameters(), None)
+                    if hasattr(smart_model, "parameters")
+                    else None
+                )
+                if _first_p is None and hasattr(smart_model, "buffers"):
+                    _first_p = next(smart_model.buffers(), None)
+                model_dev = _first_p.device if _first_p is not None else torch.device("cpu")
                 smart_chunk = resolve_batch_size(
                     type_cfg.get("batch_size", "auto"),
                     workload="smart_inference",
@@ -1037,35 +1118,144 @@ def collect_custom_policy_rollouts(
         env.report_interval = 0
 
     try:
+        from pufferlib.ocean.drive.drive import Drive as _DriveCls
+
         obs, _ = env.reset()
         total_agents = env.num_agents
         gt = env.get_ground_truth_trajectories()
         agent_state = env.get_global_agent_state()
         road_edges = env.get_road_edge_polylines()
 
+        can_stage = (
+            hasattr(env, "c_envs")
+            and env.c_envs is not None
+            and hasattr(binding, "vec_wosac_record_and_step")
+            and hasattr(binding, "vec_wosac_record_stage_step")
+            and hasattr(binding, "vec_wosac_commit_rollout")
+            and total_agents == getattr(env, "num_agents", total_agents)
+        )
+        env_rf = int(getattr(env, "resample_frequency", 0) or 0)
+        can_fused_step = (
+            can_stage
+            and type(env).step is _DriveCls.step
+            and not getattr(env, "placeholder_agents", False)
+            and (env_rf <= 0 or env_rf >= sim_steps)
+        )
+
         map_sim = {
             "x": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
             "y": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
             "z": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
             "heading": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "id": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.int32),
+            "id": (
+                np.empty((total_agents, num_rollouts, sim_steps), dtype=np.int32)
+                if not can_stage
+                else None
+            ),
         }
-        map_sim_valid = np.ones((total_agents, num_rollouts, sim_steps), dtype=bool)
-        state_bufs = _alloc_state_bufs(total_agents)
+        map_sim_valid = (
+            np.empty((total_agents, num_rollouts, sim_steps), dtype=bool)
+            if can_stage
+            else np.ones((total_agents, num_rollouts, sim_steps), dtype=bool)
+        )
         reset_cb = getattr(policy_fn, "reset", None)
 
-        for rollout_idx in range(num_rollouts):
-            if rollout_idx > 0:
-                obs, _ = env.reset()
-            if callable(reset_cb):
-                reset_cb()
+        if can_stage:
+            stage_x = np.empty((sim_steps, total_agents), dtype=np.float32)
+            stage_y = np.empty((sim_steps, total_agents), dtype=np.float32)
+            stage_z = np.empty((sim_steps, total_agents), dtype=np.float32)
+            stage_h = np.empty((sim_steps, total_agents), dtype=np.float32)
+            id_1d = np.empty(total_agents, dtype=np.int32)
+            commit_nw = int(getattr(env, "num_workers", 1))
+            is_cont = bool(getattr(env, "_action_type_flag", 1) == 1)
 
-            for step_idx in range(sim_steps):
-                _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
-                actions = policy_fn(step_idx, env, None if not requires_observations else obs)
-                obs, _, _, _, _ = env.step(actions)
+            for rollout_idx in range(num_rollouts):
+                if rollout_idx > 0:
+                    obs, _ = env.reset()
+                if callable(reset_cb):
+                    reset_cb()
 
-            map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
+                for step_idx in range(sim_steps):
+                    id_buf = id_1d if (rollout_idx == 0 and step_idx == 0) else None
+                    if can_fused_step:
+                        actions = policy_fn(step_idx, env, None if not requires_observations else obs)
+                        act_arr = None
+                        if isinstance(actions, np.ndarray) and actions.flags.c_contiguous:
+                            if (
+                                is_cont
+                                and actions.dtype == np.float32
+                                and actions.ndim == 2
+                                and actions.shape[0] == total_agents
+                                and actions.shape[1] == 2
+                            ):
+                                act_arr = actions
+                            elif (
+                                not is_cont
+                                and actions.dtype in (np.int32, np.int64)
+                                and actions.ndim == 1
+                                and actions.shape[0] == total_agents
+                            ):
+                                act_arr = actions
+                        if act_arr is None:
+                            env.actions[:] = actions
+                        binding.vec_wosac_record_and_step(
+                            env.c_envs,
+                            act_arr,
+                            int(step_idx),
+                            stage_x,
+                            stage_y,
+                            stage_z,
+                            stage_h,
+                            id_buf,
+                        )
+                        env.tick += 1
+                        if env_rf > 0 and env.tick % env_rf == 0:
+                            env.truncations[:] = 1.0
+                        obs = env.observations
+                    else:
+                        binding.vec_wosac_record_stage_step(
+                            env.c_envs,
+                            int(step_idx),
+                            stage_x,
+                            stage_y,
+                            stage_z,
+                            stage_h,
+                            id_buf,
+                        )
+                        actions = policy_fn(step_idx, env, None if not requires_observations else obs)
+                        obs, _, _, _, _ = env.step(actions)
+                    if id_buf is not None:
+                        map_sim["id"] = _alloc_and_fill_sim_id(id_1d, num_rollouts, sim_steps, commit_nw)
+
+                binding.vec_wosac_commit_rollout(
+                    stage_x,
+                    stage_y,
+                    stage_z,
+                    stage_h,
+                    int(rollout_idx),
+                    map_sim["x"],
+                    map_sim["y"],
+                    map_sim["z"],
+                    map_sim["heading"],
+                    map_sim_valid,
+                    commit_nw,
+                )
+            if map_sim["id"] is None:
+                map_sim["id"] = np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.int32)
+        else:
+            state_bufs = _alloc_state_bufs(total_agents)
+            for rollout_idx in range(num_rollouts):
+                if rollout_idx > 0:
+                    obs, _ = env.reset()
+                if callable(reset_cb):
+                    reset_cb()
+
+                for step_idx in range(sim_steps):
+                    _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
+                    actions = policy_fn(step_idx, env, None if not requires_observations else obs)
+                    obs, _, _, _, _ = env.step(actions)
+
+                map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
 
         return gt, map_sim, map_sim_valid, agent_state, road_edges
     finally:
@@ -1119,28 +1309,68 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
     if planner_type != "smart":
         raise ValueError(f"open_loop eval_mode only supports planner.type=smart, got '{planner_type}'")
 
-    obs, _ = env.reset()
+    # env.reset() does not need RL observations in open-loop evaluation
+    from pufferlib.ocean.drive import binding as _drive_binding
+
+    saved_skip_obs = bool(getattr(env, "skip_observations", False))
+    saved_skip_met = int(getattr(env, "skip_metrics", 0))
+    toggled_obs = False
+    toggled_met = False
+    if hasattr(env, "c_envs") and env.c_envs is not None:
+        if not saved_skip_obs and hasattr(_drive_binding, "vec_set_skip_observations"):
+            _drive_binding.vec_set_skip_observations(env.c_envs, 1)
+            toggled_obs = True
+        if _wosac_skip_metrics_safe(env) and hasattr(_drive_binding, "vec_set_skip_metrics"):
+            _drive_binding.vec_set_skip_metrics(env.c_envs, 2)
+            toggled_met = True
+    try:
+        obs, _ = env.reset()
+    finally:
+        if toggled_met:
+            _drive_binding.vec_set_skip_metrics(env.c_envs, saved_skip_met)
+        if toggled_obs:
+            _drive_binding.vec_set_skip_observations(env.c_envs, 0)
+
     total_agents = env.num_agents
     gt = env.get_ground_truth_trajectories()
     agent_state = env.get_global_agent_state()
     road_edges = env.get_road_edge_polylines()
 
+    from pufferlib.hardware import conservative_cpu_workers
+
+    io_nw = max(1, int(getattr(env, "num_workers", 1)))
+    if io_nw <= 1 and total_agents >= 1024:
+        io_nw = conservative_cpu_workers(max_workers=32)
+
+    try:
+        import pufferlib._C  # noqa: F401
+        scatter_op = getattr(torch.ops.pufferlib, "wosac_open_loop_scatter_mt_cpu", None)
+        init_hist_op = getattr(torch.ops.pufferlib, "wosac_open_loop_init_hist_mt_cpu", None)
+        zero_f32_op = getattr(torch.ops.pufferlib, "wosac_zero_f32_mt_cpu", None)
+    except ImportError:
+        scatter_op = None
+        init_hist_op = None
+        zero_f32_op = None
+
     sim = {
-        "x": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-        "y": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-        "z": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-        "heading": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-        "id": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.int32),
+        "x": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+        "y": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+        "z": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+        "heading": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+        "id": _alloc_and_fill_sim_id(gt["id"], num_rollouts, sim_steps, io_nw),
     }
     sim_valid = np.ones((total_agents, num_rollouts, sim_steps), dtype=bool)
 
     num_hist = 11
-    pred_steps = min(80, sim_steps - num_hist)
-    model_device = next(smart_model.parameters()).device
+    pred_steps = max(0, min(80, sim_steps - num_hist))
+    first_param = next(smart_model.parameters(), None) if hasattr(smart_model, "parameters") else None
+    if first_param is None and hasattr(smart_model, "buffers"):
+        first_param = next(smart_model.buffers(), None)
+    model_device = first_param.device if first_param is not None else torch.device("cpu")
     greedy = bool(type_cfg.get("greedy", False))
     temperature = float(type_cfg.get("temperature", 1.0))
 
-    # Load scenarios via dataset.py (same pipeline as training)
+    # Load scenarios via dataset.py parallel C++ batch pipeline (same pipeline as training)
     from pufferlib.prediction.dataset import WaymoBinaryDataset, read_binary_scenario
     from scipy.spatial import cKDTree
 
@@ -1149,62 +1379,131 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
         num_historical_steps=11, num_future_steps=80, shift=5,
         max_agents=-1, max_files=env.num_envs,
     )
+    if hasattr(env, "map_ids") and len(env.map_ids) == env.num_envs:
+        exact_files = [
+            os.path.join(env.data_root, env.split, f"map_{int(mid):06d}.bin")
+            for mid in env.map_ids
+        ]
+        if all(os.path.isfile(fp) for fp in exact_files):
+            dataset.file_list = exact_files
     log.info("Loaded %d scenarios via dataset.py pipeline", len(dataset))
 
-    # Pre-build mapping: for each env map, match env agents → dataset agents
-    # by initial position at t=num_hist-1 (=10)
-    agent_mappings = []   # (ds_indices, matched_mask, center_pos) per map
-    data_list = []
+    # Parallel batch load all scenarios once (avoids serial dataset[i] + duplicate .bin reads)
+    if hasattr(dataset, "load_batch") and callable(dataset.load_batch):
+        data_list = dataset.load_batch(list(range(env.num_envs)))
+    else:
+        data_list = [dataset[i] for i in range(env.num_envs)]
+
+    # Pre-build vectorized global mapping: matched/unmatched env agents -> flat dataset agents
+    matched_env_parts = []
+    matched_ds_parts = []
+    matched_center_parts = []
+    unmatched_env_parts = []
+    map_ds_ptr = [0]
+    map_match_ptr = [0]
+    ds_agent_offset = 0
+    matched_count = 0
 
     for map_i in range(env.num_envs):
         cur = env.agent_offsets[map_i]
         nxt = env.agent_offsets[map_i + 1]
         n_env = nxt - cur
+        ds_data = data_list[map_i]
+        n_ds = int(ds_data["agent"]["num_nodes"])
 
-        # Env positions at t=10
-        env_pos = np.stack([
-            gt['x'][cur:nxt, 0, num_hist - 1],
-            gt['y'][cur:nxt, 0, num_hist - 1],
-        ], axis=-1)  # (n_env, 2)
-
-        # Dataset HeteroData for this scenario
-        ds_data = dataset[map_i]
-        data_list.append(ds_data)
-
-        # Recover world-coordinate positions: read center_pos from binary
+        # Reuse center_pos computed during C++ Stage-1 when file matches env.map_ids[map_i]
         map_id = env.map_ids[map_i] if hasattr(env, "map_ids") else map_i
-        bin_path = os.path.join(env.data_root, env.split, f"map_{map_id:06d}.bin")
-        scenario = read_binary_scenario(bin_path)
-        objects = scenario['objects']
-        sdc_track = scenario['sdc_track_index']
-        veh_orig_indices = [i for i, o in enumerate(objects) if o['type'] == 1]
-        if sdc_track in veh_orig_indices:
-            sdc_veh_idx = veh_orig_indices.index(sdc_track)
+        expected_name = f"map_{map_id:06d}.bin"
+        cached_cp = getattr(ds_data, "_center_pos", None)
+        if cached_cp is not None and os.path.basename(str(dataset.file_list[map_i])) == expected_name:
+            center_pos = np.asarray(cached_cp, dtype=np.float32)
         else:
-            sdc_veh_idx = 0
-        sdc_obj = objects[veh_orig_indices[sdc_veh_idx]]
-        center_pos = np.array([
-            sdc_obj['traj_x'][num_hist - 1],
-            sdc_obj['traj_y'][num_hist - 1],
-        ], dtype=np.float32)
+            bin_path = os.path.join(env.data_root, env.split, expected_name)
+            scenario = read_binary_scenario(bin_path)
+            objects = scenario["objects"]
+            sdc_track = scenario["sdc_track_index"]
+            veh_orig_indices = [i for i, o in enumerate(objects) if o["type"] == 1]
+            sdc_veh_idx = veh_orig_indices.index(sdc_track) if sdc_track in veh_orig_indices else 0
+            sdc_obj = objects[veh_orig_indices[sdc_veh_idx]]
+            center_pos = np.array(
+                [sdc_obj["traj_x"][num_hist - 1], sdc_obj["traj_y"][num_hist - 1]], dtype=np.float32
+            )
 
-        # Un-center dataset positions to get world coords
-        ds_pos_centered = ds_data['agent']['position'][:, num_hist - 1, :].numpy()
-        ds_pos_world = ds_pos_centered + center_pos
+        if n_env > 0:
+            env_pos = np.stack(
+                [gt["x"][cur:nxt, 0, num_hist - 1], gt["y"][cur:nxt, 0, num_hist - 1]], axis=-1
+            )
+            if n_ds > 0:
+                ds_pos_world = ds_data["agent"]["position"][:, num_hist - 1, :].numpy() + center_pos
+                tree = cKDTree(ds_pos_world.astype(np.float64))
+                dists, indices = tree.query(env_pos.astype(np.float64))
+                matched = dists < 0.1
+            else:
+                matched = np.zeros(n_env, dtype=bool)
+                indices = np.zeros(n_env, dtype=np.int64)
 
-        # Match env agents to dataset agents by position
-        if n_env > 0 and len(ds_pos_world) > 0:
-            tree = cKDTree(ds_pos_world.astype(np.float64))
-            dists, indices = tree.query(env_pos.astype(np.float64))
-            matched = dists < 0.1
+            env_idx_local = np.arange(cur, nxt, dtype=np.int64)
+            m_pos = np.nonzero(matched)[0]
+            if m_pos.size > 0:
+                matched_env_parts.append(env_idx_local[m_pos])
+                matched_ds_parts.append(indices[m_pos].astype(np.int64) + ds_agent_offset)
+                matched_center_parts.append(np.broadcast_to(center_pos, (m_pos.size, 2)).copy())
+                matched_count += int(m_pos.size)
+            u_pos = np.nonzero(~matched)[0]
+            if u_pos.size > 0:
+                unmatched_env_parts.append(env_idx_local[u_pos])
+
+        ds_agent_offset += n_ds
+        map_ds_ptr.append(ds_agent_offset)
+        map_match_ptr.append(matched_count)
+
+    if matched_env_parts:
+        flat_matched_env = np.concatenate(matched_env_parts)
+        flat_matched_ds = np.concatenate(matched_ds_parts)
+        flat_matched_cx = np.ascontiguousarray(np.concatenate(matched_center_parts, axis=0)[:, 0])
+        flat_matched_cy = np.ascontiguousarray(np.concatenate(matched_center_parts, axis=0)[:, 1])
+    else:
+        flat_matched_env = np.empty(0, dtype=np.int64)
+        flat_matched_ds = np.empty(0, dtype=np.int64)
+        flat_matched_cx = np.empty(0, dtype=np.float32)
+        flat_matched_cy = np.empty(0, dtype=np.float32)
+    flat_unmatched_env = (
+        np.concatenate(unmatched_env_parts) if unmatched_env_parts else np.empty(0, dtype=np.int64)
+    )
+    log.info("Matched %d/%d env agents to dataset vehicles", int(flat_matched_env.size), total_agents)
+
+    # Pre-fill observed steps, sim["z"] zeros, and unmatched hold positions in ONE parallel pass
+    sim_x_t = torch.from_numpy(sim["x"])
+    sim_y_t = torch.from_numpy(sim["y"])
+    sim_z_t = torch.from_numpy(sim["z"])
+    sim_h_t = torch.from_numpy(sim["heading"])
+    if init_hist_op is not None and total_agents > 0:
+        unmatched_mask = np.zeros(total_agents, dtype=bool)
+        if flat_unmatched_env.size > 0:
+            unmatched_mask[flat_unmatched_env] = True
+        init_hist_op(
+            torch.from_numpy(np.ascontiguousarray(gt["x"], dtype=np.float32)),
+            torch.from_numpy(np.ascontiguousarray(gt["y"], dtype=np.float32)),
+            torch.from_numpy(np.ascontiguousarray(gt["z"], dtype=np.float32)),
+            torch.from_numpy(np.ascontiguousarray(gt["heading"], dtype=np.float32)),
+            sim_x_t, sim_y_t, sim_z_t, sim_h_t,
+            torch.from_numpy(unmatched_mask),
+            int(num_hist), int(io_nw),
+        )
+    else:
+        if zero_f32_op is not None and sim["z"].size > 0:
+            zero_f32_op(sim_z_t, io_nw)
         else:
-            matched = np.zeros(n_env, dtype=bool)
-            indices = np.zeros(n_env, dtype=int)
-
-        agent_mappings.append((indices, matched, center_pos))
-
-    n_matched = sum(m.sum() for _, m, _ in agent_mappings)
-    log.info("Matched %d/%d env agents to dataset vehicles", n_matched, total_agents)
+            sim["z"].fill(0.0)
+        hist_fill = min(num_hist, sim_steps)
+        for key in ("x", "y", "z", "heading"):
+            sim[key][:, :, :hist_fill] = gt[key][:, 0:1, :hist_fill]
+        if flat_unmatched_env.size > 0 and num_hist < sim_steps:
+            sim["x"][flat_unmatched_env, :, num_hist:] = gt["x"][flat_unmatched_env, 0:1, num_hist - 1 : num_hist]
+            sim["y"][flat_unmatched_env, :, num_hist:] = gt["y"][flat_unmatched_env, 0:1, num_hist - 1 : num_hist]
+            sim["heading"][flat_unmatched_env, :, num_hist:] = gt["heading"][
+                flat_unmatched_env, 0:1, num_hist - 1 : num_hist
+            ]
 
     import time as _time
 
@@ -1218,123 +1517,202 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
         device=str(model_device),
     )
 
+    # Pre-collate CPU chunks ONCE across multi-rollout loops; for single-rollout stream chunks
+    # on-the-fly to avoid holding both uncollated graphs and collated batches in RAM simultaneously.
+    n_scenarios = len(data_list)
+
+    def _build_precollated_chunks(csize: int):
+        out = []
+        for c0 in range(0, len(data_list), csize):
+            c1 = min(c0 + csize, len(data_list))
+            chunk = data_list[c0:c1]
+            batched = chunk[0] if len(chunk) == 1 else Batch.from_data_list(chunk)
+            out.append((c0, c1, batched))
+        return out
+
+    is_cuda = model_device.type == "cuda"
+    stream_single_rollout = (num_rollouts == 1)
+    if stream_single_rollout:
+        precollated_chunks = None
+        cached_chunk_size = CHUNK_SIZE
+    else:
+        precollated_chunks = _build_precollated_chunks(CHUNK_SIZE)
+        cached_chunk_size = CHUNK_SIZE
+        # On CPU, CUDA OOM cannot occur so release uncollated graphs immediately to halve RAM
+        if not is_cuda:
+            data_list = None
+
+    from pufferlib.prediction.smart.prediction_model import PredictionModel as _SmartPredModel
+    clone_cpu_batch = (not is_cuda) and (type(smart_model) is not _SmartPredModel)
+
+    fme_t = torch.from_numpy(flat_matched_env)
+    fmd_t = torch.from_numpy(flat_matched_ds)
+    fmcx_t = torch.from_numpy(flat_matched_cx)
+    fmcy_t = torch.from_numpy(flat_matched_cy)
+
+    def _scatter_chunk(c0_i: int, c1_i: int, pt_t: torch.Tensor, ph_t: torch.Tensor, r_idx: int) -> None:
+        m0 = map_match_ptr[c0_i]
+        m1 = map_match_ptr[c1_i]
+        if m1 <= m0 or num_hist >= sim_steps:
+            return
+        ds_base = map_ds_ptr[c0_i]
+        if scatter_op is not None:
+            scatter_op(
+                pt_t, ph_t,
+                fme_t[m0:m1], fmd_t[m0:m1], fmcx_t[m0:m1], fmcy_t[m0:m1],
+                sim_x_t, sim_y_t, sim_h_t,
+                int(r_idx), int(num_hist), int(pred_steps), int(ds_base), int(io_nw),
+            )
+            return
+        pt_np = pt_t.numpy()
+        ph_np = ph_t.numpy()
+        env_idx = flat_matched_env[m0:m1]
+        ds_idx = flat_matched_ds[m0:m1] - ds_base
+        cx_arr = flat_matched_cx[m0:m1]
+        cy_arr = flat_matched_cy[m0:m1]
+        ps = min(pred_steps, int(pt_np.shape[1]))
+        if ps > 0:
+            px = pt_np[ds_idx, :ps, 0] + cx_arr[:, np.newaxis]
+            py = pt_np[ds_idx, :ps, 1] + cy_arr[:, np.newaxis]
+            ph = ph_np[ds_idx, :ps]
+            sim["x"][env_idx, r_idx, num_hist : num_hist + ps] = px
+            sim["y"][env_idx, r_idx, num_hist : num_hist + ps] = py
+            sim["heading"][env_idx, r_idx, num_hist : num_hist + ps] = ph
+            filled = num_hist + ps
+            if filled < sim_steps:
+                sim["x"][env_idx, r_idx, filled:] = px[:, ps - 1 : ps]
+                sim["y"][env_idx, r_idx, filled:] = py[:, ps - 1 : ps]
+                sim["heading"][env_idx, r_idx, filled:] = ph[:, ps - 1 : ps]
+        else:
+            sim["x"][env_idx, r_idx, num_hist:] = 0.0
+            sim["y"][env_idx, r_idx, num_hist:] = 0.0
+            sim["heading"][env_idx, r_idx, num_hist:] = 0.0
+
     for rollout_idx in range(num_rollouts):
         _t_rollout = _time.perf_counter()
 
-        # Fill observed steps from GT
-        for key in ("x", "y", "z", "heading"):
-            sim[key][:, rollout_idx, :num_hist] = gt[key][:, 0, :num_hist]
-        sim["id"][:, rollout_idx, :] = gt["id"][:, 0, np.newaxis]
+        if not stream_single_rollout and cached_chunk_size != CHUNK_SIZE and data_list is not None:
+            precollated_chunks = _build_precollated_chunks(CHUNK_SIZE)
+            cached_chunk_size = CHUNK_SIZE
 
-        all_pred_traj = [None] * len(data_list)
-        all_pred_head = [None] * len(data_list)
+        use_greedy = bool(greedy or rollout_idx == 0)
+        is_last_rollout = (rollout_idx == num_rollouts - 1)
 
-        chunk_size = CHUNK_SIZE
-        chunk_start = 0
-        while chunk_start < len(data_list):
-            chunk_end = min(chunk_start + chunk_size, len(data_list))
-            chunk = [data_list[i] for i in range(chunk_start, chunk_end)]
-            actual_chunk = len(chunk)
-
-            batch_data = None
-            result = None
-            try:
-                if actual_chunk == 1:
-                    batch_data = chunk[0].to(model_device)
-                else:
-                    batch_data = Batch.from_data_list(chunk).to(model_device)
-
-                with torch.no_grad():
-                    result = smart_model.inference(
-                        batch_data,
-                        greedy=(greedy or rollout_idx == 0),
-                        temperature=temperature,
-                    )
-                pred_traj = result["pred_traj"].cpu().numpy()
-                pred_head = result["pred_head"].cpu().numpy()
-            except torch.OutOfMemoryError:
+        if stream_single_rollout:
+            c0 = 0
+            while c0 < n_scenarios:
+                c1 = min(c0 + CHUNK_SIZE, n_scenarios)
+                actual_chunk = c1 - c0
+                chunk = data_list[c0:c1]
+                cpu_batch = chunk[0] if len(chunk) == 1 else Batch.from_data_list(chunk)
                 batch_data = None
                 result = None
-                if model_device.type == "cuda" and torch.cuda.is_initialized():
-                    torch.cuda.empty_cache()
-                if model_device.type != "cuda" or actual_chunk <= 1:
-                    raise
-                next_chunk = max(1, actual_chunk // 2)
-                if next_chunk >= 8:
-                    next_chunk = (next_chunk // 8) * 8
-                log.warning(
-                    "SMART open-loop CUDA OOM at chunk_size=%d (actual_chunk=%d); retrying with chunk_size=%d",
-                    chunk_size,
-                    actual_chunk,
-                    next_chunk,
-                )
-                chunk_size = next_chunk
-                CHUNK_SIZE = next_chunk
-                continue
-
-            del batch_data, result
-            if model_device.type == "cuda" and torch.cuda.is_initialized():
-                torch.cuda.empty_cache()
-
-            # Split predictions by scenario
-            if len(chunk) == 1:
-                all_pred_traj[chunk_start] = pred_traj
-                all_pred_head[chunk_start] = pred_head
-            else:
-                agent_counts = [data_list[i]["agent"]["num_nodes"]
-                                for i in range(chunk_start, chunk_end)]
-                offset = 0
-                for j, count in enumerate(agent_counts):
-                    all_pred_traj[chunk_start + j] = pred_traj[offset:offset + count]
-                    all_pred_head[chunk_start + j] = pred_head[offset:offset + count]
-                    offset += count
-            chunk_start = chunk_end
-
-        # Map predictions back to env agents
-        for map_i in range(env.num_envs):
-            cur = env.agent_offsets[map_i]
-            nxt = env.agent_offsets[map_i + 1]
-            n_env = nxt - cur
-            indices, matched, center_pos = agent_mappings[map_i]
-
-            ds_pred = all_pred_traj[map_i]  # (n_ds, 80, 2) centered
-            ds_head = all_pred_head[map_i]  # (n_ds, 80)
-
-            # Un-center predictions to world coords
-            ds_pred_world = ds_pred + center_pos[np.newaxis, np.newaxis, :]
-
-            for j in range(n_env):
-                if matched[j]:
-                    ds_j = indices[j]
-                    ps = min(pred_steps, ds_pred_world.shape[1])
-                    sim["x"][cur + j, rollout_idx, num_hist:num_hist + ps] = \
-                        ds_pred_world[ds_j, :ps, 0]
-                    sim["y"][cur + j, rollout_idx, num_hist:num_hist + ps] = \
-                        ds_pred_world[ds_j, :ps, 1]
-                    sim["heading"][cur + j, rollout_idx, num_hist:num_hist + ps] = \
-                        ds_head[ds_j, :ps]
-                    # Fill remaining steps
-                    filled = num_hist + ps
-                    if filled < sim_steps:
-                        sim["x"][cur + j, rollout_idx, filled:] = \
-                            ds_pred_world[ds_j, ps - 1, 0]
-                        sim["y"][cur + j, rollout_idx, filled:] = \
-                            ds_pred_world[ds_j, ps - 1, 1]
-                        sim["heading"][cur + j, rollout_idx, filled:] = \
-                            ds_head[ds_j, ps - 1]
-                else:
-                    # Unmatched agent: hold last known position
-                    sim["x"][cur + j, rollout_idx, num_hist:] = \
-                        gt["x"][cur + j, 0, num_hist - 1]
-                    sim["y"][cur + j, rollout_idx, num_hist:] = \
-                        gt["y"][cur + j, 0, num_hist - 1]
-                    sim["heading"][cur + j, rollout_idx, num_hist:] = \
-                        gt["heading"][cur + j, 0, num_hist - 1]
+                try:
+                    if is_cuda:
+                        if hasattr(cpu_batch, "copy_to"):
+                            batch_data = cpu_batch.copy_to(model_device)
+                        elif callable(getattr(cpu_batch, "clone", None)):
+                            batch_data = cpu_batch.clone().to(model_device)
+                        else:
+                            batch_data = cpu_batch.to(model_device)
+                    else:
+                        batch_data = cpu_batch
+                    with torch.no_grad():
+                        result = smart_model.inference(
+                            batch_data,
+                            greedy=use_greedy,
+                            temperature=temperature,
+                        )
+                    pt_cpu = result["pred_traj"].detach().cpu()
+                    ph_cpu = result["pred_head"].detach().cpu()
+                except torch.OutOfMemoryError:
+                    batch_data = None
+                    result = None
+                    cpu_batch = None
+                    if is_cuda and torch.cuda.is_initialized():
+                        torch.cuda.empty_cache()
+                    if not is_cuda or actual_chunk <= 1:
+                        raise
+                    next_chunk = max(1, actual_chunk // 2)
+                    if next_chunk >= 8:
+                        next_chunk = (next_chunk // 8) * 8
+                    log.warning(
+                        "SMART open-loop CUDA OOM at chunk_size=%d (actual_chunk=%d); retrying with chunk_size=%d",
+                        CHUNK_SIZE,
+                        actual_chunk,
+                        next_chunk,
+                    )
+                    CHUNK_SIZE = next_chunk
+                    continue
+                _scatter_chunk(c0, c1, pt_cpu, ph_cpu, rollout_idx)
+                batch_data = None
+                result = None
+                cpu_batch = None
+                pt_cpu = None
+                ph_cpu = None
+                c0 = c1
+        else:
+            ci = 0
+            while ci < len(precollated_chunks):
+                c0, c1, cpu_batch = precollated_chunks[ci]
+                actual_chunk = c1 - c0
+                batch_data = None
+                result = None
+                try:
+                    if is_cuda:
+                        if hasattr(cpu_batch, "copy_to"):
+                            batch_data = cpu_batch.copy_to(model_device)
+                        elif callable(getattr(cpu_batch, "clone", None)):
+                            batch_data = cpu_batch.clone().to(model_device)
+                        else:
+                            batch_data = cpu_batch.to(model_device)
+                    elif clone_cpu_batch and not is_last_rollout and callable(getattr(cpu_batch, "clone", None)):
+                        batch_data = cpu_batch.clone()
+                    else:
+                        batch_data = cpu_batch
+                    with torch.no_grad():
+                        result = smart_model.inference(
+                            batch_data,
+                            greedy=use_greedy,
+                            temperature=temperature,
+                        )
+                    pt_cpu = result["pred_traj"].detach().cpu()
+                    ph_cpu = result["pred_head"].detach().cpu()
+                except torch.OutOfMemoryError:
+                    batch_data = None
+                    result = None
+                    if is_cuda and torch.cuda.is_initialized():
+                        torch.cuda.empty_cache()
+                    if not is_cuda or actual_chunk <= 1:
+                        raise
+                    next_chunk = max(1, actual_chunk // 2)
+                    if next_chunk >= 8:
+                        next_chunk = (next_chunk // 8) * 8
+                    log.warning(
+                        "SMART open-loop CUDA OOM at chunk_size=%d (actual_chunk=%d); retrying with chunk_size=%d",
+                        CHUNK_SIZE,
+                        actual_chunk,
+                        next_chunk,
+                    )
+                    CHUNK_SIZE = next_chunk
+                    # Rebuild only remaining chunks from c0 onward
+                    tail = []
+                    for tc0 in range(c0, len(data_list), CHUNK_SIZE):
+                        tc1 = min(tc0 + CHUNK_SIZE, len(data_list))
+                        tchunk = data_list[tc0:tc1]
+                        tail.append((tc0, tc1, tchunk[0] if len(tchunk) == 1 else Batch.from_data_list(tchunk)))
+                    precollated_chunks = precollated_chunks[:ci] + tail
+                    cached_chunk_size = -1  # rebuild cleanly on next rollout
+                    continue
+                _scatter_chunk(c0, c1, pt_cpu, ph_cpu, rollout_idx)
+                batch_data = None
+                result = None
+                pt_cpu = None
+                ph_cpu = None
+                ci += 1
 
         elapsed = _time.perf_counter() - _t_rollout
         log.info("  Rollout %d/%d  (%.1fs)", rollout_idx + 1, num_rollouts, elapsed)
-        if model_device.type == "cuda" and torch.cuda.is_initialized():
-            torch.cuda.empty_cache()
 
     return gt, sim, sim_valid, agent_state, road_edges
 
@@ -1434,7 +1812,10 @@ def _compute_and_collect(evaluator, gt, sim, sim_valid, agent_state, road_edges,
         if sim["id"].flags.writeable:
             sim["id"][:] = gt["id"][..., np.newaxis]
         else:
-            sim["id"] = np.broadcast_to(gt["id"][..., np.newaxis], sim["id"].shape)
+            sim["id"] = _alloc_and_fill_sim_id(
+                gt["id"], int(sim["id"].shape[1]), int(sim["id"].shape[2]),
+                max(1, int(getattr(evaluator, "resolved_num_workers", 1))),
+            )
 
     results = evaluator.compute_metrics(
         gt, sim,

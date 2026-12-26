@@ -118,6 +118,7 @@ _WOSAC_BATCH_CPU_OP_NAMES = (
     "wosac_histogram_ll_timeseries_mt_cpu",
 )
 _C_EXT_OP_PROBE_CACHE: dict[tuple[str, int, int, tuple[str, ...]], bool] = {}
+_PHYSICAL_CORES_CACHE: dict[frozenset[int], int] = {}
 
 _NEURAL_PLANNER_TYPES = frozenset(
     {
@@ -367,21 +368,37 @@ def _count_physical_cores_in_affinity(
     cpuinfo_path: str = "/proc/cpuinfo",
 ) -> int:
     """Return deduplicated physical core count within ``allowed_cpus``."""
+    use_cache = sysfs_cpu_root == "/sys/devices/system/cpu" and cpuinfo_path == "/proc/cpuinfo"
+    if use_cache:
+        cached = _PHYSICAL_CORES_CACHE.get(allowed_cpus)
+        if cached is not None:
+            return cached
     logical = max(1, len(allowed_cpus))
     sysfs_count = _count_physical_cores_sysfs(allowed_cpus, sysfs_cpu_root)
     if sysfs_count is not None:
-        return max(1, min(sysfs_count, logical))
+        res = max(1, min(sysfs_count, logical))
+        if use_cache:
+            _PHYSICAL_CORES_CACHE[allowed_cpus] = res
+        return res
     cpuinfo_count = _count_physical_cores_cpuinfo(allowed_cpus, cpuinfo_path)
     if cpuinfo_count is not None:
-        return max(1, min(cpuinfo_count, logical))
+        res = max(1, min(cpuinfo_count, logical))
+        if use_cache:
+            _PHYSICAL_CORES_CACHE[allowed_cpus] = res
+        return res
     try:
         import psutil
 
         ps_phys = psutil.cpu_count(logical=False)
         if ps_phys is not None and ps_phys > 0:
-            return max(1, min(int(ps_phys), logical))
+            res = max(1, min(int(ps_phys), logical))
+            if use_cache:
+                _PHYSICAL_CORES_CACHE[allowed_cpus] = res
+            return res
     except Exception:
         pass
+    if use_cache:
+        _PHYSICAL_CORES_CACHE[allowed_cpus] = logical
     return logical
 
 
@@ -841,6 +858,7 @@ def probe_hardware(
     nvml_probe: Callable[[], list[GpuInfo] | None] | None = None,
     nvidia_smi_probe: Callable[[], list[GpuInfo] | None] | None = None,
     torch_probe: Callable[[], list[GpuInfo] | None] | None = None,
+    probe_gpus: bool = True,
 ) -> HardwareProfile:
     """Probe effective CPU cores, RAM, Linux cgroup limits, and visible GPUs.
 
@@ -872,12 +890,15 @@ def probe_hardware(
         eff_ram_avail = min(eff_ram_avail, cg_avail)
     eff_ram_avail = max(0, eff_ram_avail)
 
-    gpus, gpu_source = _probe_gpus(
-        env=env,
-        nvml_probe=nvml_probe,
-        nvidia_smi_probe=nvidia_smi_probe,
-        torch_probe=torch_probe,
-    )
+    if probe_gpus:
+        gpus, gpu_source = _probe_gpus(
+            env=env,
+            nvml_probe=nvml_probe,
+            nvidia_smi_probe=nvidia_smi_probe,
+            torch_probe=torch_probe,
+        )
+    else:
+        gpus, gpu_source = (), "skipped"
     return HardwareProfile(
         logical_cpus=logical_cpus,
         physical_cores=physical_cores,
@@ -1050,7 +1071,7 @@ def conservative_cpu_workers(
     When ``ram_base_bytes == 0`` (multiprocess ``spawn`` pools), models memory as
     ``workers * ram_per_worker_bytes``.
     """
-    profile = probe_hardware() if hw is None else hw
+    profile = probe_hardware(probe_gpus=False) if hw is None else hw
     core_cap = max(1, int(math.floor(profile.effective_physical_cores * utilization)))
     usable_ram = int(profile.effective_ram_available_bytes * DEFAULT_RAM_UTILIZATION)
     per_worker = max(1, int(ram_per_worker_bytes))
@@ -1246,7 +1267,8 @@ def resolve_batch_size(
             raise ValueError(f"batch_size must be >= 1, got {n}")
         return n
 
-    profile = probe_hardware() if hw is None else hw
+    need_gpu_probe = is_auto(device) or str(device).strip().lower().startswith("cuda")
+    profile = probe_hardware(probe_gpus=need_gpu_probe) if hw is None else hw
     eff_dev = resolve_device(device, workload=workload, hw=profile)
     wl = str(workload).strip().lower()
 
@@ -1313,7 +1335,7 @@ def resolve_eval_batch_size(
             raise ValueError(f"batch_size must be >= 1, got {n}")
         return n
 
-    profile = probe_hardware() if hw is None else hw
+    profile = probe_hardware(probe_gpus=False) if hw is None else hw
     avail_mib = max(0.0, profile.effective_ram_available_bytes / _MIB)
     # Conservative 25% of currently available RAM for simultaneous C Drive envs + obs buffers
     budget_mib = avail_mib * 0.25
@@ -1344,11 +1366,14 @@ def recommend_eval_config(
     compute_uncertainty: bool = False,
 ) -> WorkloadConfig:
     """Compute hardware-adaptive config for closed-loop ``Evaluator`` runs."""
-    profile = probe_hardware() if hw is None else hw
     pt = str(planner_type).strip().lower()
     tt = str(traffic_type).strip().lower()
     ego_neural = is_neural_planner(pt)
     traffic_neural = is_neural_planner(tt)
+    need_gpu = (ego_neural and (is_auto(planner_device) or str(planner_device).strip().lower().startswith("cuda"))) or (
+        traffic_neural and (is_auto(traffic_device) or str(traffic_device).strip().lower().startswith("cuda"))
+    )
+    profile = probe_hardware(probe_gpus=need_gpu) if hw is None else hw
 
     ego_dev = (
         resolve_device(planner_device, workload="neural_inference", hw=profile)
@@ -1485,15 +1510,28 @@ def recommend_realism_config(
     c_wosac_cpu_available: bool | None = None,
 ) -> RealismHardwarePlan:
     """Compute hardware-adaptive plan for WOSAC realism evaluation (``eval_realism.py``)."""
-    profile = probe_hardware() if hw is None else hw
+    pt = str(planner_type).strip().lower()
+    metrics_needs_gpu = (
+        str(metrics_device).strip().lower().startswith("cuda")
+        or (
+            is_auto(metrics_device)
+            and not (
+                _has_wosac_cpu_ops()
+                if c_wosac_cpu_available is None
+                else bool(c_wosac_cpu_available)
+            )
+        )
+    )
+    planner_needs_gpu = is_neural_planner(pt) and (
+        is_auto(planner_device) or str(planner_device).strip().lower().startswith("cuda")
+    )
+    profile = probe_hardware(probe_gpus=(metrics_needs_gpu or planner_needs_gpu)) if hw is None else hw
     resolved_metrics_dev = resolve_device(
         metrics_device,
         workload="wosac_metrics",
         hw=profile,
         c_wosac_cpu_available=c_wosac_cpu_available,
     )
-
-    pt = str(planner_type).strip().lower()
     if pt == "smart":
         resolved_planner_dev = resolve_device(planner_device, workload="smart_inference", hw=profile)
         resolved_batch_size: int | None = resolve_batch_size(

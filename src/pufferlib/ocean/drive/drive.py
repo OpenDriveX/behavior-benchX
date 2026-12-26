@@ -332,9 +332,14 @@ class Drive(pufferlib.PufferEnv):
                 import multiprocessing as _mp
                 if _mp.current_process().name == "MainProcess":
                     from pufferlib.hardware import resolve_num_workers
-                    self.num_workers = resolve_num_workers(
-                        "auto", workload="drive_eval", num_items=num_maps
-                    )
+                    if self.control_mode_str == "control_wosac" and num_maps >= 64:
+                        self.num_workers = resolve_num_workers(
+                            "auto", workload="wosac_metrics", num_items=num_maps, in_process=True
+                        )
+                    else:
+                        self.num_workers = resolve_num_workers(
+                            "auto", workload="drive_eval", num_items=num_maps
+                        )
                 else:
                     self.num_workers = 1
             else:

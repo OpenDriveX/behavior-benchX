@@ -234,8 +234,9 @@ def compute_distance_to_nearest_object(
     del ub_pair
 
     lb_pair = d_c - r_max[eval_indices].unsqueeze(1) - r_max.unsqueeze(0)
-    cand_mask = pair_valid & (lb_pair <= ub + 1e-4)
-    del d_c, lb_pair, ub, pair_valid
+    nonfinite_h = (~torch.isfinite(heading).unsqueeze(0)) | (~torch.isfinite(heading[eval_indices]).unsqueeze(1))
+    cand_mask = pair_valid & ((lb_pair <= ub + 1e-4) | torch.isnan(lb_pair) | torch.isnan(ub) | nonfinite_h)
+    del d_c, lb_pair, ub, pair_valid, nonfinite_h
 
     e_idx, j_idx, r_idx, t_idx = torch.nonzero(cand_mask, as_tuple=True)
     del cand_mask

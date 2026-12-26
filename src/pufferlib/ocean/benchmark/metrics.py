@@ -56,19 +56,25 @@ def compute_displacement_error(
     Returns:
         Average displacement error per agent per rollout, shape (n_agents, n_rollouts)
     """
-    # Compute displacement error directly without allocating stacked (..., 2) buffers
-    displacement = np.hypot(pred_x - ref_x, pred_y - ref_y)  # (n_agents, n_rollouts, n_steps)
+    # Compute displacement error directly in float64 without allocating stacked (..., 2) buffers
+    # or losing precision in float32 subtraction / hypot.
+    px = np.asarray(pred_x, dtype=np.float64)
+    py = np.asarray(pred_y, dtype=np.float64)
+    rx = np.asarray(ref_x, dtype=np.float64)
+    ry = np.asarray(ref_y, dtype=np.float64)
+    rv = np.asarray(ref_valid, dtype=bool)
+    displacement = np.hypot(px - rx, py - ry)  # (n_agents, n_rollouts, n_steps)
 
     # Mask invalid timesteps
-    displacement = np.where(ref_valid, displacement, 0.0)
+    displacement = np.where(rv, displacement, 0.0)
 
-    # Aggregate
-    valid_count = np.sum(ref_valid, axis=2)  # (n_agents, 1)
+    # Aggregate in float64
+    valid_count = np.sum(rv, axis=2, dtype=np.int64)  # (n_agents, 1)
 
     # Compute ADE
-    ade_per_rollout = np.sum(displacement, axis=2) / np.maximum(valid_count, 1)  # (n_agents, n_rollouts)
+    ade_per_rollout = np.sum(displacement, axis=2, dtype=np.float64) / np.maximum(valid_count, 1)
 
-    ade = ade_per_rollout.mean(axis=-1)  # (n_agents,)
+    ade = np.mean(ade_per_rollout, axis=-1, dtype=np.float64)  # (n_agents,)
 
     # The rollout with the minimum ADE for each agent
     min_ade = np.min(ade_per_rollout, axis=1)  # (n_agents,)
@@ -114,11 +120,12 @@ def _reduce_average_with_validity(tensor: np.ndarray, validity: np.ndarray, axis
         raise ValueError(
             f"Shapes of `tensor` and `validity` must be the same. (Actual: {tensor.shape}, {validity.shape})."
         )
-    cond_sum = np.sum(np.where(validity, tensor, np.zeros_like(tensor)), axis=axis, keepdims=False)
-    valid_sum = np.sum(validity.astype(np.float32), axis=axis, keepdims=False)
+    tensor_f64 = np.asarray(tensor, dtype=np.float64)
+    cond_sum = np.sum(np.where(validity, tensor_f64, 0.0), axis=axis, keepdims=False, dtype=np.float64)
+    valid_sum = np.sum(validity.astype(np.float64), axis=axis, keepdims=False, dtype=np.float64)
 
     # Safe division:
-    safe_valid_sum = np.where(valid_sum == 0, 1, valid_sum)
+    safe_valid_sum = np.where(valid_sum == 0, 1.0, valid_sum)
 
     return np.where(valid_sum == 0, np.nan, cond_sum / safe_valid_sum)
 
@@ -199,6 +206,10 @@ def compute_kinematic_validity(valid: np.ndarray) -> tuple[np.ndarray, np.ndarra
         speed_validity: A validity array for speed fields (central_and applied once).
         acceleration_validity: A validity array for acceleration fields (central_and applied twice).
     """
+    if valid.shape[-1] < 2:
+        empty = np.zeros_like(valid, dtype=bool)
+        return empty, empty.copy()
+
     pad_shape = (*valid.shape[:-1], 1)
     pad_tensor = np.full(pad_shape, False)
     speed_validity = np.concatenate([pad_tensor, np.logical_and(valid[..., 2:], valid[..., :-2]), pad_tensor], axis=-1)

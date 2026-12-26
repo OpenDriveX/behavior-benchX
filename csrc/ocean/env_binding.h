@@ -781,6 +781,29 @@ static PyObject *get_global_agent_state(PyObject *self, PyObject *args) {
 
     Py_RETURN_NONE;
 }
+#ifdef BBX_DRIVE_PARALLEL_FOR
+typedef struct BbxVecGlobalStateCtx {
+    Drive **envs;
+    const int *offsets;
+    float *x_base;
+    float *y_base;
+    float *z_base;
+    float *heading_base;
+    int *id_base;
+    float *length_base;
+    float *width_base;
+    int *type_base;
+} BbxVecGlobalStateCtx;
+
+static void bbx_vec_global_state_cb(int i, void *ctx_v) {
+    BbxVecGlobalStateCtx *c = (BbxVecGlobalStateCtx *)ctx_v;
+    int off = c->offsets[i];
+    c_get_global_agent_state(
+        c->envs[i], &c->x_base[off], &c->y_base[off], &c->z_base[off], &c->heading_base[off],
+        &c->id_base[off], &c->length_base[off], &c->width_base[off], &c->type_base[off]);
+}
+#endif
+
 static PyObject *vec_get_global_agent_state(PyObject *self, PyObject *args) {
     if (PyTuple_Size(args) != 9) {
         PyErr_SetString(PyExc_TypeError, "vec_get_global_agent_state requires 9 arguments");
@@ -829,6 +852,29 @@ static PyObject *vec_get_global_agent_state(PyObject *self, PyObject *args) {
     int *type_base = (int *)PyArray_DATA(type_array);
 
     // Iterate through environments and write to correct offsets
+#ifdef BBX_DRIVE_PARALLEL_FOR
+    if (vec->num_workers > 1 && vec->num_envs >= 8) {
+        int B = vec->num_envs;
+        int off_stack[1024];
+        int *offsets = (B <= 1024) ? off_stack : (int *)malloc((size_t)B * sizeof(int));
+        if (offsets) {
+            int offset = 0;
+            for (int i = 0; i < B; i++) {
+                offsets[i] = offset;
+                offset += ((Drive *)vec->envs[i])->active_agent_count;
+            }
+            BbxVecGlobalStateCtx gctx = {
+                (Drive **)vec->envs, offsets, x_base, y_base, z_base, heading_base,
+                id_base, length_base, width_base, type_base
+            };
+            Py_BEGIN_ALLOW_THREADS
+            BBX_DRIVE_PARALLEL_FOR(B, vec->num_workers, bbx_vec_global_state_cb, &gctx);
+            Py_END_ALLOW_THREADS
+            if (offsets != off_stack) free(offsets);
+            Py_RETURN_NONE;
+        }
+    }
+#endif
     int offset = 0;
     for (int i = 0; i < vec->num_envs; i++) {
         Drive *drive = (Drive *)vec->envs[i];
@@ -941,6 +987,36 @@ static PyObject *get_ground_truth_trajectories(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+#ifdef BBX_DRIVE_PARALLEL_FOR
+typedef struct BbxVecGtTrajCtx {
+    Drive **envs;
+    const int *agent_offsets;
+    const int *rem_agents;
+    int num_timesteps;
+    float *x_base;
+    float *y_base;
+    float *z_base;
+    float *heading_base;
+    int *valid_base;
+    int *id_base;
+    int *scenario_id_base;
+    int *is_vehicle_base;
+} BbxVecGtTrajCtx;
+
+static void bbx_vec_gt_traj_cb(int i, void *ctx_v) {
+    BbxVecGtTrajCtx *c = (BbxVecGtTrajCtx *)ctx_v;
+    int rem = c->rem_agents[i];
+    if (rem <= 0) return;
+    int aoff = c->agent_offsets[i];
+    size_t toff = (size_t)aoff * (size_t)c->num_timesteps;
+    c_get_global_ground_truth_trajectories_bounded(
+        c->envs[i], &c->x_base[toff], &c->y_base[toff], &c->z_base[toff],
+        &c->heading_base[toff], &c->valid_base[toff],
+        &c->id_base[aoff], &c->scenario_id_base[aoff],
+        &c->is_vehicle_base[aoff], rem, c->num_timesteps);
+}
+#endif
+
 static PyObject *vec_get_global_ground_truth_trajectories(PyObject *self, PyObject *args) {
     if (PyTuple_Size(args) != 9) {
         PyErr_SetString(PyExc_TypeError, "vec_get_global_ground_truth_trajectories requires 9 arguments");
@@ -995,6 +1071,45 @@ static PyObject *vec_get_global_ground_truth_trajectories(PyObject *self, PyObje
     int *scenario_id_base = (int *)PyArray_DATA(scenario_id_array);
     int *is_vehicle_base = (int *)PyArray_DATA(is_vehicle_array);
 
+#ifdef BBX_DRIVE_PARALLEL_FOR
+    if (vec->num_workers > 1 && vec->num_envs >= 8) {
+        int B = vec->num_envs;
+        int off_stack[1024];
+        int rem_stack[1024];
+        int *aoffs = (B <= 1024) ? off_stack : (int *)malloc((size_t)B * sizeof(int));
+        int *rems = (B <= 1024) ? rem_stack : (int *)malloc((size_t)B * sizeof(int));
+        if (aoffs && rems) {
+            int agent_offset = 0;
+            int active_envs = 0;
+            for (int i = 0; i < B; i++) {
+                int rem = max_agents - agent_offset;
+                if (rem <= 0) break;
+                aoffs[i] = agent_offset;
+                rems[i] = rem;
+                Drive *drive = (Drive *)vec->envs[i];
+                int written = (drive->active_agent_count < rem) ? drive->active_agent_count : rem;
+                agent_offset += written;
+                active_envs = i + 1;
+            }
+            if (active_envs > 0) {
+                BbxVecGtTrajCtx ctx = {
+                    (Drive **)vec->envs, aoffs, rems, num_timesteps,
+                    x_base, y_base, z_base, heading_base, valid_base,
+                    id_base, scenario_id_base, is_vehicle_base
+                };
+                Py_BEGIN_ALLOW_THREADS
+                BBX_DRIVE_PARALLEL_FOR(active_envs, vec->num_workers, bbx_vec_gt_traj_cb, &ctx);
+                Py_END_ALLOW_THREADS
+            }
+            if (aoffs != off_stack) free(aoffs);
+            if (rems != rem_stack) free(rems);
+            Py_RETURN_NONE;
+        }
+        if (aoffs && aoffs != off_stack) free(aoffs);
+        if (rems && rems != rem_stack) free(rems);
+    }
+#endif
+
     // Iterate through environments and write to correct offsets (clamped to buffer bounds)
     int agent_offset = 0;      // Offset for 1D arrays (id, scenario_id, is_vehicle)
     size_t traj_offset = 0;    // Offset for 2D arrays (x, y, z, heading, valid)
@@ -1036,6 +1151,28 @@ static PyObject *vec_get_road_edge_counts(PyObject *self, PyObject *args) {
     return Py_BuildValue("(ii)", total_polylines, total_points);
 }
 
+#ifdef BBX_DRIVE_PARALLEL_FOR
+typedef struct BbxVecRoadEdgesCtx {
+    Drive **envs;
+    const int *poly_offsets;
+    const int *pt_offsets;
+    float *x_base;
+    float *y_base;
+    int *lengths_base;
+    int *scenario_ids_base;
+} BbxVecRoadEdgesCtx;
+
+static void bbx_vec_road_edges_cb(int i, void *ctx_v) {
+    BbxVecRoadEdgesCtx *c = (BbxVecRoadEdgesCtx *)ctx_v;
+    c_get_road_edge_polylines(
+        c->envs[i],
+        &c->x_base[c->pt_offsets[i]],
+        &c->y_base[c->pt_offsets[i]],
+        &c->lengths_base[c->poly_offsets[i]],
+        &c->scenario_ids_base[c->poly_offsets[i]]);
+}
+#endif
+
 static PyObject *vec_get_road_edge_polylines(PyObject *self, PyObject *args) {
     if (PyTuple_Size(args) != 5) {
         PyErr_SetString(PyExc_TypeError, "vec_get_road_edge_polylines requires 5 arguments");
@@ -1061,6 +1198,39 @@ static PyObject *vec_get_road_edge_polylines(PyObject *self, PyObject *args) {
     float *y_base = (float *)PyArray_DATA((PyArrayObject *)y_arr);
     int *lengths_base = (int *)PyArray_DATA((PyArrayObject *)lengths_arr);
     int *scenario_ids_base = (int *)PyArray_DATA((PyArrayObject *)scenario_ids_arr);
+
+#ifdef BBX_DRIVE_PARALLEL_FOR
+    if (vec->num_workers > 1 && vec->num_envs >= 8) {
+        int B = vec->num_envs;
+        int po_stack[1024];
+        int pto_stack[1024];
+        int *poly_offs = (B <= 1024) ? po_stack : (int *)malloc((size_t)B * sizeof(int));
+        int *pt_offs = (B <= 1024) ? pto_stack : (int *)malloc((size_t)B * sizeof(int));
+        if (poly_offs && pt_offs) {
+            int poly_offset = 0, pt_offset = 0;
+            for (int i = 0; i < B; i++) {
+                poly_offs[i] = poly_offset;
+                pt_offs[i] = pt_offset;
+                int np, tp;
+                c_get_road_edge_counts((Drive *)vec->envs[i], &np, &tp);
+                poly_offset += np;
+                pt_offset += tp;
+            }
+            BbxVecRoadEdgesCtx rctx = {
+                (Drive **)vec->envs, poly_offs, pt_offs,
+                x_base, y_base, lengths_base, scenario_ids_base
+            };
+            Py_BEGIN_ALLOW_THREADS
+            BBX_DRIVE_PARALLEL_FOR(B, vec->num_workers, bbx_vec_road_edges_cb, &rctx);
+            Py_END_ALLOW_THREADS
+            if (poly_offs != po_stack) free(poly_offs);
+            if (pt_offs != pto_stack) free(pt_offs);
+            Py_RETURN_NONE;
+        }
+        if (poly_offs && poly_offs != po_stack) free(poly_offs);
+        if (pt_offs && pt_offs != pto_stack) free(pt_offs);
+    }
+#endif
 
     int poly_offset = 0, pt_offset = 0;
     for (int i = 0; i < vec->num_envs; i++) {

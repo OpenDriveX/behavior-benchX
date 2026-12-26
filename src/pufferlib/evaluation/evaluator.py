@@ -211,6 +211,10 @@ def _is_factory_spawn_safe(factory: Any) -> bool:
 
 
 _C_NATIVE_TRAFFIC_PLANS = (IDMPlanner.plan, ConstantVelocityPlanner.plan, ExpertPlanner.plan)
+_DETECT_UNSHARED_SKIP_TYPES = (
+    int, float, bool, str, bytes, bytearray, np.ndarray, np.generic,
+    Drive, _SubDriveView, ActionConfig,
+)
 
 
 def _detect_unshared_torch_module_info(p0: Any, p1: Any, *, max_depth: int = 3) -> tuple[int, bool]:
@@ -232,10 +236,7 @@ def _detect_unshared_torch_module_info(p0: Any, p1: Any, *, max_depth: int = 3) 
     has_cuda = False
     seen_mod_ids: set[int] = set()
     visited_pairs: set[tuple[int, int]] = set()
-    skip_types = (
-        int, float, bool, str, bytes, bytearray, np.ndarray, np.generic,
-        Drive, _SubDriveView, ActionConfig,
-    )
+    skip_types = _DETECT_UNSHARED_SKIP_TYPES
 
     def _walk(a: Any, b: Any, depth: int) -> None:
         nonlocal total_bytes, has_cuda
@@ -1598,27 +1599,83 @@ class Evaluator:
                 ego_needs_obs = any(
                     bool(getattr(ego_planners[i], "requires_observations", True)) for i in valid_slots
                 )
-                if batch_env.observations.size == 0 and (ego_needs_obs or not other_is_c_native):
+
+                # Use zero-copy slice(1, None) / slice(0, -1) when ego is at index 0 or N-1
+                # instead of boolean mask indexing (avoids ~65 GB of obs copies across 2,000 maps).
+                other_selectors: List[Any] = [None] * B
+                other_needs_obs = False
+                if not other_is_c_native:
+                    for i in valid_slots:
+                        op_i = other_planners[i]
+                        n_ag = sub_views[i].num_agents
+                        if op_i is not None and n_ag > 1:
+                            if getattr(type(op_i), "plan", None) not in _C_NATIVE_TRAFFIC_PLANS:
+                                ea = int(ego_action_indices[i])
+                                if ea == 0:
+                                    other_selectors[i] = slice(1, None)
+                                elif ea == n_ag - 1:
+                                    other_selectors[i] = slice(0, -1)
+                                else:
+                                    m = np.ones(n_ag, dtype=bool)
+                                    m[ea] = False
+                                    other_selectors[i] = m
+                                if bool(getattr(op_i, "requires_observations", True)):
+                                    other_needs_obs = True
+
+                if batch_env.observations.size == 0 and (ego_needs_obs or other_needs_obs):
                     known_skip_obs = False
                     continue
 
-                if other_is_c_native and not ego_needs_obs:
+                if not ego_needs_obs and not other_needs_obs:
                     binding.vec_set_skip_observations(batch_env.c_envs, 1)
-                    if not known_skip_obs and observed_other_planner:
+                    if not known_skip_obs and observed_other_planner and other_is_c_native:
                         known_skip_obs = True
                         if self.config.batch_size == "auto":
                             batch_size, c_workers = self._resolve_wavefront_params(
                                 total_n, skip_observations=True
                             )
+                elif not other_is_c_native and not other_needs_obs and ego_needs_obs and batch_env.observations.size > 0:
+                    binding.vec_set_obs_ego_only_per_env(batch_env.c_envs, ego_action_indices)
 
-                other_masks: List[Optional[np.ndarray]] = [None] * B
-                if not other_is_c_native:
-                    for i in valid_slots:
-                        if other_planners[i] is not None and sub_views[i].num_agents > 1:
-                            if getattr(type(other_planners[i]), "plan", None) not in _C_NATIVE_TRAFFIC_PLANS:
-                                m = np.ones(sub_views[i].num_agents, dtype=bool)
-                                m[int(ego_action_indices[i])] = False
-                                other_masks[i] = m
+                # Parallel C++ map preload + batched wavefront adapter when all ego planners are SMARTPlanners
+                smart_adapter = None
+                if len(valid_slots) >= 2:
+                    from pufferlib.planning.smart import (
+                        SMARTPlanner as _SMARTPlannerCls,
+                        _WavefrontSMARTAdapter,
+                        _preload_smart_maps_batch,
+                    )
+
+                    p0 = ego_planners[valid_slots[0]]
+                    if type(p0) is _SMARTPlannerCls and all(
+                        type(ego_planners[i]) is _SMARTPlannerCls
+                        and ego_planners[i].map_codebook is p0.map_codebook
+                        and ego_planners[i].config.num_historical_steps == p0.config.num_historical_steps
+                        for i in valid_slots
+                    ):
+                        to_load_slots = [i for i in valid_slots if not ego_planners[i]._map_loaded]
+                        if to_load_slots:
+                            bpaths = []
+                            for i in to_load_slots:
+                                pi = ego_planners[i]
+                                penv = pi.env
+                                midx = pi.map_env_index
+                                mid = penv.map_ids[midx] if hasattr(penv, "map_ids") and len(penv.map_ids) > midx else 0
+                                bpaths.append(os.path.join(penv.data_root, penv.split, f"map_{mid:06d}.bin"))
+                            loaded = _preload_smart_maps_batch(
+                                bpaths, p0.map_codebook, T_hist=int(p0.config.num_historical_steps)
+                            )
+                            for i, (bkey, mdata, objs) in zip(to_load_slots, loaded):
+                                if bkey is not None and mdata is not None:
+                                    pi = ego_planners[i]
+                                    pi.map_data = mdata
+                                    pi._scenario_objects = objs
+                                    pi._map_loaded = True
+                                    pi._loaded_bin_key = bkey
+                        if not is_discrete:
+                            smart_adapter = _WavefrontSMARTAdapter.try_create(
+                                batch_env, ego_planners, valid_slots, ego_action_indices
+                            )
 
                 batch_state = binding.vec_eval_batch_create(
                     batch_env.c_envs,
@@ -1632,45 +1689,112 @@ class Evaluator:
                     active_mask[i] = 1
                 failed_slots: set[int] = set()
                 plan_time_ms = np.zeros((B,), dtype=np.float64)
+                ego_action_list = ego_action_indices.tolist()
+                has_obs_buf = batch_env.observations.size > 0
+                pass_ego_obs = has_obs_buf and ego_needs_obs
+                pass_other_obs = has_obs_buf and other_needs_obs
+                neutral_fill = neutral_disc_idx if is_discrete else 0.0
+                valid_slots_set = set(valid_slots)
+                ego_obs_views = [
+                    sub_views[i].observations[ego_action_list[i]] if (pass_ego_obs and i in valid_slots_set) else None
+                    for i in range(B)
+                ]
+                _perf_counter = time.perf_counter
 
                 for step_idx in range(self.config.episode_length):
-                    active_indices = np.flatnonzero(active_mask)
-                    if active_indices.size == 0:
+                    active_indices = np.flatnonzero(active_mask).tolist()
+                    if not active_indices:
                         break
+
+                    if smart_adapter is not None:
+                        sa_res = smart_adapter.step(step_idx, active_mask)
+                        if sa_res is None:
+                            smart_adapter = None
+                        else:
+                            if step_idx == 0 and other_is_c_native and not other_needs_obs:
+                                binding.vec_set_skip_observations(batch_env.c_envs, 1)
+                            ego_acts_b, sa_slots, per_env_ms, sa_failed = sa_res
+                            for fi in sa_failed:
+                                orig_local = loaded_slots[fi]
+                                log.error(
+                                    "Error evaluating map %d (ID %d) in batched SMART wavefront",
+                                    idx + orig_local,
+                                    chunk_map_ids[orig_local],
+                                )
+                                active_mask[fi] = 0
+                                failed_slots.add(fi)
+                                sub_views[fi].actions.fill(neutral_fill)
+                            for k_sa, i in enumerate(sa_slots):
+                                sv = sub_views[i]
+                                sv.tick = step_idx
+                                ego_a = ego_action_list[i]
+                                om = other_selectors[i]
+                                if not other_is_c_native and om is None:
+                                    sv.actions.fill(neutral_fill)
+                                sv.actions[ego_a] = ego_acts_b[k_sa]
+                                plan_time_ms[i] += per_env_ms
+                                if om is not None:
+                                    orig_local = loaded_slots[i]
+                                    try:
+                                        other_obs = sv.observations[om] if pass_other_obs else None
+                                        other_act = other_planners[i].plan(current_step=step_idx, obs=other_obs)
+                                        if isinstance(other_act, np.ndarray) and other_act.ndim == 2:
+                                            sv.actions[om] = other_act
+                                        else:
+                                            sv.actions[om] = np.atleast_2d(other_act)
+                                    except Exception:
+                                        log.exception(
+                                            "Error evaluating map %d (ID %d)",
+                                            idx + orig_local,
+                                            chunk_map_ids[orig_local],
+                                        )
+                                        active_mask[i] = 0
+                                        failed_slots.add(i)
+                                        sv.actions.fill(neutral_fill)
+                            if not active_mask.any():
+                                break
+                            n_rem = binding.vec_eval_batch_step(
+                                batch_state, None, None, active_mask, step_idx, c_workers,
+                                None, None, None, None,
+                            )
+                            if failed_slots:
+                                for fi in failed_slots:
+                                    active_mask[fi] = 0
+                            if n_rem == 0 or not active_mask.any():
+                                break
+                            continue
 
                     for i in active_indices:
                         sv = sub_views[i]
                         sv.tick = step_idx
-                        ego_a = int(ego_action_indices[i])
-                        if not other_is_c_native:
-                            sv.actions.fill(neutral_disc_idx if is_discrete else 0)
-                        ego_obs_i = (
-                            None
-                            if (batch_env.observations.size == 0 or not ego_needs_obs)
-                            else sv.observations[ego_a]
-                        )
+                        ego_a = ego_action_list[i]
+                        om = other_selectors[i]
+                        if not other_is_c_native and om is None:
+                            sv.actions.fill(neutral_fill)
+                        ego_obs_i = ego_obs_views[i]
                         orig_local = loaded_slots[i]
                         try:
-                            t0 = time.perf_counter()
+                            t0 = _perf_counter()
                             act = ego_planners[i].plan(
                                 current_step=step_idx, obs=ego_obs_i, extract_trajectories=False
                             )
-                            plan_time_ms[i] += (time.perf_counter() - t0) * 1000.0
+                            plan_time_ms[i] += (_perf_counter() - t0) * 1000.0
                             if is_discrete:
                                 sv.actions[ego_a] = int(np.asarray(act).reshape(-1)[0])
                             else:
-                                sv.actions[ego_a, :] = act
+                                sv.actions[ego_a] = act
 
-                            om = other_masks[i]
                             if om is not None:
-                                other_obs = sv.observations[om]
+                                other_obs = sv.observations[om] if pass_other_obs else None
                                 other_act = other_planners[i].plan(current_step=step_idx, obs=other_obs)
                                 if is_discrete:
                                     sv.actions[om] = np.asarray(other_act, dtype=np.int32).reshape(
                                         sv.actions[om].shape
                                     )
+                                elif isinstance(other_act, np.ndarray) and other_act.ndim == 2:
+                                    sv.actions[om] = other_act
                                 else:
-                                    sv.actions[om, :] = np.atleast_2d(other_act)
+                                    sv.actions[om] = np.atleast_2d(other_act)
                         except Exception:
                             log.exception(
                                 "Error evaluating map %d (ID %d)",
@@ -1678,11 +1802,8 @@ class Evaluator:
                                 chunk_map_ids[orig_local],
                             )
                             active_mask[i] = 0
-                            failed_slots.add(int(i))
-                            if is_discrete:
-                                sv.actions.fill(neutral_disc_idx)
-                            else:
-                                sv.actions.fill(0.0)
+                            failed_slots.add(i)
+                            sv.actions.fill(neutral_fill)
                             continue
 
                     if not active_mask.any():
@@ -1836,30 +1957,37 @@ class Evaluator:
                 binding.vec_set_skip_observations(batch_env.c_envs, 1)
                 batch_env.reset()
 
-                sub_handles, sub_cap = binding.vec_create_subview_handles(batch_env.c_envs)
+                need_sub_views = (c_native_traffic is None) or any(
+                    chunk_ego_reqs[loaded_slots[i]] != 0 for i in range(B)
+                )
                 ego_action_indices = np.full((B,), -1, dtype=np.int32)
                 valid_slots: List[int] = []
-                for i in range(B):
-                    orig_local = loaded_slots[i]
-                    req_ego = chunk_ego_reqs[orig_local]
-                    sv = _SubDriveView(batch_env, sub_handles[i], sub_cap, i, human_agent_idx=req_ego)
-                    sub_views.append(sv)
-                    if req_ego == 0:
-                        ego_action_indices[i] = 0
-                        valid_slots.append(i)
-                    else:
-                        active_idx = binding.vec_get_active_agent_indices(sv.c_envs, 0)
-                        try:
-                            pos = list(active_idx).index(req_ego)
-                        except ValueError:
-                            log.warning(
-                                "Ego entity %d not in active agents for map %d, skipping",
-                                req_ego,
-                                chunk_map_ids[orig_local],
-                            )
-                            continue
-                        ego_action_indices[i] = pos
-                        valid_slots.append(i)
+                if need_sub_views:
+                    sub_handles, sub_cap = binding.vec_create_subview_handles(batch_env.c_envs)
+                    for i in range(B):
+                        orig_local = loaded_slots[i]
+                        req_ego = chunk_ego_reqs[orig_local]
+                        sv = _SubDriveView(batch_env, sub_handles[i], sub_cap, i, human_agent_idx=req_ego)
+                        sub_views.append(sv)
+                        if req_ego == 0:
+                            ego_action_indices[i] = 0
+                            valid_slots.append(i)
+                        else:
+                            active_idx = binding.vec_get_active_agent_indices(sv.c_envs, 0)
+                            try:
+                                pos = list(active_idx).index(req_ego)
+                            except ValueError:
+                                log.warning(
+                                    "Ego entity %d not in active agents for map %d, skipping",
+                                    req_ego,
+                                    chunk_map_ids[orig_local],
+                                )
+                                continue
+                            ego_action_indices[i] = pos
+                            valid_slots.append(i)
+                else:
+                    ego_action_indices.fill(0)
+                    valid_slots = list(range(B))
 
                 if not valid_slots:
                     for k in range(chunk_start, chunk_end):
@@ -1913,14 +2041,22 @@ class Evaluator:
                 if retry_with_obs:
                     continue
 
-                other_masks: List[Optional[np.ndarray]] = [None] * B
+                other_selectors: List[Any] = [None] * B
                 if not other_is_c_native:
                     for i in valid_slots:
-                        if other_planners[i] is not None and sub_views[i].num_agents > 1:
-                            if getattr(type(other_planners[i]), "plan", None) not in _C_NATIVE_TRAFFIC_PLANS:
-                                m = np.ones(sub_views[i].num_agents, dtype=bool)
-                                m[int(ego_action_indices[i])] = False
-                                other_masks[i] = m
+                        op_i = other_planners[i]
+                        n_ag = sub_views[i].num_agents
+                        if op_i is not None and n_ag > 1:
+                            if getattr(type(op_i), "plan", None) not in _C_NATIVE_TRAFFIC_PLANS:
+                                ea = int(ego_action_indices[i])
+                                if ea == 0:
+                                    other_selectors[i] = slice(1, None)
+                                elif ea == n_ag - 1:
+                                    other_selectors[i] = slice(0, -1)
+                                else:
+                                    m = np.ones(n_ag, dtype=bool)
+                                    m[ea] = False
+                                    other_selectors[i] = m
 
                 if hasattr(batch_planner, "reset_batch") and callable(batch_planner.reset_batch):
                     batch_planner.reset_batch(batch_env, list(batch_env.map_ids), ego_action_indices)
@@ -1981,8 +2117,8 @@ class Evaluator:
                         ego_actions_c = np.ascontiguousarray(ego_actions, dtype=np.float32).reshape(B, 2)
 
                     if not other_is_c_native:
-                        for i in np.flatnonzero(active_mask):
-                            om = other_masks[i]
+                        for i in np.flatnonzero(active_mask).tolist():
+                            om = other_selectors[i]
                             if om is not None:
                                 sv = sub_views[i]
                                 other_act = other_planners[i].plan(
@@ -1990,8 +2126,10 @@ class Evaluator:
                                 )
                                 if is_discrete:
                                     sv.actions[om] = np.asarray(other_act, dtype=np.int32).reshape(sv.actions[om].shape)
+                                elif isinstance(other_act, np.ndarray) and other_act.ndim == 2:
+                                    sv.actions[om] = other_act
                                 else:
-                                    sv.actions[om, :] = np.atleast_2d(other_act)
+                                    sv.actions[om] = np.atleast_2d(other_act)
 
                     n_rem = binding.vec_eval_batch_step(
                         batch_state,
@@ -2275,6 +2413,9 @@ class Evaluator:
             ego_agent_idx: Which active agent to treat as ego (position in active_agent_indices).
         """
         map_start_time = time.perf_counter()
+        env = None
+        ego_planner = None
+        other_planner = None
         try:
             # Create environment
             env = self._create_env(map_id, human_agent_idx=ego_agent_idx)
@@ -2299,6 +2440,7 @@ class Evaluator:
                     except ValueError:
                         log.warning("Ego entity %d not in active agents for map %d, skipping", ego_agent_idx, map_id)
                         env.close()
+                        env = None
                         return None, []
 
             # Fast zero-Python-loop C path for known pure-C registry configs (IDM/CV/PDM vs IDM/CV):
@@ -2400,6 +2542,7 @@ class Evaluator:
                     component_names, component_totals, component_totals_raw, ep_res,
                 )
                 env.close()
+                env = None
                 metrics.total_time_s = time.perf_counter() - map_start_time
                 if len(component_names) > 0:
                     metrics.reward_components = {
@@ -2981,16 +3124,17 @@ class Evaluator:
                     ego_planner.batch_env.close()
                 if hasattr(ego_planner, 'pdm') and hasattr(ego_planner.pdm, 'batch_env'):
                     ego_planner.pdm.batch_env.close()
+            ego_planner = None
             if other_planner is not None and hasattr(other_planner, 'close') and callable(other_planner.close):
                 other_planner.close()
+            other_planner = None
             env.close()
+            env = None
 
             # Periodic lightweight GC sweep only (every 256 maps). Avoids ~75 ms
             # full-heap gc.collect() + CUDA allocator synchronize/flush on every map,
             # which previously added 97–180 s of pure overhead on 2,000-map evals.
-            del ego_planner, planners
-            if other_planner is not None:
-                del other_planner
+            del planners
             if ensemble is not None:
                 del ensemble
             if (map_idx + 1) % 256 == 0:
@@ -3017,6 +3161,22 @@ class Evaluator:
         except Exception as e:
             log.exception("Error evaluating map %d (ID %d)", map_idx, map_id)
             return None, []
+        finally:
+            if ego_planner is not None:
+                self._safe_close_planner(ego_planner)
+                if not (hasattr(ego_planner, "close") and callable(ego_planner.close)):
+                    if hasattr(ego_planner, "pdm") and hasattr(ego_planner.pdm, "batch_env"):
+                        try:
+                            ego_planner.pdm.batch_env.close()
+                        except Exception:
+                            log.exception("Error closing ego_planner.pdm.batch_env")
+            if other_planner is not None:
+                self._safe_close_planner(other_planner)
+            if env is not None:
+                try:
+                    env.close()
+                except Exception:
+                    log.exception("Error closing Drive env in _evaluate_map cleanup")
 
     def _count_visible_agents(self, state: Dict) -> int:
         """Count agents that are visible (not removed, not at -10000)."""

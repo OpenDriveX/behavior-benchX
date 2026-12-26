@@ -123,9 +123,9 @@ class WaymoBinaryDataset(Dataset):
             self._motion_handles = None
         else:
             self.motion_codebook_veh = codebook_veh
-            _, _, _, _, _, h_veh = _get_codebook_blas_views(cb_map["veh"])
-            _, _, _, _, _, h_ped = _get_codebook_blas_views(cb_map["ped"])
-            _, _, _, _, _, h_cyc = _get_codebook_blas_views(cb_map["cyc"])
+            _, _, _, _, _, h_veh = _get_codebook_blas_views(cb_map["veh"], ensure_live=True)
+            _, _, _, _, _, h_ped = _get_codebook_blas_views(cb_map["ped"], ensure_live=True)
+            _, _, _, _, _, h_cyc = _get_codebook_blas_views(cb_map["cyc"], ensure_live=True)
             self._motion_handles = (h_veh, h_ped, h_cyc) if (h_veh > 0 and h_ped > 0 and h_cyc > 0) else None
 
     def __len__(self):
@@ -306,6 +306,8 @@ class WaymoBinaryDataset(Dataset):
                 "traj_pos": pt_traj_pos[m0:m1],
                 "polygon_idx": pt_pl_idx[m0:m1],
             }
+            if a1 > a0:
+                data._center_pos = agent_center_pos[a0].numpy().copy()
             out_map[ds_idx] = data
         return out_map
 
