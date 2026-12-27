@@ -1202,8 +1202,6 @@ def process_all_maps(
         max_maps: Maximum number of maps to process
         num_workers: Number of parallel workers (defaults to cpu_count())
     """
-    from pathlib import Path
-
     # Create the binaries directory if it doesn't exist
     # binary_dir = Path("resources/drive/binaries")
     binary_dir.mkdir(parents=True, exist_ok=True)
@@ -1256,7 +1254,6 @@ def process_all_maps(
                 print(f"  {name}: {error}")
 
         # Renumber remaining files to be sequential (no gaps)
-        import os as _os
         existing = sorted(binary_dir.glob("map_*.bin"))
         # Move to temp names first to avoid collisions
         for idx, path in enumerate(existing):

@@ -10,17 +10,15 @@ Uses the C compute_observations() via binding for exact 1:1 observation matching
 with the training environment.
 """
 
-import json
 import logging
 import math
 import os
 import tempfile
-from typing import List, Type
+from typing import Type
 
 import numpy as np
 import torch
 
-from nuplan.common.actor_state.ego_state import EgoState
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.simulation.observation.observation_type import (

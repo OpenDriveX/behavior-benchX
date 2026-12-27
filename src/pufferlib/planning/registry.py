@@ -14,10 +14,7 @@ import ast
 import configparser
 import os
 from collections import defaultdict
-from functools import partial
 from typing import Any, Dict, Optional
-
-import numpy as np
 
 from pufferlib.planning.base import BasePlanner
 from pufferlib.planning.adapters import ClassicObsView

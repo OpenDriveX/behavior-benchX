@@ -12,14 +12,12 @@ temporal coherence for when PPO resumes control.
 """
 
 import logging
-import math
 from dataclasses import dataclass, field
 from typing import List, Type
 
 import numpy as np
 import torch
 
-from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.simulation.observation.observation_type import (
     DetectionsTracks,
@@ -34,7 +32,7 @@ from nuplan.planning.simulation.trajectory.abstract_trajectory import (
     AbstractTrajectory,
 )
 
-from .planner import PufferDrivePlanner, _MockDriveEnv, ACCEL_VALUES, STEER_VALUES, NUM_STEER
+from .planner import PufferDrivePlanner, _MockDriveEnv
 from .pdm_planner import PDMNuPlanPlanner  # wraps tuplan_garage PDMClosedPlanner
 from .trajectory_filler import build_trajectory
 
@@ -356,47 +354,9 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
 
     def _compute_epistemic_mi(self, all_logits) -> float:
         """Compute epistemic uncertainty as mutual information across ensemble members."""
-        if not all_logits:
-            return 0.0
-        if isinstance(all_logits[0], torch.distributions.Normal):
-            means = torch.stack([dist.mean for dist in all_logits], dim=0)
-            return float(means.var(dim=0, unbiased=False).sum(dim=-1).mean().item())
-        # Collect softmax probabilities from each member
-        all_probs = []
-        for logits in all_logits:
-            if isinstance(logits, (list, tuple)):
-                # Multi-head: concatenate
-                probs = [torch.softmax(l, dim=-1) for l in logits]
-            else:
-                probs = [torch.softmax(logits, dim=-1)]
-            all_probs.append(probs)
+        from pufferlib.evaluation.uncertainty import compute_epistemic
 
-        # Compute MI per head
-        total_mi = 0.0
-        num_heads = len(all_probs[0])
-
-        for head_idx in range(num_heads):
-            head_probs = [member[head_idx] for member in all_probs]
-            stacked = torch.stack(head_probs, dim=0)  # (K, batch, num_actions)
-
-            # Mean probability across ensemble
-            mean_probs = stacked.mean(dim=0)  # (batch, num_actions)
-
-            # Entropy of mean: H(p_bar)
-            entropy_mean = -torch.sum(
-                mean_probs * torch.log(mean_probs + 1e-10), dim=-1
-            ).mean().item()
-
-            # Mean entropy: mean(H(p_k))
-            member_entropies = -torch.sum(
-                stacked * torch.log(stacked + 1e-10), dim=-1
-            )  # (K, batch)
-            mean_entropy = member_entropies.mean().item()
-
-            # MI = H(p_bar) - mean(H(p_k))
-            total_mi += max(0.0, entropy_mean - mean_entropy)
-
-        return total_mi
+        return compute_epistemic(all_logits)
 
     def _should_use_pdm(self, epistemic: float, value_var: float) -> bool:
         """Decide whether to use PDM based on PDM's own confidence.

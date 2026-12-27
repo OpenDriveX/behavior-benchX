@@ -13,10 +13,8 @@ This enables using the C compute_observations() for exact 1:1 observation matchi
 
 import math
 import struct
-from typing import List, Tuple
+from typing import List
 
-import numpy as np
-from nuplan.common.actor_state.ego_state import EgoState
 from nuplan.common.actor_state.state_representation import Point2D
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.common.maps.abstract_map import AbstractMap, SemanticMapLayer

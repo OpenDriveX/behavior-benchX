@@ -12,8 +12,7 @@ import logging
 import math
 import os
 import tempfile
-from collections import defaultdict
-from typing import List, Type
+from typing import Type
 
 import numpy as np
 import torch
@@ -143,8 +142,6 @@ class SMARTNuPlanPlanner(AbstractPlanner):
     def compute_planner_trajectory(
         self, current_input: PlannerInput
     ) -> AbstractTrajectory:
-        from pufferlib.prediction.trajectory_tokenizer import compute_token_data
-
         history = current_input.history
         ego_state = history.ego_states[-1]
         observation = history.observations[-1]
