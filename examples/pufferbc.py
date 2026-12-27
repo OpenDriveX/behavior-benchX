@@ -22,8 +22,6 @@ Usage:
 """
 
 import os
-import sys
-import math
 import argparse
 import logging
 import time

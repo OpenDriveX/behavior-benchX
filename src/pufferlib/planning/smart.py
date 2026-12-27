@@ -15,8 +15,8 @@ import math
 import os
 import stat
 from collections import OrderedDict
-from dataclasses import dataclass, field
-from typing import Optional, Tuple
+from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 import torch
@@ -84,6 +84,294 @@ def _get_smart_cl_fused_ops():
         except (ImportError, AttributeError):
             _SMART_CL_FUSED_OPS = (None, None)
     return _SMART_CL_FUSED_OPS
+
+
+def _is_cuda_device(device) -> tuple[bool, bool]:
+    """Return ``(is_cuda, needs_device_move)`` for ``torch.device`` or string."""
+    if isinstance(device, torch.device):
+        is_cuda = device.type == "cuda"
+        return is_cuda, is_cuda or str(device).strip().lower() != "cpu"
+    dev_s = str(device).strip().lower()
+    is_cuda = dev_s.startswith("cuda")
+    return is_cuda, is_cuda or dev_s != "cpu"
+
+
+def _halve_chunk_on_oom(actual_chunk: int) -> int:
+    next_chunk = max(1, actual_chunk // 2)
+    return (next_chunk // 8) * 8 if next_chunk >= 8 else next_chunk
+
+
+def _apply_p_controller(
+    out: np.ndarray,
+    out_indices,
+    tgt_x: np.ndarray,
+    tgt_y: np.ndarray,
+    cur_x: np.ndarray,
+    cur_y: np.ndarray,
+    cur_h: np.ndarray,
+    cur_spd: np.ndarray,
+    dt: float,
+    max_accel: float,
+) -> None:
+    """Write ``(acceleration, steering)`` P-controller actions for valid targets."""
+    dx = tgt_x - cur_x
+    dy = tgt_y - cur_y
+    dist = np.sqrt(dx * dx + dy * dy)
+    active = (tgt_x >= -9000.0) & (tgt_y >= -9000.0) & (dist >= 1e-4)
+    if not np.any(active):
+        return
+    adx, ady, adist = dx[active], dy[active], dist[active]
+    desired_heading = np.arctan2(ady, adx)
+    heading_error = (desired_heading - cur_h[active] + np.pi) % (2.0 * np.pi) - np.pi
+    steering = np.clip(heading_error * 2.0, -1.0, 1.0)
+    desired_speed = adist / dt
+    required_accel = (desired_speed - cur_spd[active]) / dt
+    acceleration = np.clip(required_accel / max_accel, -1.0, 1.0)
+    dst = active if out_indices is None else out_indices[active]
+    out[dst, 0] = acceleration
+    out[dst, 1] = steering
+
+
+_PT_SLAB_KEYS = (
+    "orientation", "token_idx", "type", "pl_type", "side",
+    "pt_valid_mask", "pt_pred_mask", "pt_target_mask",
+)
+
+
+def _slice_map_slab(master: dict, planners, slots: list[int], cache: dict, nw: int, max_cache: int = 32) -> dict:
+    """Return zero-copy (contiguous) or C++-gathered map slab for ``slots``."""
+    key = tuple(slots)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    pt_ptr_all = master["pt_ptr"]
+    K_c = len(slots)
+    if K_c == 1:
+        s0 = slots[0]
+        md = planners[s0].map_data
+        slab = {
+            "K": 1,
+            "pt_starts": pt_ptr_all[s0:s0 + 1],
+            "pt_ends": pt_ptr_all[s0 + 1:s0 + 2],
+            "pt_token": md["pt_token"],
+            "polygon_idx": md["token2pl_edge_index"][1],
+        }
+    elif all(slots[i] + 1 == slots[i + 1] for i in range(K_c - 1)):
+        s0, s1 = slots[0], slots[-1] + 1
+        p0, p1 = int(pt_ptr_all[s0].item()), int(pt_ptr_all[s1].item())
+        pt_counts = master["pt_counts"][s0:s1]
+        counts_sub = master["pt_counts_list"][s0:s1]
+        slab = {
+            "K": K_c,
+            "pt_starts": pt_ptr_all[s0:s1],
+            "pt_ends": pt_ptr_all[s0 + 1:s1 + 1],
+            "polygon_idx": master["polygon_idx"][p0:p1],
+            "num_nodes": pt_counts,
+            "batch": torch.arange(K_c, dtype=torch.int64).repeat_interleave(pt_counts),
+            "ptr": pt_ptr_all[s0:s1 + 1] - p0,
+            "max_nodes": max(counts_sub) if counts_sub else 0,
+            **{k: master[k][p0:p1] for k in _PT_SLAB_KEYS},
+        }
+    else:
+        _, gather_map_op = _get_smart_cl_fused_ops()
+        slots_t = torch.tensor(slots, dtype=torch.int64)
+        pt_starts = pt_ptr_all.index_select(0, slots_t)
+        pt_ends = pt_ptr_all.index_select(0, slots_t + 1)
+        (
+            o_orient, o_tok, o_type, o_pl_type, o_side,
+            o_valid, o_pred, o_target, o_poly, pt_counts, pt_batch, pt_ptr,
+        ) = gather_map_op(
+            *(master[k] for k in _PT_SLAB_KEYS),
+            master["polygon_idx"],
+            pt_starts, pt_ends, nw,
+        )
+        counts_sub = [master["pt_counts_list"][s] for s in slots]
+        slab = {
+            "K": K_c,
+            "pt_starts": pt_starts,
+            "pt_ends": pt_ends,
+            "orientation": o_orient,
+            "token_idx": o_tok,
+            "type": o_type,
+            "pl_type": o_pl_type,
+            "side": o_side,
+            "pt_valid_mask": o_valid,
+            "pt_pred_mask": o_pred,
+            "pt_target_mask": o_target,
+            "polygon_idx": o_poly,
+            "num_nodes": pt_counts,
+            "batch": pt_batch,
+            "ptr": pt_ptr,
+            "max_nodes": max(counts_sub) if counts_sub else 0,
+        }
+    if len(cache) < max_cache:
+        cache[key] = slab
+    return slab
+
+
+def _build_smart_batch_data(
+    actual_chunk: int,
+    M_tot: int,
+    position, heading, velocity, valid_mask, agent_type, shape_t, category,
+    agent_valid_mask, token_pos, token_heading, token_idx,
+    agent_batch, batch_ptr, av_indices, c_pt_pos, c_pt_traj, slab: dict,
+    device, needs_dev_move: bool,
+):
+    """Assemble HeteroData (chunk=1) or zero-copy Batch (chunk>1) and move to device."""
+    ag_dict = {
+        "position": position,
+        "heading": heading,
+        "velocity": velocity,
+        "valid_mask": valid_mask,
+        "type": agent_type,
+        "shape": shape_t,
+        "category": category,
+        "token_pos": token_pos,
+        "token_heading": token_heading,
+        "token_idx": token_idx,
+        "agent_valid_mask": agent_valid_mask,
+    }
+    if actual_chunk == 1:
+        pt_src = slab["pt_token"]
+        pt_store = NodeStore({
+            "position": c_pt_pos,
+            **{k: pt_src[k] for k in _PT_SLAB_KEYS},
+            "num_nodes": pt_src["num_nodes"],
+            "traj_pos": c_pt_traj,
+            "polygon_idx": slab["polygon_idx"],
+        })
+        ag_store = NodeStore({**ag_dict, "num_nodes": M_tot, "av_index": int(av_indices[0].item())})
+        batch_data = HeteroData({"agent": ag_store, "pt_token": pt_store})
+    else:
+        ag_counts = batch_ptr[1:] - batch_ptr[:-1]
+        ag_store = NodeStore({
+            **ag_dict,
+            "num_nodes": ag_counts,
+            "av_index": av_indices,
+            "batch": agent_batch,
+            "ptr": batch_ptr,
+        })
+        pt_store = NodeStore({
+            "position": c_pt_pos,
+            **{k: slab[k] for k in _PT_SLAB_KEYS},
+            "num_nodes": slab["num_nodes"],
+            "traj_pos": c_pt_traj,
+            "polygon_idx": slab["polygon_idx"],
+            "batch": slab["batch"],
+            "ptr": slab["ptr"],
+        })
+        pt_ptr_c = slab["ptr"]
+        batch_data = Batch(
+            {"agent": ag_store, "pt_token": pt_store},
+            num_graphs=actual_chunk,
+            slice_dict={
+                "agent": {k: batch_ptr for k in ag_dict},
+                "pt_token": {
+                    "position": pt_ptr_c,
+                    **{k: pt_ptr_c for k in _PT_SLAB_KEYS},
+                    "traj_pos": pt_ptr_c,
+                    "polygon_idx": pt_ptr_c,
+                },
+            },
+            max_graph_nodes={
+                "agent": int(ag_counts.max().item()) if actual_chunk > 0 else 0,
+                "pt_token": slab["max_nodes"],
+            },
+        )
+    return batch_data.to(device) if needs_dev_move else batch_data
+
+
+class _FlatSMARTBatchMixin:
+    """Shared time-major flat history/state buffer management for batched SMART controllers."""
+
+    @property
+    def max_steps(self) -> int:
+        return self._flat_max_steps
+
+    def _init_flat_buffers(self, total_agents: int, alloc_flat: bool = False, max_steps: int = 200) -> None:
+        self._state_cap = 0
+        self._all_x = self._all_y = self._all_z = self._all_h = None
+        self._all_ids = self._all_len = self._all_wid = self._all_type = None
+        self._flat_max_steps = max_steps
+        self._flat_hx = self._flat_hy = self._flat_hh = None
+        self._flat_hvx = self._flat_hvy = self._flat_hvalid = None
+        self._flat_width = self._flat_length = self._flat_atype = None
+        self._flat_tensors = None
+        self._flat_num_steps = 0
+        self._flat_pred_step = -1
+        if alloc_flat:
+            self._ensure_state_buffers(total_agents)
+            self._alloc_flat_history(total_agents)
+
+    def _ensure_state_buffers(self, total_agents: int) -> None:
+        if self._state_cap == total_agents and self._all_x is not None:
+            return
+        self._state_cap = total_agents
+        self._all_x = np.empty(total_agents, dtype=np.float32)
+        self._all_y = np.empty(total_agents, dtype=np.float32)
+        self._all_z = np.empty(total_agents, dtype=np.float32)
+        self._all_h = np.empty(total_agents, dtype=np.float32)
+        self._all_ids = np.empty(total_agents, dtype=np.int32)
+        self._all_len = np.empty(total_agents, dtype=np.float32)
+        self._all_wid = np.empty(total_agents, dtype=np.float32)
+        self._all_type = np.empty(total_agents, dtype=np.int32)
+
+    def _alloc_flat_history(self, total_agents: int) -> None:
+        ms = self._flat_max_steps
+        self._flat_hx = np.zeros((ms, total_agents), dtype=np.float32)
+        self._flat_hy = np.zeros((ms, total_agents), dtype=np.float32)
+        self._flat_hh = np.zeros((ms, total_agents), dtype=np.float32)
+        self._flat_hvx = np.zeros((ms, total_agents), dtype=np.float32)
+        self._flat_hvy = np.zeros((ms, total_agents), dtype=np.float32)
+        self._flat_hvalid = np.zeros((ms, total_agents), dtype=bool)
+        self._flat_width = np.zeros(total_agents, dtype=np.float32)
+        self._flat_length = np.zeros(total_agents, dtype=np.float32)
+        self._flat_atype = np.zeros(total_agents, dtype=np.int32)
+        self._refresh_flat_tensor_views()
+
+    def _refresh_flat_tensor_views(self) -> None:
+        self._flat_tensors = tuple(
+            torch.from_numpy(a)
+            for a in (
+                self._flat_hx, self._flat_hy, self._flat_hh,
+                self._flat_hvx, self._flat_hvy, self._flat_hvalid,
+                self._flat_width, self._flat_length, self._flat_atype,
+            )
+        )
+
+    def _ensure_flat_step_capacity(self, t_slot: int) -> None:
+        if t_slot < self._flat_max_steps:
+            return
+        new_cap = max(self._flat_max_steps * 2, t_slot + 16)
+        n_ag = self._flat_hx.shape[1]
+        old_cap = self._flat_max_steps
+        for attr, dtype in (
+            ("_flat_hx", np.float32), ("_flat_hy", np.float32), ("_flat_hh", np.float32),
+            ("_flat_hvx", np.float32), ("_flat_hvy", np.float32), ("_flat_hvalid", bool),
+        ):
+            new_arr = np.zeros((new_cap, n_ag), dtype=dtype)
+            new_arr[:old_cap] = getattr(self, attr)
+            setattr(self, attr, new_arr)
+        self._flat_max_steps = new_cap
+        self._refresh_flat_tensor_views()
+
+    def _append_flat_live_step(self, all_x, all_y, all_h, all_wid, all_len, all_type, dt: float) -> None:
+        t_slot = self._flat_num_steps
+        self._ensure_flat_step_capacity(t_slot)
+        self._flat_hx[t_slot] = all_x
+        self._flat_hy[t_slot] = all_y
+        self._flat_hh[t_slot] = all_h
+        self._flat_width[:] = all_wid
+        self._flat_length[:] = all_len
+        self._flat_atype[:] = all_type
+        v_now = (all_x > -9000.0) & (all_y > -9000.0) & (all_wid > 0.0) & (all_len > 0.0)
+        self._flat_hvalid[t_slot] = v_now
+        if t_slot > 0:
+            dt_vel = dt if dt > 0.0 else 0.1
+            v_pair = v_now & self._flat_hvalid[t_slot - 1]
+            self._flat_hvx[t_slot] = np.where(v_pair, (all_x - self._flat_hx[t_slot - 1]) / dt_vel, 0.0)
+            self._flat_hvy[t_slot] = np.where(v_pair, (all_y - self._flat_hy[t_slot - 1]) / dt_vel, 0.0)
+        self._flat_num_steps = t_slot + 1
 
 
 def _pack_master_map_slab(planners) -> dict:
@@ -1338,31 +1626,12 @@ class SMARTPlanner(BasePlanner):
         cur_spd = cur_speeds[ai]
         tgt_x = self._predicted_positions[ai, pred_idx, 0]
         tgt_y = self._predicted_positions[ai, pred_idx, 1]
-
-        dx = tgt_x - cur_x
-        dy = tgt_y - cur_y
-        dist = np.sqrt(dx * dx + dy * dy)
-        active = (tgt_x >= -9000.0) & (tgt_y >= -9000.0) & (dist >= 1e-4)
-        if not np.any(active):
-            return actions
-
-        act_slots = valid_slots[active]
-        adx = dx[active]
-        ady = dy[active]
-        adist = dist[active]
-        acur_h = cur_h[active]
-        acur_spd = cur_spd[active]
-
-        desired_heading = np.arctan2(ady, adx)
-        heading_error = (desired_heading - acur_h + np.pi) % (2.0 * np.pi) - np.pi
-        steering = np.clip(heading_error * 2.0, -1.0, 1.0)
-
-        desired_speed = adist / cfg.dt
-        required_accel = (desired_speed - acur_spd) / cfg.dt
-        acceleration = np.clip(required_accel / cfg.max_accel, -1.0, 1.0)
-
-        actions[act_slots, 0] = acceleration
-        actions[act_slots, 1] = steering
+        _apply_p_controller(
+            actions, valid_slots,
+            tgt_x, tgt_y,
+            cur_positions[ai, 0], cur_positions[ai, 1], cur_headings[ai], cur_speeds[ai],
+            cfg.dt, cfg.max_accel,
+        )
         return actions
 
     def plan(
@@ -1470,24 +1739,13 @@ class SMARTPlanner(BasePlanner):
             return out
         steps_since = current_step - self._prediction_step
         pred_idx = max(0, min(steps_since, pred_pos.shape[1] - 1))
-        tgt_x = float(pred_pos[ai, pred_idx, 0])
-        tgt_y = float(pred_pos[ai, pred_idx, 1])
-        if tgt_x < -9000.0 or tgt_y < -9000.0:
-            return out
-        dx = np.float32(tgt_x) - cur_x[ai]
-        dy = np.float32(tgt_y) - cur_y[ai]
-        dist = float(np.sqrt(dx * dx + dy * dy))
-        if dist < 1e-4:
-            return out
         cfg = self.config
-        desired_heading = float(np.arctan2(dy, dx))
-        heading_error = (desired_heading - float(cur_h[ai]) + math.pi) % (2.0 * math.pi) - math.pi
-        steering = max(-1.0, min(1.0, heading_error * 2.0))
-        desired_speed = dist / cfg.dt
-        required_accel = (desired_speed - float(cur_speeds[ai])) / cfg.dt
-        acceleration = max(-1.0, min(1.0, required_accel / cfg.max_accel))
-        out[0] = acceleration
-        out[1] = steering
+        _apply_p_controller(
+            out.reshape(1, 2), None,
+            pred_pos[ai:ai + 1, pred_idx, 0], pred_pos[ai:ai + 1, pred_idx, 1],
+            cur_x[ai:ai + 1], cur_y[ai:ai + 1], cur_h[ai:ai + 1], cur_speeds[ai:ai + 1],
+            cfg.dt, cfg.max_accel,
+        )
         return out
 
     def plot(self, ax, state, axis_limits=None):
@@ -1543,7 +1801,7 @@ class SMARTPlanner(BasePlanner):
         return False
 
 
-class BatchSMARTController:
+class BatchSMARTController(_FlatSMARTBatchMixin):
     """Coordinates batched SMART inference across multiple maps.
 
     Each map has its own SMARTPlanner (with HistoryBuffer and map data).
@@ -1566,35 +1824,13 @@ class BatchSMARTController:
             workload="smart_inference",
             device=str(device),
         )
-        self._state_cap = 0
-        self._all_x = None
-        self._all_y = None
-        self._all_z = None
-        self._all_h = None
-        self._all_ids = None
-        self._all_len = None
-        self._all_wid = None
-        self._all_type = None
-        # Flat C++ batched controller state (activated only when all planners are uniform SMARTPlanners)
+        self._init_flat_buffers(0, alloc_flat=False)
         self._fast_env_sig = None
         self._fast_map_keys = None
         self._master_map_slab: Optional[dict] = None
         self._chunk_map_cache: dict = {}
-        self._flat_max_steps = 200
-        self._flat_hx = None
-        self._flat_hy = None
-        self._flat_hh = None
-        self._flat_hvx = None
-        self._flat_hvy = None
-        self._flat_hvalid = None
-        self._flat_width = None
-        self._flat_length = None
-        self._flat_atype = None
-        self._flat_tensors = None
-        self._flat_num_steps = 0
         self._flat_pred_pos = None
         self._flat_pred_head = None
-        self._flat_pred_step = -1
         self._flat_offsets_i64 = None
         self._flat_ego_local_i64 = None
         self._flat_offsets_t = None
@@ -1603,18 +1839,6 @@ class BatchSMARTController:
         self._fast_map_ids_list: Optional[list[int]] = None
         self._fast_static_ok: Optional[bool] = None
         self._fast_checked_offsets_id = None
-
-    def _ensure_state_buffers(self, total_agents: int):
-        if self._state_cap != total_agents:
-            self._state_cap = total_agents
-            self._all_x = np.empty(total_agents, dtype=np.float32)
-            self._all_y = np.empty(total_agents, dtype=np.float32)
-            self._all_z = np.empty(total_agents, dtype=np.float32)
-            self._all_h = np.empty(total_agents, dtype=np.float32)
-            self._all_ids = np.empty(total_agents, dtype=np.int32)
-            self._all_len = np.empty(total_agents, dtype=np.float32)
-            self._all_wid = np.empty(total_agents, dtype=np.float32)
-            self._all_type = np.empty(total_agents, dtype=np.int32)
 
     def reset(self):
         self._flat_num_steps = 0
@@ -1731,16 +1955,7 @@ class BatchSMARTController:
             self._fast_env_sig = env_sig
             self._fast_offsets_list = list(offsets)
             self._fast_map_ids_list = list(map_ids_t) if map_ids_t is not None else None
-            self._flat_hx = np.zeros((self._flat_max_steps, total_agents), dtype=np.float32)
-            self._flat_hy = np.zeros((self._flat_max_steps, total_agents), dtype=np.float32)
-            self._flat_hh = np.zeros((self._flat_max_steps, total_agents), dtype=np.float32)
-            self._flat_hvx = np.zeros((self._flat_max_steps, total_agents), dtype=np.float32)
-            self._flat_hvy = np.zeros((self._flat_max_steps, total_agents), dtype=np.float32)
-            self._flat_hvalid = np.zeros((self._flat_max_steps, total_agents), dtype=bool)
-            self._flat_width = np.zeros(total_agents, dtype=np.float32)
-            self._flat_length = np.zeros(total_agents, dtype=np.float32)
-            self._flat_atype = np.zeros(total_agents, dtype=np.int32)
-            self._refresh_flat_tensor_views()
+            self._alloc_flat_history(total_agents)
             self._flat_offsets_i64 = np.asarray(offsets, dtype=np.int64)
             self._flat_ego_local_i64 = np.asarray([int(p.agent_idx) for p in self.planners], dtype=np.int64)
             self._flat_offsets_t = torch.from_numpy(self._flat_offsets_i64)
@@ -1751,64 +1966,11 @@ class BatchSMARTController:
             self._flat_pred_step = -1
         return True
 
-    def _refresh_flat_tensor_views(self) -> None:
-        self._flat_tensors = (
-            torch.from_numpy(self._flat_hx),
-            torch.from_numpy(self._flat_hy),
-            torch.from_numpy(self._flat_hh),
-            torch.from_numpy(self._flat_hvx),
-            torch.from_numpy(self._flat_hvy),
-            torch.from_numpy(self._flat_hvalid),
-            torch.from_numpy(self._flat_width),
-            torch.from_numpy(self._flat_length),
-            torch.from_numpy(self._flat_atype),
-        )
-
     def _get_chunk_map_slab(self, c0: int, c1: int) -> dict:
         """Return zero-copy map slice metadata for contiguous planner slice ``[c0:c1]``."""
-        key = (c0, c1)
-        cached = self._chunk_map_cache.get(key)
-        if cached is not None:
-            return cached
-        master = self._master_map_slab
-        pt_ptr_all = master["pt_ptr"]
-        p0 = int(pt_ptr_all[c0].item())
-        p1 = int(pt_ptr_all[c1].item())
-        K_c = c1 - c0
-        if K_c == 1:
-            pt = self.planners[c0].map_data["pt_token"]
-            slab = {
-                "K": 1,
-                "pt_starts": pt_ptr_all[c0:c1],
-                "pt_ends": pt_ptr_all[c0 + 1:c1 + 1],
-                "pt_token": pt,
-                "polygon_idx": self.planners[c0].map_data["token2pl_edge_index"][1],
-            }
-        else:
-            pt_counts = master["pt_counts"][c0:c1]
-            pt_ptr = pt_ptr_all[c0:c1 + 1] - p0
-            pt_batch = torch.arange(K_c, dtype=torch.int64).repeat_interleave(pt_counts)
-            counts_sub = master["pt_counts_list"][c0:c1]
-            slab = {
-                "K": K_c,
-                "pt_starts": pt_ptr_all[c0:c1],
-                "pt_ends": pt_ptr_all[c0 + 1:c1 + 1],
-                "orientation": master["orientation"][p0:p1],
-                "token_idx": master["token_idx"][p0:p1],
-                "type": master["type"][p0:p1],
-                "pl_type": master["pl_type"][p0:p1],
-                "side": master["side"][p0:p1],
-                "pt_valid_mask": master["pt_valid_mask"][p0:p1],
-                "pt_pred_mask": master["pt_pred_mask"][p0:p1],
-                "pt_target_mask": master["pt_target_mask"][p0:p1],
-                "polygon_idx": master["polygon_idx"][p0:p1],
-                "num_nodes": pt_counts,
-                "batch": pt_batch,
-                "ptr": pt_ptr,
-                "max_nodes": max(counts_sub) if counts_sub else 0,
-            }
-        self._chunk_map_cache[key] = slab
-        return slab
+        return _slice_map_slab(
+            self._master_map_slab, self.planners, list(range(c0, c1)), self._chunk_map_cache, 1
+        )
 
     def _bootstrap_flat_gt_history(self, env, T_hist: int) -> None:
         """Vectorized GT historical bootstrap into time-major flat buffers."""
@@ -1897,33 +2059,6 @@ class BatchSMARTController:
         if total_agents > 0:
             log.debug("Bootstrapped flat GT history: %d steps, %d maps, %d agents", T_hist, K, total_agents)
 
-    def _ensure_flat_step_capacity(self, t_slot: int) -> None:
-        if t_slot < self._flat_max_steps:
-            return
-        new_cap = max(self._flat_max_steps * 2, t_slot + 16)
-        n_ag = self._flat_hx.shape[1]
-        old_cap = self._flat_max_steps
-        new_hx = np.zeros((new_cap, n_ag), dtype=np.float32)
-        new_hy = np.zeros((new_cap, n_ag), dtype=np.float32)
-        new_hh = np.zeros((new_cap, n_ag), dtype=np.float32)
-        new_hvx = np.zeros((new_cap, n_ag), dtype=np.float32)
-        new_hvy = np.zeros((new_cap, n_ag), dtype=np.float32)
-        new_hv = np.zeros((new_cap, n_ag), dtype=bool)
-        new_hx[:old_cap] = self._flat_hx
-        new_hy[:old_cap] = self._flat_hy
-        new_hh[:old_cap] = self._flat_hh
-        new_hvx[:old_cap] = self._flat_hvx
-        new_hvy[:old_cap] = self._flat_hvy
-        new_hv[:old_cap] = self._flat_hvalid
-        self._flat_hx = new_hx
-        self._flat_hy = new_hy
-        self._flat_hh = new_hh
-        self._flat_hvx = new_hvx
-        self._flat_hvy = new_hvy
-        self._flat_hvalid = new_hv
-        self._flat_max_steps = new_cap
-        self._refresh_flat_tensor_views()
-
     def _step_fast(self, current_step, env, obs, all_x, all_y, all_h, all_wid, all_len, all_type):
         """Fused flat C++ batched SMART controller step (zero per-map HeteroData/Batch.from_data_list)."""
         K = len(self.planners)
@@ -1939,25 +2074,7 @@ class BatchSMARTController:
             self._ensure_flat_step_capacity(T_hist + 1)
             self._bootstrap_flat_gt_history(env, T_hist)
 
-        # Append live step to time-major flat history buffer (contiguous row writes)
-        t_slot = self._flat_num_steps
-        self._ensure_flat_step_capacity(t_slot)
-        self._flat_hx[t_slot] = all_x
-        self._flat_hy[t_slot] = all_y
-        self._flat_hh[t_slot] = all_h
-        self._flat_width[:] = all_wid
-        self._flat_length[:] = all_len
-        self._flat_atype[:] = all_type
-        v_now = (all_x > -9000.0) & (all_y > -9000.0) & (all_wid > 0.0) & (all_len > 0.0)
-        self._flat_hvalid[t_slot] = v_now
-        if t_slot > 0:
-            dt_vel = float(cfg.dt) if float(cfg.dt) > 0.0 else 0.1
-            v_pair = v_now & self._flat_hvalid[t_slot - 1]
-            dx = all_x - self._flat_hx[t_slot - 1]
-            dy = all_y - self._flat_hy[t_slot - 1]
-            self._flat_hvx[t_slot] = np.where(v_pair, dx / dt_vel, 0.0)
-            self._flat_hvy[t_slot] = np.where(v_pair, dy / dt_vel, 0.0)
-        self._flat_num_steps = t_slot + 1
+        self._append_flat_live_step(all_x, all_y, all_h, all_wid, all_len, all_type, float(cfg.dt))
 
         should_predict = (
             self._flat_pred_pos is None
@@ -1972,15 +2089,10 @@ class BatchSMARTController:
             ego_loc_all_t = self._flat_ego_local_t
             hx_t, hy_t, hh_t, hvx_t, hvy_t, hm_t, hw_t, hl_t, ha_t = self._flat_tensors
             master = self._master_map_slab
-            m_pt_pos = master["src_pos"]
-            m_pt_traj = master["src_traj"]
+            m_pt_pos, m_pt_traj = master["src_pos"], master["src_traj"]
             src_s = self._flat_num_steps - T_hist
-
             chunk_size = self.inference_chunk_size
-            is_cuda = isinstance(self.device, torch.device) and self.device.type == "cuda"
-            if not is_cuda and isinstance(self.device, str):
-                is_cuda = self.device.strip().lower().startswith("cuda")
-            needs_dev_move = is_cuda or (str(self.device).strip().lower() != "cpu")
+            is_cuda, needs_dev_move = _is_cuda_device(self.device)
 
             if self._flat_pred_pos is not None:
                 self._flat_pred_pos.fill(-10000.0)
@@ -2014,8 +2126,7 @@ class BatchSMARTController:
                         pi = chunk_start + local_k
                         p = self.planners[pi]
                         if self._flat_pred_pos is not None:
-                            a0 = int(offsets[pi])
-                            a1 = int(offsets[pi + 1])
+                            a0, a1 = int(offsets[pi]), int(offsets[pi + 1])
                             p._predicted_positions = self._flat_pred_pos[a0:a1]
                             p._predicted_headings = self._flat_pred_head[a0:a1]
                         p._prediction_step = current_step
@@ -2023,118 +2134,15 @@ class BatchSMARTController:
                     chunk_start = chunk_end
                     continue
 
-                batch_data = None
-                result = None
+                batch_data = result = None
                 try:
-                    if actual_chunk == 1:
-                        pt_src = slab["pt_token"]
-                        pt_store = NodeStore({
-                            "position": c_pt_pos,
-                            "orientation": pt_src["orientation"],
-                            "token_idx": pt_src["token_idx"],
-                            "type": pt_src["type"],
-                            "pl_type": pt_src["pl_type"],
-                            "side": pt_src["side"],
-                            "num_nodes": pt_src["num_nodes"],
-                            "pt_valid_mask": pt_src["pt_valid_mask"],
-                            "pt_pred_mask": pt_src["pt_pred_mask"],
-                            "pt_target_mask": pt_src["pt_target_mask"],
-                            "traj_pos": c_pt_traj,
-                            "polygon_idx": slab["polygon_idx"],
-                        })
-                        ag_store = NodeStore({
-                            "position": position,
-                            "heading": heading,
-                            "velocity": velocity,
-                            "valid_mask": valid_mask,
-                            "type": agent_type,
-                            "shape": shape_t,
-                            "category": category,
-                            "num_nodes": M_tot,
-                            "av_index": int(av_indices[0].item()),
-                            "token_pos": token_pos,
-                            "token_heading": token_heading,
-                            "token_idx": token_idx,
-                            "agent_valid_mask": agent_valid_mask,
-                        })
-                        batch_data = HeteroData({"agent": ag_store, "pt_token": pt_store})
-                        if needs_dev_move:
-                            batch_data = batch_data.to(self.device)
-                    else:
-                        ag_counts = batch_ptr[1:] - batch_ptr[:-1]
-                        ag_store = NodeStore({
-                            "position": position,
-                            "heading": heading,
-                            "velocity": velocity,
-                            "valid_mask": valid_mask,
-                            "type": agent_type,
-                            "shape": shape_t,
-                            "category": category,
-                            "num_nodes": ag_counts,
-                            "av_index": av_indices,
-                            "token_pos": token_pos,
-                            "token_heading": token_heading,
-                            "token_idx": token_idx,
-                            "agent_valid_mask": agent_valid_mask,
-                            "batch": agent_batch,
-                            "ptr": batch_ptr,
-                        })
-                        pt_store = NodeStore({
-                            "position": c_pt_pos,
-                            "orientation": slab["orientation"],
-                            "token_idx": slab["token_idx"],
-                            "type": slab["type"],
-                            "pl_type": slab["pl_type"],
-                            "side": slab["side"],
-                            "num_nodes": slab["num_nodes"],
-                            "pt_valid_mask": slab["pt_valid_mask"],
-                            "pt_pred_mask": slab["pt_pred_mask"],
-                            "pt_target_mask": slab["pt_target_mask"],
-                            "traj_pos": c_pt_traj,
-                            "polygon_idx": slab["polygon_idx"],
-                            "batch": slab["batch"],
-                            "ptr": slab["ptr"],
-                        })
-                        pt_ptr_c = slab["ptr"]
-                        batch_data = Batch(
-                            {"agent": ag_store, "pt_token": pt_store},
-                            num_graphs=actual_chunk,
-                            slice_dict={
-                                "agent": {
-                                    "position": batch_ptr,
-                                    "heading": batch_ptr,
-                                    "velocity": batch_ptr,
-                                    "valid_mask": batch_ptr,
-                                    "type": batch_ptr,
-                                    "shape": batch_ptr,
-                                    "category": batch_ptr,
-                                    "token_pos": batch_ptr,
-                                    "token_heading": batch_ptr,
-                                    "token_idx": batch_ptr,
-                                    "agent_valid_mask": batch_ptr,
-                                },
-                                "pt_token": {
-                                    "position": pt_ptr_c,
-                                    "orientation": pt_ptr_c,
-                                    "token_idx": pt_ptr_c,
-                                    "type": pt_ptr_c,
-                                    "pl_type": pt_ptr_c,
-                                    "side": pt_ptr_c,
-                                    "pt_valid_mask": pt_ptr_c,
-                                    "pt_pred_mask": pt_ptr_c,
-                                    "pt_target_mask": pt_ptr_c,
-                                    "traj_pos": pt_ptr_c,
-                                    "polygon_idx": pt_ptr_c,
-                                },
-                            },
-                            max_graph_nodes={
-                                "agent": int(ag_counts.max().item()) if actual_chunk > 0 else 0,
-                                "pt_token": slab["max_nodes"],
-                            },
-                        )
-                        if needs_dev_move:
-                            batch_data = batch_data.to(self.device)
-
+                    batch_data = _build_smart_batch_data(
+                        actual_chunk, M_tot,
+                        position, heading, velocity, valid_mask, agent_type, shape_t, category,
+                        agent_valid_mask, token_pos, token_heading, token_idx,
+                        agent_batch, batch_ptr, av_indices, c_pt_pos, c_pt_traj,
+                        slab, self.device, needs_dev_move,
+                    )
                     with torch.no_grad():
                         result = self.model.inference(
                             batch_data,
@@ -2146,29 +2154,20 @@ class BatchSMARTController:
                     pt = result["pred_traj"].cpu().numpy()
                     ph = result["pred_head"].cpu().numpy()
                 except torch.OutOfMemoryError:
-                    batch_data = None
-                    result = None
+                    batch_data = result = None
                     if is_cuda and torch.cuda.is_initialized():
                         torch.cuda.empty_cache()
                     if not is_cuda or actual_chunk <= 1:
                         raise
-                    next_chunk = max(1, actual_chunk // 2)
-                    if next_chunk >= 8:
-                        next_chunk = (next_chunk // 8) * 8
+                    next_chunk = _halve_chunk_on_oom(actual_chunk)
                     log.warning(
                         "BatchSMARTController CUDA OOM at chunk_size=%d (actual_chunk=%d); retrying with chunk_size=%d",
-                        chunk_size,
-                        actual_chunk,
-                        next_chunk,
+                        chunk_size, actual_chunk, next_chunk,
                     )
-                    chunk_size = next_chunk
-                    self.inference_chunk_size = next_chunk
+                    chunk_size = self.inference_chunk_size = next_chunk
                     continue
 
-                batch_data = None
-                result = None
-
-                # Allocate flat prediction buffers once per repredict step (exact -10000 sentinel)
+                batch_data = result = None
                 if pred_steps_out is None:
                     pred_steps_out = int(pt.shape[1])
                     if (
@@ -2183,23 +2182,17 @@ class BatchSMARTController:
                         self._flat_pred_pos.fill(-10000.0)
                         self._flat_pred_head.fill(0.0)
 
-                # Vectorized un-centering & flat scatter across the entire chunk
                 if M_tot > 0:
-                    acp_np = agent_center_pos.numpy()
-                    pt_global = pt + acp_np[:, np.newaxis, :]
-                    b_idx_np = agent_batch.numpy()
-                    vam_np = valid_agent_map_t.numpy()
-                    flat_dst = offsets[chunk_start + b_idx_np] + vam_np
+                    pt_global = pt + agent_center_pos.numpy()[:, np.newaxis, :]
+                    flat_dst = offsets[chunk_start + agent_batch.numpy()] + valid_agent_map_t.numpy()
                     self._flat_pred_pos[flat_dst] = pt_global
                     self._flat_pred_head[flat_dst] = ph
 
-                # Mirror lightweight views onto individual planners for viz/test compatibility
                 cp_np = center_pos_t.numpy()
                 for local_k in range(actual_chunk):
                     pi = chunk_start + local_k
                     p = self.planners[pi]
-                    a0 = int(offsets[pi])
-                    a1 = int(offsets[pi + 1])
+                    a0, a1 = int(offsets[pi]), int(offsets[pi + 1])
                     p._predicted_positions = self._flat_pred_pos[a0:a1]
                     p._predicted_headings = self._flat_pred_head[a0:a1]
                     p._prediction_step = current_step
@@ -2209,33 +2202,18 @@ class BatchSMARTController:
 
             self._flat_pred_step = current_step
 
-        # Phase 4: Vectorized P-controller across ALL total_agents in one pass
         if self._flat_pred_pos is not None and self._flat_pred_pos.shape[1] > 0 and total_agents > 0:
             steps_since = current_step - self._flat_pred_step
             pred_idx = max(0, min(steps_since, self._flat_pred_pos.shape[1] - 1))
-            tgt_x = self._flat_pred_pos[:, pred_idx, 0]
-            tgt_y = self._flat_pred_pos[:, pred_idx, 1]
-            dx = tgt_x - all_x
-            dy = tgt_y - all_y
-            dist = np.sqrt(dx * dx + dy * dy)
-            active = (tgt_x >= -9000.0) & (tgt_y >= -9000.0) & (dist >= 1e-4)
-            if np.any(active):
-                adx = dx[active]
-                ady = dy[active]
-                adist = dist[active]
-                acur_h = all_h[active]
-                if obs is not None and obs.ndim >= 2 and obs.shape[0] >= total_agents and obs.shape[1] > 2:
-                    acur_spd = obs[active, 2] * 100.0
-                else:
-                    acur_spd = np.zeros(adx.shape, dtype=np.float32)
-                desired_heading = np.arctan2(ady, adx)
-                heading_error = (desired_heading - acur_h + np.pi) % (2.0 * np.pi) - np.pi
-                steering = np.clip(heading_error * 2.0, -1.0, 1.0)
-                desired_speed = adist / cfg.dt
-                required_accel = (desired_speed - acur_spd) / cfg.dt
-                acceleration = np.clip(required_accel / cfg.max_accel, -1.0, 1.0)
-                actions[active, 0] = acceleration
-                actions[active, 1] = steering
+            if obs is not None and obs.ndim >= 2 and obs.shape[0] >= total_agents and obs.shape[1] > 2:
+                cur_spd = obs[:, 2] * 100.0
+            else:
+                cur_spd = np.zeros(total_agents, dtype=np.float32)
+            _apply_p_controller(
+                actions, None,
+                self._flat_pred_pos[:, pred_idx, 0], self._flat_pred_pos[:, pred_idx, 1],
+                all_x, all_y, all_h, cur_spd, cfg.dt, cfg.max_accel,
+            )
 
         return actions
 
@@ -2388,7 +2366,7 @@ class BatchSMARTController:
         return actions
 
 
-class _WavefrontSMARTAdapter:
+class _WavefrontSMARTAdapter(_FlatSMARTBatchMixin):
     """Fused flat C++ batched execution for uniform SMARTPlanners in Evaluator wavefronts.
 
     Eliminates per-map Python loops, per-map HeteroData creation, and single-map model
@@ -2422,47 +2400,13 @@ class _WavefrontSMARTAdapter:
         self.offsets = np.asarray(batch_env.agent_offsets, dtype=np.int64)
         self._offsets_t = torch.from_numpy(self.offsets)
         self._ego_idx_t = torch.from_numpy(self.ego_action_indices)
-        self.max_steps = 200
-        self._num_steps = 0
-        self._pred_step = -1
         self._ego_pred_pos = None
-
-        self._all_x = np.empty(total_agents, dtype=np.float32)
-        self._all_y = np.empty(total_agents, dtype=np.float32)
-        self._all_z = np.empty(total_agents, dtype=np.float32)
-        self._all_h = np.empty(total_agents, dtype=np.float32)
-        self._all_ids = np.empty(total_agents, dtype=np.int32)
-        self._all_len = np.empty(total_agents, dtype=np.float32)
-        self._all_wid = np.empty(total_agents, dtype=np.float32)
-        self._all_type = np.empty(total_agents, dtype=np.int32)
-
-        self._flat_hx = np.zeros((self.max_steps, total_agents), dtype=np.float32)
-        self._flat_hy = np.zeros((self.max_steps, total_agents), dtype=np.float32)
-        self._flat_hh = np.zeros((self.max_steps, total_agents), dtype=np.float32)
-        self._flat_hvx = np.zeros((self.max_steps, total_agents), dtype=np.float32)
-        self._flat_hvy = np.zeros((self.max_steps, total_agents), dtype=np.float32)
-        self._flat_hvalid = np.zeros((self.max_steps, total_agents), dtype=bool)
-        self._flat_width = np.zeros(total_agents, dtype=np.float32)
-        self._flat_length = np.zeros(total_agents, dtype=np.float32)
-        self._flat_atype = np.zeros(total_agents, dtype=np.int32)
-        self._refresh_flat_tensor_views()
-
-        # Pre-pack one master map slab for the entire wavefront (zero torch.cat on shrink)
+        self._init_flat_buffers(total_agents, alloc_flat=True)
         self._master_map_slab = _pack_master_map_slab(ego_planners)
         self._map_cache: dict = {}
 
-    def _refresh_flat_tensor_views(self) -> None:
-        self._flat_tensors = (
-            torch.from_numpy(self._flat_hx),
-            torch.from_numpy(self._flat_hy),
-            torch.from_numpy(self._flat_hh),
-            torch.from_numpy(self._flat_hvx),
-            torch.from_numpy(self._flat_hvy),
-            torch.from_numpy(self._flat_hvalid),
-            torch.from_numpy(self._flat_width),
-            torch.from_numpy(self._flat_length),
-            torch.from_numpy(self._flat_atype),
-        )
+    def _build_map_slab(self, slots: list[int], nw: int) -> dict:
+        return _slice_map_slab(self._master_map_slab, self.ego_planners, slots, self._map_cache, nw)
 
     @classmethod
     def try_create(cls, batch_env, ego_planners, valid_slots, ego_action_indices):
@@ -2512,114 +2456,6 @@ class _WavefrontSMARTAdapter:
                 return None
         return cls(batch_env, ego_planners, valid_slots, ego_action_indices)
 
-    def _build_map_slab(self, slots: list[int], nw: int) -> dict:
-        key = tuple(slots)
-        cached = self._map_cache.get(key)
-        if cached is not None:
-            return cached
-        master = self._master_map_slab
-        pt_ptr_all = master["pt_ptr"]
-        K_c = len(slots)
-        if K_c == 1:
-            s0 = slots[0]
-            md = self.ego_planners[s0].map_data
-            slab = {
-                "K": 1,
-                "pt_starts": pt_ptr_all[s0:s0 + 1],
-                "pt_ends": pt_ptr_all[s0 + 1:s0 + 2],
-                "pt_token": md["pt_token"],
-                "polygon_idx": md["token2pl_edge_index"][1],
-            }
-        elif all(slots[i] + 1 == slots[i + 1] for i in range(K_c - 1)):
-            s0, s1 = slots[0], slots[-1] + 1
-            p0 = int(pt_ptr_all[s0].item())
-            p1 = int(pt_ptr_all[s1].item())
-            pt_counts = master["pt_counts"][s0:s1]
-            pt_ptr = pt_ptr_all[s0:s1 + 1] - p0
-            pt_batch = torch.arange(K_c, dtype=torch.int64).repeat_interleave(pt_counts)
-            counts_sub = master["pt_counts_list"][s0:s1]
-            slab = {
-                "K": K_c,
-                "pt_starts": pt_ptr_all[s0:s1],
-                "pt_ends": pt_ptr_all[s0 + 1:s1 + 1],
-                "orientation": master["orientation"][p0:p1],
-                "token_idx": master["token_idx"][p0:p1],
-                "type": master["type"][p0:p1],
-                "pl_type": master["pl_type"][p0:p1],
-                "side": master["side"][p0:p1],
-                "pt_valid_mask": master["pt_valid_mask"][p0:p1],
-                "pt_pred_mask": master["pt_pred_mask"][p0:p1],
-                "pt_target_mask": master["pt_target_mask"][p0:p1],
-                "polygon_idx": master["polygon_idx"][p0:p1],
-                "num_nodes": pt_counts,
-                "batch": pt_batch,
-                "ptr": pt_ptr,
-                "max_nodes": max(counts_sub) if counts_sub else 0,
-            }
-        else:
-            _, gather_map_op = _get_smart_cl_fused_ops()
-            slots_t = torch.tensor(slots, dtype=torch.int64)
-            pt_starts = pt_ptr_all.index_select(0, slots_t)
-            pt_ends = pt_ptr_all.index_select(0, slots_t + 1)
-            (
-                o_orient, o_tok, o_type, o_pl_type, o_side,
-                o_valid, o_pred, o_target, o_poly, pt_counts, pt_batch, pt_ptr,
-            ) = gather_map_op(
-                master["orientation"], master["token_idx"], master["type"],
-                master["pl_type"], master["side"], master["pt_valid_mask"],
-                master["pt_pred_mask"], master["pt_target_mask"], master["polygon_idx"],
-                pt_starts, pt_ends, nw,
-            )
-            counts_sub = [master["pt_counts_list"][s] for s in slots]
-            slab = {
-                "K": K_c,
-                "pt_starts": pt_starts,
-                "pt_ends": pt_ends,
-                "orientation": o_orient,
-                "token_idx": o_tok,
-                "type": o_type,
-                "pl_type": o_pl_type,
-                "side": o_side,
-                "pt_valid_mask": o_valid,
-                "pt_pred_mask": o_pred,
-                "pt_target_mask": o_target,
-                "polygon_idx": o_poly,
-                "num_nodes": pt_counts,
-                "batch": pt_batch,
-                "ptr": pt_ptr,
-                "max_nodes": max(counts_sub) if counts_sub else 0,
-            }
-        if len(self._map_cache) < 32:
-            self._map_cache[key] = slab
-        return slab
-
-    def _ensure_flat_step_capacity(self, t_slot: int) -> None:
-        if t_slot < self.max_steps:
-            return
-        new_cap = max(self.max_steps * 2, t_slot + 16)
-        n_ag = self._flat_hx.shape[1]
-        old_cap = self.max_steps
-        new_hx = np.zeros((new_cap, n_ag), dtype=np.float32)
-        new_hy = np.zeros((new_cap, n_ag), dtype=np.float32)
-        new_hh = np.zeros((new_cap, n_ag), dtype=np.float32)
-        new_hvx = np.zeros((new_cap, n_ag), dtype=np.float32)
-        new_hvy = np.zeros((new_cap, n_ag), dtype=np.float32)
-        new_hv = np.zeros((new_cap, n_ag), dtype=bool)
-        new_hx[:old_cap] = self._flat_hx
-        new_hy[:old_cap] = self._flat_hy
-        new_hh[:old_cap] = self._flat_hh
-        new_hvx[:old_cap] = self._flat_hvx
-        new_hvy[:old_cap] = self._flat_hvy
-        new_hv[:old_cap] = self._flat_hvalid
-        self._flat_hx = new_hx
-        self._flat_hy = new_hy
-        self._flat_hh = new_hh
-        self._flat_hvx = new_hvx
-        self._flat_hvy = new_hvy
-        self._flat_hvalid = new_hv
-        self.max_steps = new_cap
-        self._refresh_flat_tensor_views()
-
     def step(self, step_idx: int, active_mask: np.ndarray):
         """Compute ego actions for all active slots in one batched C++ pass.
 
@@ -2641,84 +2477,43 @@ class _WavefrontSMARTAdapter:
         )
 
         cfg = self.config
-        T_hist = int(cfg.num_historical_steps)
-        T_future = 80
-        shift = int(cfg.shift)
-        repredict = int(cfg.repredict_interval)
-        dt = float(cfg.dt)
+        T_hist, T_future, shift = int(cfg.num_historical_steps), 80, int(cfg.shift)
+        repredict, dt = int(cfg.repredict_interval), float(cfg.dt)
 
         # Compute cur_speeds BEFORE appending live step (exact match to SMARTPlanner.plan)
         cur_speeds = np.zeros(self.total_agents, dtype=np.float32)
-        if self._num_steps == 0:
+        if self._flat_num_steps == 0:
             has_spd = hasattr(binding, "vec_get_active_agent_speeds")
             for i in self.valid_slots:
-                a0 = int(self.offsets[i])
-                a1 = int(self.offsets[i + 1])
+                a0, a1 = int(self.offsets[i]), int(self.offsets[i + 1])
                 if has_spd:
                     binding.vec_get_active_agent_speeds(self.batch_env.c_envs, i, cur_speeds[a0:a1])
                 else:
                     self.ego_planners[i]._bootstrap_speeds_from_state(cur_speeds[a0:a1], a1 - a0)
-            # Vectorized backward-extrapolation for T_hist - 1 steps
             n_back = T_hist - 1
             if n_back > 0:
                 self._ensure_flat_step_capacity(n_back + 1)
-                vx_back = cur_speeds * np.cos(self._all_h)
-                vy_back = cur_speeds * np.sin(self._all_h)
-                w_ok = (self._all_wid > 0.0) & (self._all_len > 0.0)
+                vx_back, vy_back = cur_speeds * np.cos(self._all_h), cur_speeds * np.sin(self._all_h)
                 for t_idx in range(n_back):
                     dt_back = (n_back - t_idx) * dt
-                    hx = (self._all_x - vx_back * dt_back).astype(np.float32)
-                    hy = (self._all_y - vy_back * dt_back).astype(np.float32)
-                    self._flat_hx[t_idx] = hx
-                    self._flat_hy[t_idx] = hy
-                    self._flat_hh[t_idx] = self._all_h
-                    v_t = (hx > -9000.0) & (hy > -9000.0) & w_ok
-                    self._flat_hvalid[t_idx] = v_t
-                    if t_idx > 0:
-                        dt_vel = dt if dt > 0.0 else 0.1
-                        v_pair = v_t & self._flat_hvalid[t_idx - 1]
-                        dx_b = hx - self._flat_hx[t_idx - 1]
-                        dy_b = hy - self._flat_hy[t_idx - 1]
-                        self._flat_hvx[t_idx] = np.where(v_pair, dx_b / dt_vel, 0.0)
-                        self._flat_hvy[t_idx] = np.where(v_pair, dy_b / dt_vel, 0.0)
-                self._flat_width[:] = self._all_wid
-                self._flat_length[:] = self._all_len
-                self._flat_atype[:] = self._all_type
-                self._num_steps = n_back
-        elif self._num_steps >= 2:
-            t_last = self._num_steps - 1
+                    self._append_flat_live_step(
+                        (self._all_x - vx_back * dt_back).astype(np.float32),
+                        (self._all_y - vy_back * dt_back).astype(np.float32),
+                        self._all_h, self._all_wid, self._all_len, self._all_type, dt,
+                    )
+        elif self._flat_num_steps >= 2:
+            t_last = self._flat_num_steps - 1
             dx_s = self._flat_hx[t_last] - self._flat_hx[t_last - 1]
             dy_s = self._flat_hy[t_last] - self._flat_hy[t_last - 1]
             cur_speeds = np.sqrt(dx_s * dx_s + dy_s * dy_s) / dt
 
-        # Append current live step (contiguous row writes)
-        t_slot = self._num_steps
-        self._ensure_flat_step_capacity(t_slot)
-        self._flat_hx[t_slot] = self._all_x
-        self._flat_hy[t_slot] = self._all_y
-        self._flat_hh[t_slot] = self._all_h
-        self._flat_width[:] = self._all_wid
-        self._flat_length[:] = self._all_len
-        self._flat_atype[:] = self._all_type
-        v_now = (
-            (self._all_x > -9000.0)
-            & (self._all_y > -9000.0)
-            & (self._all_wid > 0.0)
-            & (self._all_len > 0.0)
+        self._append_flat_live_step(
+            self._all_x, self._all_y, self._all_h, self._all_wid, self._all_len, self._all_type, dt
         )
-        self._flat_hvalid[t_slot] = v_now
-        if t_slot > 0:
-            dt_vel = dt if dt > 0.0 else 0.1
-            v_pair = v_now & self._flat_hvalid[t_slot - 1]
-            dx_v = self._all_x - self._flat_hx[t_slot - 1]
-            dy_v = self._all_y - self._flat_hy[t_slot - 1]
-            self._flat_hvx[t_slot] = np.where(v_pair, dx_v / dt_vel, 0.0)
-            self._flat_hvy[t_slot] = np.where(v_pair, dy_v / dt_vel, 0.0)
-        self._num_steps = t_slot + 1
 
         should_predict = (
-            self._ego_pred_pos is None or (step_idx - self._pred_step) >= repredict
-        ) and self._num_steps >= T_hist
+            self._ego_pred_pos is None or (step_idx - self._flat_pred_step) >= repredict
+        ) and self._flat_num_steps >= T_hist
 
         failed_in_step: list[int] = []
         if should_predict:
@@ -2726,21 +2521,15 @@ class _WavefrontSMARTAdapter:
             h_veh, h_ped, h_cyc = self.motion_handles
             hx_t, hy_t, hh_t, hvx_t, hvy_t, hm_t, hw_t, hl_t, ha_t = self._flat_tensors
             master = self._master_map_slab
-            m_pt_pos = master["src_pos"]
-            m_pt_traj = master["src_traj"]
-            src_s = self._num_steps - T_hist
-            is_cuda = isinstance(self.device, torch.device) and self.device.type == "cuda"
-            if not is_cuda and isinstance(self.device, str):
-                is_cuda = self.device.strip().lower().startswith("cuda")
-            needs_dev_move = is_cuda or (str(self.device).strip().lower() != "cpu")
+            m_pt_pos, m_pt_traj = master["src_pos"], master["src_traj"]
+            src_s = self._flat_num_steps - T_hist
+            is_cuda, needs_dev_move = _is_cuda_device(self.device)
 
             if self._ego_pred_pos is not None:
                 self._ego_pred_pos[np.asarray(act_slots, dtype=np.intp)] = -10000.0
 
             chunk_size = self.chunk_size
-            pos_in_act = 0
-            n_act = len(act_slots)
-            single_retry_until = -1
+            pos_in_act, n_act, single_retry_until = 0, len(act_slots), -1
             while pos_in_act < n_act:
                 eff_chunk = 1 if pos_in_act < single_retry_until else chunk_size
                 chunk_end = min(pos_in_act + eff_chunk, n_act)
@@ -2777,118 +2566,15 @@ class _WavefrontSMARTAdapter:
                     pos_in_act = chunk_end
                     continue
 
-                batch_data = None
-                result = None
+                batch_data = result = None
                 try:
-                    if actual_chunk == 1:
-                        pt_src = slab["pt_token"]
-                        pt_store = NodeStore({
-                            "position": c_pt_pos,
-                            "orientation": pt_src["orientation"],
-                            "token_idx": pt_src["token_idx"],
-                            "type": pt_src["type"],
-                            "pl_type": pt_src["pl_type"],
-                            "side": pt_src["side"],
-                            "num_nodes": pt_src["num_nodes"],
-                            "pt_valid_mask": pt_src["pt_valid_mask"],
-                            "pt_pred_mask": pt_src["pt_pred_mask"],
-                            "pt_target_mask": pt_src["pt_target_mask"],
-                            "traj_pos": c_pt_traj,
-                            "polygon_idx": slab["polygon_idx"],
-                        })
-                        ag_store = NodeStore({
-                            "position": position,
-                            "heading": heading,
-                            "velocity": velocity,
-                            "valid_mask": valid_mask,
-                            "type": agent_type,
-                            "shape": shape_t,
-                            "category": category,
-                            "num_nodes": M_tot,
-                            "av_index": int(av_indices[0].item()),
-                            "token_pos": token_pos,
-                            "token_heading": token_heading,
-                            "token_idx": token_idx,
-                            "agent_valid_mask": agent_valid_mask,
-                        })
-                        batch_data = HeteroData({"agent": ag_store, "pt_token": pt_store})
-                        if needs_dev_move:
-                            batch_data = batch_data.to(self.device)
-                    else:
-                        ag_counts = batch_ptr[1:] - batch_ptr[:-1]
-                        ag_store = NodeStore({
-                            "position": position,
-                            "heading": heading,
-                            "velocity": velocity,
-                            "valid_mask": valid_mask,
-                            "type": agent_type,
-                            "shape": shape_t,
-                            "category": category,
-                            "num_nodes": ag_counts,
-                            "av_index": av_indices,
-                            "token_pos": token_pos,
-                            "token_heading": token_heading,
-                            "token_idx": token_idx,
-                            "agent_valid_mask": agent_valid_mask,
-                            "batch": agent_batch,
-                            "ptr": batch_ptr,
-                        })
-                        pt_store = NodeStore({
-                            "position": c_pt_pos,
-                            "orientation": slab["orientation"],
-                            "token_idx": slab["token_idx"],
-                            "type": slab["type"],
-                            "pl_type": slab["pl_type"],
-                            "side": slab["side"],
-                            "num_nodes": slab["num_nodes"],
-                            "pt_valid_mask": slab["pt_valid_mask"],
-                            "pt_pred_mask": slab["pt_pred_mask"],
-                            "pt_target_mask": slab["pt_target_mask"],
-                            "traj_pos": c_pt_traj,
-                            "polygon_idx": slab["polygon_idx"],
-                            "batch": slab["batch"],
-                            "ptr": slab["ptr"],
-                        })
-                        pt_ptr_c = slab["ptr"]
-                        batch_data = Batch(
-                            {"agent": ag_store, "pt_token": pt_store},
-                            num_graphs=actual_chunk,
-                            slice_dict={
-                                "agent": {
-                                    "position": batch_ptr,
-                                    "heading": batch_ptr,
-                                    "velocity": batch_ptr,
-                                    "valid_mask": batch_ptr,
-                                    "type": batch_ptr,
-                                    "shape": batch_ptr,
-                                    "category": batch_ptr,
-                                    "token_pos": batch_ptr,
-                                    "token_heading": batch_ptr,
-                                    "token_idx": batch_ptr,
-                                    "agent_valid_mask": batch_ptr,
-                                },
-                                "pt_token": {
-                                    "position": pt_ptr_c,
-                                    "orientation": pt_ptr_c,
-                                    "token_idx": pt_ptr_c,
-                                    "type": pt_ptr_c,
-                                    "pl_type": pt_ptr_c,
-                                    "side": pt_ptr_c,
-                                    "pt_valid_mask": pt_ptr_c,
-                                    "pt_pred_mask": pt_ptr_c,
-                                    "pt_target_mask": pt_ptr_c,
-                                    "traj_pos": pt_ptr_c,
-                                    "polygon_idx": pt_ptr_c,
-                                },
-                            },
-                            max_graph_nodes={
-                                "agent": int(ag_counts.max().item()) if actual_chunk > 0 else 0,
-                                "pt_token": slab["max_nodes"],
-                            },
-                        )
-                        if needs_dev_move:
-                            batch_data = batch_data.to(self.device)
-
+                    batch_data = _build_smart_batch_data(
+                        actual_chunk, M_tot,
+                        position, heading, velocity, valid_mask, agent_type, shape_t, category,
+                        agent_valid_mask, token_pos, token_heading, token_idx,
+                        agent_batch, batch_ptr, av_indices, c_pt_pos, c_pt_traj,
+                        slab, self.device, needs_dev_move,
+                    )
                     with torch.no_grad():
                         result = self.model.inference(
                             batch_data,
@@ -2901,36 +2587,28 @@ class _WavefrontSMARTAdapter:
                         int(result["pred_traj"].shape[1]),
                     )
                     ag_counts_np = (batch_ptr[1:] - batch_ptr[:-1]).numpy()
-                    bptr_np = batch_ptr[:-1].numpy()
-                    av_np = av_indices.numpy()
-                    vam_np = _vam.numpy()
-                    ego_loc_np = ego_loc_t.numpy()
-                    valid_local = []
-                    valid_ego_rows = []
+                    bptr_np, av_np, vam_np, ego_loc_np = (
+                        batch_ptr[:-1].numpy(), av_indices.numpy(), _vam.numpy(), ego_loc_t.numpy()
+                    )
+                    valid_local, valid_ego_rows = [], []
                     for k_loc in range(actual_chunk):
-                        cnt_k = int(ag_counts_np[k_loc])
-                        av_k = int(av_np[k_loc])
+                        cnt_k, av_k = int(ag_counts_np[k_loc]), int(av_np[k_loc])
                         if cnt_k > 0 and 0 <= av_k < cnt_k:
                             row_k = int(bptr_np[k_loc]) + av_k
                             if int(vam_np[row_k]) == int(ego_loc_np[k_loc]):
                                 valid_local.append(k_loc)
                                 valid_ego_rows.append(row_k)
-                    if valid_ego_rows and num_generated > 0:
-                        pt_ego = result["pred_traj"][valid_ego_rows, :num_generated].cpu().numpy()
-                    else:
-                        pt_ego = None
+                    pt_ego = (
+                        result["pred_traj"][valid_ego_rows, :num_generated].cpu().numpy()
+                        if valid_ego_rows and num_generated > 0 else None
+                    )
                 except torch.OutOfMemoryError:
-                    batch_data = None
-                    result = None
+                    batch_data = result = None
                     if is_cuda and torch.cuda.is_initialized():
                         torch.cuda.empty_cache()
                     if not is_cuda or actual_chunk <= 1:
                         raise
-                    next_chunk = max(1, actual_chunk // 2)
-                    if next_chunk >= 8:
-                        next_chunk = (next_chunk // 8) * 8
-                    chunk_size = next_chunk
-                    self.chunk_size = next_chunk
+                    chunk_size = self.chunk_size = _halve_chunk_on_oom(actual_chunk)
                     continue
                 except Exception:
                     if step_idx == 0:
@@ -2941,21 +2619,17 @@ class _WavefrontSMARTAdapter:
                         )
                         return None
                     if actual_chunk > 1:
-                        # Isolate failing map(s) by retrying slots in this chunk individually
                         single_retry_until = max(single_retry_until, chunk_end)
                         continue
                     log.exception(
                         "SMART wavefront inference failed on slot %d at step %d",
-                        c_slots[0],
-                        step_idx,
+                        c_slots[0], step_idx,
                     )
                     failed_in_step.append(c_slots[0])
                     pos_in_act = chunk_end
                     continue
 
-                batch_data = None
-                result = None
-
+                batch_data = result = None
                 if num_generated > 0:
                     if self._ego_pred_pos is None or self._ego_pred_pos.shape != (self.B, num_generated, 2):
                         self._ego_pred_pos = np.full((self.B, num_generated, 2), -10000.0, dtype=np.float32)
@@ -2966,44 +2640,22 @@ class _WavefrontSMARTAdapter:
                         self._ego_pred_pos[valid_slots_arr] = pt_ego + cp_np[vl_arr, np.newaxis, :]
                 pos_in_act = chunk_end
 
-            self._pred_step = step_idx
+            self._flat_pred_step = step_idx
 
-        if failed_in_step:
-            failed_set = set(failed_in_step)
-            ok_slots = [i for i in act_slots if i not in failed_set]
-        else:
-            ok_slots = act_slots
-
-        # Vectorized P-controller across all surviving active ego agents in one pass
+        ok_slots = [i for i in act_slots if i not in set(failed_in_step)] if failed_in_step else act_slots
         n_ok = len(ok_slots)
         ego_actions = np.zeros((n_ok, 2), dtype=np.float32)
         if self._ego_pred_pos is not None and self._ego_pred_pos.shape[1] > 0 and n_ok > 0:
-            steps_since = step_idx - self._pred_step
+            steps_since = step_idx - self._flat_pred_step
             pred_idx = max(0, min(steps_since, self._ego_pred_pos.shape[1] - 1))
             act_arr = np.asarray(ok_slots, dtype=np.intp)
             ego_global = self.offsets[act_arr] + self.ego_action_indices[act_arr]
-            cur_x = self._all_x[ego_global]
-            cur_y = self._all_y[ego_global]
-            cur_h = self._all_h[ego_global]
-            cur_spd = cur_speeds[ego_global]
-            tgt_x = self._ego_pred_pos[act_arr, pred_idx, 0]
-            tgt_y = self._ego_pred_pos[act_arr, pred_idx, 1]
-            dx = tgt_x - cur_x
-            dy = tgt_y - cur_y
-            dist = np.sqrt(dx * dx + dy * dy)
-            ok = (tgt_x >= -9000.0) & (tgt_y >= -9000.0) & (dist >= 1e-4)
-            if np.any(ok):
-                adx = dx[ok]
-                ady = dy[ok]
-                adist = dist[ok]
-                desired_heading = np.arctan2(ady, adx)
-                heading_error = (desired_heading - cur_h[ok] + np.pi) % (2.0 * np.pi) - np.pi
-                steering = np.clip(heading_error * 2.0, -1.0, 1.0)
-                desired_speed = adist / dt
-                required_accel = (desired_speed - cur_spd[ok]) / dt
-                acceleration = np.clip(required_accel / cfg.max_accel, -1.0, 1.0)
-                ego_actions[ok, 0] = acceleration
-                ego_actions[ok, 1] = steering
+            _apply_p_controller(
+                ego_actions, None,
+                self._ego_pred_pos[act_arr, pred_idx, 0], self._ego_pred_pos[act_arr, pred_idx, 1],
+                self._all_x[ego_global], self._all_y[ego_global], self._all_h[ego_global],
+                cur_speeds[ego_global], dt, cfg.max_accel,
+            )
 
         per_env_ms = (time.perf_counter() - t0) * 1000.0 / float(max(n_ok, 1))
         return ego_actions, ok_slots, per_env_ms, failed_in_step

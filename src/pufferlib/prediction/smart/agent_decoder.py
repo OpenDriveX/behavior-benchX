@@ -26,6 +26,17 @@ from pufferlib.prediction.smart.radius_ops import radius, radius_graph
 from pufferlib.prediction.smart.utils import angle_between_2d_vectors, weight_init, wrap_angle
 
 
+def _rel_geom(rel_pos: torch.Tensor, ctr_head_vec: torch.Tensor, rel_head: torch.Tensor, extra=None) -> torch.Tensor:
+    parts = [
+        torch.linalg.vector_norm(rel_pos[:, :2], ord=2, dim=-1),
+        angle_between_2d_vectors(ctr_vector=ctr_head_vec, nbr_vector=rel_pos[:, :2]),
+        rel_head,
+    ]
+    if extra is not None:
+        parts.append(extra)
+    return torch.stack(parts, dim=-1)
+
+
 class SMARTAgentDecoder(nn.Module):
 
     def __init__(self,
@@ -230,6 +241,23 @@ class SMARTAgentDecoder(nn.Module):
                     agent_token_emb, (type_emb_1, shape_emb_1))
         return feat_a
 
+    def _embed_rel(self, rel_feat, emb_layer, empty_ref, fourier_cuda_op=None, cuda_w=None):
+        if rel_feat.size(0) == 0:
+            return empty_ref.new_empty((0, self.hidden_dim))
+        if fourier_cuda_op is not None and cuda_w is not None:
+            return fourier_cuda_op(rel_feat, *cuda_w)
+        return emb_layer(continuous_inputs=rel_feat, categorical_embs=None)
+
+    def _build_all_csr(self, build_csr, n_flat, edge_t, r_t, edge_p, r_pl2a, edge_a, r_a2a):
+        dst_ptr_t, src_t, perm_t = build_csr(edge_t, n_flat)
+        dst_ptr_p, src_p, perm_p = build_csr(edge_p, n_flat)
+        dst_ptr_a, src_a, perm_a = build_csr(edge_a, n_flat)
+        return (
+            dst_ptr_t, src_t, r_t.index_select(0, perm_t) if r_t.size(0) > 0 else r_t,
+            dst_ptr_p, src_p, r_pl2a.index_select(0, perm_p) if r_pl2a.size(0) > 0 else r_pl2a,
+            dst_ptr_a, src_a, r_a2a.index_select(0, perm_a) if r_a2a.size(0) > 0 else r_a2a,
+        )
+
     def build_temporal_edge(self, pos_a, head_a, head_vector_a,
                             num_agent, mask, inference_mask=None):
         """Build temporal self-attention edges."""
@@ -253,17 +281,13 @@ class SMARTAgentDecoder(nn.Module):
         edge_index_t = edge_index_t[:, edge_index_t[1] > edge_index_t[0]]
         edge_index_t = edge_index_t[:, edge_index_t[1] - edge_index_t[0] <= self.time_span // self.shift]
 
-        rel_pos_t = pos_t[edge_index_t[0]] - pos_t[edge_index_t[1]]
-        rel_head_t = wrap_angle(head_t[edge_index_t[0]] - head_t[edge_index_t[1]])
-        r_t = torch.stack([
-            torch.linalg.vector_norm(rel_pos_t[:, :2], ord=2, dim=-1),
-            angle_between_2d_vectors(
-                ctr_vector=head_vector_t[edge_index_t[1]],
-                nbr_vector=rel_pos_t[:, :2]),
-            rel_head_t,
-            (edge_index_t[0] - edge_index_t[1]).float()], dim=-1)
-        r_t = self.r_t_emb(continuous_inputs=r_t, categorical_embs=None)
-        return edge_index_t, r_t
+        r_t = _rel_geom(
+            pos_t[edge_index_t[0]] - pos_t[edge_index_t[1]],
+            head_vector_t[edge_index_t[1]],
+            wrap_angle(head_t[edge_index_t[0]] - head_t[edge_index_t[1]]),
+            (edge_index_t[0] - edge_index_t[1]).float(),
+        )
+        return edge_index_t, self.r_t_emb(continuous_inputs=r_t, categorical_embs=None)
 
     def build_interaction_edge(self, pos_a, head_a, head_vector_a,
                                batch_s, mask_s, ptr_s=None):
@@ -276,16 +300,12 @@ class SMARTAgentDecoder(nn.Module):
             loop=False, max_num_neighbors=300, ptr=ptr_s)
         edge_index_a2a = subgraph(subset=mask_s, edge_index=edge_index_a2a)[0]
 
-        rel_pos_a2a = pos_s[edge_index_a2a[0]] - pos_s[edge_index_a2a[1]]
-        rel_head_a2a = wrap_angle(head_s[edge_index_a2a[0]] - head_s[edge_index_a2a[1]])
-        r_a2a = torch.stack([
-            torch.linalg.vector_norm(rel_pos_a2a[:, :2], ord=2, dim=-1),
-            angle_between_2d_vectors(
-                ctr_vector=head_vector_s[edge_index_a2a[1]],
-                nbr_vector=rel_pos_a2a[:, :2]),
-            rel_head_a2a], dim=-1)
-        r_a2a = self.r_a2a_emb(continuous_inputs=r_a2a, categorical_embs=None)
-        return edge_index_a2a, r_a2a
+        r_a2a = _rel_geom(
+            pos_s[edge_index_a2a[0]] - pos_s[edge_index_a2a[1]],
+            head_vector_s[edge_index_a2a[1]],
+            wrap_angle(head_s[edge_index_a2a[0]] - head_s[edge_index_a2a[1]]),
+        )
+        return edge_index_a2a, self.r_a2a_emb(continuous_inputs=r_a2a, categorical_embs=None)
 
     def build_map2agent_edge(self, data, num_tokens, pos_a, head_a,
                              head_vector_a, mask, batch_s, batch_pl,
@@ -299,10 +319,7 @@ class SMARTAgentDecoder(nn.Module):
         pos_pl_base = data['pt_token']['position'][:, :self.input_dim].contiguous()
         orient_pl_base = data['pt_token']['orientation'].contiguous()
         num_pt = pos_pl_base.shape[0]
-        if num_tokens == 1:
-            pos_pl_rep = pos_pl_base
-        else:
-            pos_pl_rep = pos_pl_base.repeat(num_tokens, 1)
+        pos_pl_rep = pos_pl_base if num_tokens == 1 else pos_pl_base.repeat(num_tokens, 1)
 
         edge_index_pl2a = radius(
             x=pos_s[:, :2], y=pos_pl_rep[:, :2], r=self.pl2a_radius,
@@ -314,17 +331,12 @@ class SMARTAgentDecoder(nn.Module):
                 (edge_index_pl2a[0].remainder(num_pt), edge_index_pl2a[1]), dim=0
             )
 
-        rel_pos_pl2a = pos_pl_base[edge_index_pl2a[0]] - pos_s[edge_index_pl2a[1]]
-        rel_orient_pl2a = wrap_angle(
-            orient_pl_base[edge_index_pl2a[0]] - head_s[edge_index_pl2a[1]])
-        r_pl2a = torch.stack([
-            torch.linalg.vector_norm(rel_pos_pl2a[:, :2], ord=2, dim=-1),
-            angle_between_2d_vectors(
-                ctr_vector=head_vector_s[edge_index_pl2a[1]],
-                nbr_vector=rel_pos_pl2a[:, :2]),
-            rel_orient_pl2a], dim=-1)
-        r_pl2a = self.r_pt2a_emb(continuous_inputs=r_pl2a, categorical_embs=None)
-        return edge_index_pl2a, r_pl2a
+        r_pl2a = _rel_geom(
+            pos_pl_base[edge_index_pl2a[0]] - pos_s[edge_index_pl2a[1]],
+            head_vector_s[edge_index_pl2a[1]],
+            wrap_angle(orient_pl_base[edge_index_pl2a[0]] - head_s[edge_index_pl2a[1]]),
+        )
+        return edge_index_pl2a, self.r_pt2a_emb(continuous_inputs=r_pl2a, categorical_embs=None)
 
     def _build_batch_vectors(self, data, num_tokens, device):
         """Build batch vectors for spatial edge construction."""
@@ -413,13 +425,14 @@ class SMARTAgentDecoder(nn.Module):
         x_pt = map_enc['x_pt']
         if self._can_use_cuda_fused(feat_a):
             build_csr = torch.ops.pufferlib.build_csr_cuda
-            n_flat = num_agent * num_tokens
-            dst_ptr_t, src_t, perm_t = build_csr(edge_index_t, n_flat)
-            r_t_s = r_t.index_select(0, perm_t) if r_t.size(0) > 0 else r_t
-            dst_ptr_p, src_p, perm_p = build_csr(edge_index_pl2a, n_flat)
-            r_p_s = r_pl2a.index_select(0, perm_p) if r_pl2a.size(0) > 0 else r_pl2a
-            dst_ptr_a, src_a, perm_a = build_csr(edge_index_a2a, n_flat)
-            r_a_s = r_a2a.index_select(0, perm_a) if r_a2a.size(0) > 0 else r_a2a
+            (
+                dst_ptr_t, src_t, r_t_s,
+                dst_ptr_p, src_p, r_p_s,
+                dst_ptr_a, src_a, r_a_s,
+            ) = self._build_all_csr(
+                build_csr, num_agent * num_tokens,
+                edge_index_t, r_t, edge_index_pl2a, r_pl2a, edge_index_a2a, r_a2a,
+            )
             all_weights, pt2a_packed = self._pack_all_decoder_weights(return_pt2a=True)
             pt2a_kv = [
                 layer.precompute_kv_packed(x_pt, packed_weights=pw)
@@ -708,18 +721,9 @@ class SMARTAgentDecoder(nn.Module):
                         self.a2a_radius, 300,
                         self.pl2a_radius, 0,
                     )
-                    r_t_s = (
-                        self.r_t_emb(continuous_inputs=rel_t, categorical_embs=None)
-                        if rel_t.size(0) > 0 else pos_h.new_empty((0, self.hidden_dim))
-                    )
-                    r_a_s = (
-                        self.r_a2a_emb(continuous_inputs=rel_a, categorical_embs=None)
-                        if rel_a.size(0) > 0 else pos_h.new_empty((0, self.hidden_dim))
-                    )
-                    r_p_s = (
-                        self.r_pt2a_emb(continuous_inputs=rel_p, categorical_embs=None)
-                        if rel_p.size(0) > 0 else pos_h.new_empty((0, self.hidden_dim))
-                    )
+                    r_t_s = self._embed_rel(rel_t, self.r_t_emb, pos_h)
+                    r_a_s = self._embed_rel(rel_a, self.r_a2a_emb, pos_h)
+                    r_p_s = self._embed_rel(rel_p, self.r_pt2a_emb, pos_h)
                     h_cur = full_eval_op(
                         feat_hist, pt2a_kv_packed, kv_t_caches,
                         r_t_s, dst_ptr_t, src_t,
@@ -739,13 +743,14 @@ class SMARTAgentDecoder(nn.Module):
                         ptr_s=ptr_agent_h, ptr_pl=ptr_pl_h)
 
                     if use_cuda_fused:
-                        n_flat_h = num_agent * H_tok
-                        dst_ptr_t, src_t, perm_t = build_csr(edge_index_t, n_flat_h)
-                        r_t_s = r_t.index_select(0, perm_t) if r_t.size(0) > 0 else r_t
-                        dst_ptr_p, src_p, perm_p = build_csr(edge_index_pl2a, n_flat_h)
-                        r_p_s = r_pl2a.index_select(0, perm_p) if r_pl2a.size(0) > 0 else r_pl2a
-                        dst_ptr_a, src_a, perm_a = build_csr(edge_index_a2a, n_flat_h)
-                        r_a_s = r_a2a.index_select(0, perm_a) if r_a2a.size(0) > 0 else r_a2a
+                        (
+                            dst_ptr_t, src_t, r_t_s,
+                            dst_ptr_p, src_p, r_p_s,
+                            dst_ptr_a, src_a, r_a_s,
+                        ) = self._build_all_csr(
+                            build_csr, num_agent * H_tok,
+                            edge_index_t, r_t, edge_index_pl2a, r_pl2a, edge_index_a2a, r_a2a,
+                        )
                         h_cur = full_eval_op(
                             feat_hist, pt2a_kv_packed, kv_t_caches,
                             r_t_s, dst_ptr_t, src_t,
@@ -845,7 +850,6 @@ class SMARTAgentDecoder(nn.Module):
 
                 if use_cuda_fused:
                     if can_fuse_pl2a and step_edges_op is not None:
-                        # Single-sync combined edge builder for (temporal, a2a, pl2a): 1 D2H sync instead of 3!
                         (
                             dst_ptr_t, src_t, rel_t,
                             dst_ptr_a, src_a, rel_a,
@@ -855,82 +859,41 @@ class SMARTAgentDecoder(nn.Module):
                             pos_pl_base, orient_pl_base, ptr_agent_1, ptr_pl_1,
                             r_start, q, self.a2a_radius, 300, self.pl2a_radius, 0,
                         )
-                        if fourier_cuda_op is not None:
-                            r_t = fourier_cuda_op(rel_t, *r_t_w) if rel_t.size(0) > 0 else pos_a.new_empty((0, self.hidden_dim))
-                            r_a_s = fourier_cuda_op(rel_a, *r_a2a_w) if rel_a.size(0) > 0 else pos_a.new_empty((0, self.hidden_dim))
-                            r_p_s = fourier_cuda_op(rel_p, *r_pt2a_w) if rel_p.size(0) > 0 else pos_a.new_empty((0, self.hidden_dim))
-                        else:
-                            r_t = self.r_t_emb(continuous_inputs=rel_t, categorical_embs=None) if rel_t.size(0) > 0 else pos_a.new_empty((0, self.hidden_dim))
-                            r_a_s = self.r_a2a_emb(continuous_inputs=rel_a, categorical_embs=None) if rel_a.size(0) > 0 else pos_a.new_empty((0, self.hidden_dim))
-                            r_p_s = self.r_pt2a_emb(continuous_inputs=rel_p, categorical_embs=None) if rel_p.size(0) > 0 else pos_a.new_empty((0, self.hidden_dim))
+                        r_t = self._embed_rel(rel_t, self.r_t_emb, pos_a, fourier_cuda_op, r_t_w)
+                        r_a_s = self._embed_rel(rel_a, self.r_a2a_emb, pos_a, fourier_cuda_op, r_a2a_w)
+                        r_p_s = self._embed_rel(rel_p, self.r_pt2a_emb, pos_a, fourier_cuda_op, r_pt2a_w)
                     else:
-                        # 1) Fused temporal CSR + 4D relative geometry features
                         dst_ptr_t, src_t, rel_t = temporal_csr_feat_op(
                             src_valid, pos_a, head_a, head_vec_q, r_start, q
                         )
-                        r_t = (
-                            fourier_cuda_op(rel_t, *r_t_w)
-                            if (rel_t.size(0) > 0 and fourier_cuda_op is not None)
-                            else (
-                                self.r_t_emb(continuous_inputs=rel_t, categorical_embs=None)
-                                if rel_t.size(0) > 0
-                                else pos_a.new_empty((0, self.hidden_dim))
-                            )
-                        )
+                        r_t = self._embed_rel(rel_t, self.r_t_emb, pos_a, fourier_cuda_op, r_t_w)
 
-                        # 2) Fused agent-to-agent radius -> CSR + 3D relative geometry features
                         dst_ptr_a, src_a, rel_a = radius_csr_feat_op(
                             pos_q, head_q, pos_q, head_q, head_vec_q,
                             ptr_agent_1, ptr_agent_1, self.a2a_radius, 300, True,
                         )
-                        r_a_s = (
-                            fourier_cuda_op(rel_a, *r_a2a_w)
-                            if (rel_a.size(0) > 0 and fourier_cuda_op is not None)
-                            else (
-                                self.r_a2a_emb(continuous_inputs=rel_a, categorical_embs=None)
-                                if rel_a.size(0) > 0
-                                else pos_a.new_empty((0, self.hidden_dim))
-                            )
-                        )
+                        r_a_s = self._embed_rel(rel_a, self.r_a2a_emb, pos_a, fourier_cuda_op, r_a2a_w)
 
-                        # 3) Fused map-to-agent radius -> CSR + 3D relative geometry features
                         if can_fuse_pl2a:
                             dst_ptr_p, src_p, rel_p = radius_csr_feat_op(
                                 pos_pl_base, orient_pl_base, pos_q, head_q, head_vec_q,
                                 ptr_pl_1, ptr_agent_1, self.pl2a_radius, 0, False,
                             )
-                            r_p_s = (
-                                fourier_cuda_op(rel_p, *r_pt2a_w)
-                                if (rel_p.size(0) > 0 and fourier_cuda_op is not None)
-                                else (
-                                    self.r_pt2a_emb(continuous_inputs=rel_p, categorical_embs=None)
-                                    if rel_p.size(0) > 0
-                                    else pos_a.new_empty((0, self.hidden_dim))
-                                )
-                            )
+                            r_p_s = self._embed_rel(rel_p, self.r_pt2a_emb, pos_a, fourier_cuda_op, r_pt2a_w)
                         else:
                             edge_index_pl2a = radius(
                                 x=pos_q[:, :2], y=pos_pl_base[:, :2], r=self.pl2a_radius,
                                 batch_x=batch_s_1, batch_y=batch_pl_1, max_num_neighbors=300,
                                 ptr_x=ptr_agent_1, ptr_y=ptr_pl_1)
-                            if edge_index_pl2a.size(1) > 0:
-                                rel_pos_pl2a = pos_pl_base[edge_index_pl2a[0]] - pos_q[edge_index_pl2a[1]]
-                                rel_orient_pl2a = wrap_angle(
-                                    orient_pl_base[edge_index_pl2a[0]] - head_q[edge_index_pl2a[1]])
-                                r_pl2a = torch.stack([
-                                    torch.linalg.vector_norm(rel_pos_pl2a[:, :2], ord=2, dim=-1),
-                                    angle_between_2d_vectors(
-                                        ctr_vector=head_vec_q[edge_index_pl2a[1]],
-                                        nbr_vector=rel_pos_pl2a[:, :2]),
-                                    rel_orient_pl2a,
-                                ], dim=-1)
-                                r_pl2a = (
-                                    fourier_cuda_op(r_pl2a, *r_pt2a_w)
-                                    if fourier_cuda_op is not None
-                                    else self.r_pt2a_emb(continuous_inputs=r_pl2a, categorical_embs=None)
+                            rel_pl2a = (
+                                _rel_geom(
+                                    pos_pl_base[edge_index_pl2a[0]] - pos_q[edge_index_pl2a[1]],
+                                    head_vec_q[edge_index_pl2a[1]],
+                                    wrap_angle(orient_pl_base[edge_index_pl2a[0]] - head_q[edge_index_pl2a[1]]),
                                 )
-                            else:
-                                r_pl2a = pos_a.new_empty((0, self.hidden_dim))
+                                if edge_index_pl2a.size(1) > 0 else pos_a.new_empty((0, 3))
+                            )
+                            r_pl2a = self._embed_rel(rel_pl2a, self.r_pt2a_emb, pos_a, fourier_cuda_op, r_pt2a_w)
                             dst_ptr_p, src_p, perm_p = build_csr(edge_index_pl2a, num_agent)
                             r_p_s = r_pl2a.index_select(0, perm_p) if r_pl2a.size(0) > 0 else r_pl2a
 
@@ -944,61 +907,45 @@ class SMARTAgentDecoder(nn.Module):
                         self.num_layers, self.num_heads, self.head_dim, scale_val,
                     )
                 else:
-                    # 1) Temporal edges strictly from [r_start, q) -> q
                     a_ids, rel_r = src_valid.nonzero(as_tuple=True)
                     abs_r = rel_r + r_start
-                    if a_ids.numel() > 0:
-                        rel_pos_t = pos_a[a_ids, abs_r] - pos_q[a_ids]
-                        rel_head_t = wrap_angle(head_a[a_ids, abs_r] - head_q[a_ids])
-                        r_t = torch.stack([
-                            torch.linalg.vector_norm(rel_pos_t[:, :2], ord=2, dim=-1),
-                            angle_between_2d_vectors(
-                                ctr_vector=head_vec_q[a_ids],
-                                nbr_vector=rel_pos_t[:, :2]),
-                            rel_head_t,
+                    rel_t = (
+                        _rel_geom(
+                            pos_a[a_ids, abs_r] - pos_q[a_ids],
+                            head_vec_q[a_ids],
+                            wrap_angle(head_a[a_ids, abs_r] - head_q[a_ids]),
                             (abs_r - q).float(),
-                        ], dim=-1)
-                        r_t = self.r_t_emb(continuous_inputs=r_t, categorical_embs=None)
-                    else:
-                        r_t = pos_a.new_empty((0, self.hidden_dim))
+                        )
+                        if a_ids.numel() > 0 else pos_a.new_empty((0, 4))
+                    )
+                    r_t = self._embed_rel(rel_t, self.r_t_emb, pos_a)
 
-                    # 2) Agent-to-agent edges on single slice q
                     edge_index_a2a = radius_graph(
                         x=pos_q[:, :2], r=self.a2a_radius, batch=batch_s_1,
                         loop=False, max_num_neighbors=300, ptr=ptr_agent_1)
-                    if edge_index_a2a.size(1) > 0:
-                        rel_pos_a2a = pos_q[edge_index_a2a[0]] - pos_q[edge_index_a2a[1]]
-                        rel_head_a2a = wrap_angle(head_q[edge_index_a2a[0]] - head_q[edge_index_a2a[1]])
-                        r_a2a = torch.stack([
-                            torch.linalg.vector_norm(rel_pos_a2a[:, :2], ord=2, dim=-1),
-                            angle_between_2d_vectors(
-                                ctr_vector=head_vec_q[edge_index_a2a[1]],
-                                nbr_vector=rel_pos_a2a[:, :2]),
-                            rel_head_a2a,
-                        ], dim=-1)
-                        r_a2a = self.r_a2a_emb(continuous_inputs=r_a2a, categorical_embs=None)
-                    else:
-                        r_a2a = pos_a.new_empty((0, self.hidden_dim))
+                    rel_a2a = (
+                        _rel_geom(
+                            pos_q[edge_index_a2a[0]] - pos_q[edge_index_a2a[1]],
+                            head_vec_q[edge_index_a2a[1]],
+                            wrap_angle(head_q[edge_index_a2a[0]] - head_q[edge_index_a2a[1]]),
+                        )
+                        if edge_index_a2a.size(1) > 0 else pos_a.new_empty((0, 3))
+                    )
+                    r_a2a = self._embed_rel(rel_a2a, self.r_a2a_emb, pos_a)
 
-                    # 3) Map-to-agent edges on single slice q against unrepeated map tokens
                     edge_index_pl2a = radius(
                         x=pos_q[:, :2], y=pos_pl_base[:, :2], r=self.pl2a_radius,
                         batch_x=batch_s_1, batch_y=batch_pl_1, max_num_neighbors=300,
                         ptr_x=ptr_agent_1, ptr_y=ptr_pl_1)
-                    if edge_index_pl2a.size(1) > 0:
-                        rel_pos_pl2a = pos_pl_base[edge_index_pl2a[0]] - pos_q[edge_index_pl2a[1]]
-                        rel_orient_pl2a = wrap_angle(
-                            orient_pl_base[edge_index_pl2a[0]] - head_q[edge_index_pl2a[1]])
-                        r_pl2a = torch.stack([
-                            torch.linalg.vector_norm(rel_pos_pl2a[:, :2], ord=2, dim=-1),
-                            angle_between_2d_vectors(
-                                ctr_vector=head_vec_q[edge_index_pl2a[1]],
-                                nbr_vector=rel_pos_pl2a[:, :2]),
-                            rel_orient_pl2a,
-                        ], dim=-1)
-                        r_pl2a = self.r_pt2a_emb(continuous_inputs=r_pl2a, categorical_embs=None)
-                    else:
-                        r_pl2a = pos_a.new_empty((0, self.hidden_dim))
+                    rel_pl2a = (
+                        _rel_geom(
+                            pos_pl_base[edge_index_pl2a[0]] - pos_q[edge_index_pl2a[1]],
+                            head_vec_q[edge_index_pl2a[1]],
+                            wrap_angle(orient_pl_base[edge_index_pl2a[0]] - head_q[edge_index_pl2a[1]]),
+                        )
+                        if edge_index_pl2a.size(1) > 0 else pos_a.new_empty((0, 3))
+                    )
+                    r_pl2a = self._embed_rel(rel_pl2a, self.r_pt2a_emb, pos_a)
 
                     edge_index_t = torch.stack((a_ids * win_len + rel_r, a_ids), dim=0)
                     h_q = h_q_next
@@ -1054,63 +1001,47 @@ class SMARTAgentDecoder(nn.Module):
                     q, nxt, t, self.shift, compute_nxt,
                 )
                 if compute_nxt:
-                    if x_a_prepacked is not None:
-                        x_a_nxt = self.x_a_emb.forward_prepacked(feat_nxt_buf, x_a_prepacked, static_cat_sum_1)
-                    else:
-                        x_a_nxt = self.x_a_emb(
-                            continuous_inputs=feat_nxt_buf,
-                            categorical_embs=static_cat_1,
-                        )
-                    tok_emb_nxt = all_token_embs[agent_types, next_token_idx]
-                    h_q_next = self.fusion_emb(torch.cat((tok_emb_nxt, x_a_nxt), dim=-1))
+                    x_a_nxt = (
+                        self.x_a_emb.forward_prepacked(feat_nxt_buf, x_a_prepacked, static_cat_sum_1)
+                        if x_a_prepacked is not None
+                        else self.x_a_emb(continuous_inputs=feat_nxt_buf, categorical_embs=static_cat_1)
+                    )
+                    h_q_next = self.fusion_emb(torch.cat((all_token_embs[agent_types, next_token_idx], x_a_nxt), dim=-1))
             else:
-                # Direct 2D codebook lookup: (N, shift+1, 4, 2) without materializing (N, 2048, ...)
                 next_token_traj = traj_all_buf[agent_types, next_token_idx]
-
-                # Rotate by current heading (reuse cached cos/sin in head_vector_a) and translate to world coords
                 cos_t = head_vector_a[:, q, 0][:, None, None]
                 sin_t = head_vector_a[:, q, 1][:, None, None]
-                tx = next_token_traj[..., 0]
-                ty = next_token_traj[..., 1]
+                tx, ty = next_token_traj[..., 0], next_token_traj[..., 1]
                 origin = pos_a[:, q, :]
-                wx = tx * cos_t - ty * sin_t + origin[:, None, None, 0]
-                wy = tx * sin_t + ty * cos_t + origin[:, None, None, 1]
-                traj_world = torch.stack((wx, wy), dim=-1)
+                traj_world = torch.stack((
+                    tx * cos_t - ty * sin_t + origin[:, None, None, 0],
+                    tx * sin_t + ty * cos_t + origin[:, None, None, 1],
+                ), dim=-1)
 
-                step_positions = traj_world[:, 1:].mean(dim=2)  # (N, 5, 2)
+                step_positions = traj_world[:, 1:].mean(dim=2)
                 diff_xy = traj_world[:, 1:, 0, :] - traj_world[:, 1:, 3, :]
                 step_headings = torch.atan2(diff_xy[:, :, 1], diff_xy[:, :, 0])
-
                 pred_traj[:, t * self.shift:(t + 1) * self.shift] = step_positions
                 pred_head[:, t * self.shift:(t + 1) * self.shift] = step_headings
 
-                pos_nxt = step_positions[:, -1]
-                head_nxt = step_headings[:, -1]
-                pos_a[:, nxt] = pos_nxt
-                head_a[:, nxt] = head_nxt
-
+                pos_nxt, head_nxt = step_positions[:, -1], step_headings[:, -1]
+                pos_a[:, nxt], head_a[:, nxt] = pos_nxt, head_nxt
                 next_token_idx_list.append(next_token_idx[:, None])
 
-                # Build ONLY the single newly predicted slot's input embedding for t + 1
                 if compute_nxt:
                     head_vec_nxt = torch.stack((head_nxt.cos(), head_nxt.sin()), dim=-1)
                     head_vector_a[:, nxt] = head_vec_nxt
                     motion_nxt = pos_nxt - pos_a[:, q]
                     feat_nxt_in = torch.stack([
                         torch.linalg.vector_norm(motion_nxt[:, :2], ord=2, dim=-1),
-                        angle_between_2d_vectors(
-                            ctr_vector=head_vec_nxt,
-                            nbr_vector=motion_nxt[:, :2]),
+                        angle_between_2d_vectors(ctr_vector=head_vec_nxt, nbr_vector=motion_nxt[:, :2]),
                     ], dim=-1)
-                    if x_a_prepacked is not None:
-                        x_a_nxt = self.x_a_emb.forward_prepacked(feat_nxt_in, x_a_prepacked, static_cat_sum_1)
-                    else:
-                        x_a_nxt = self.x_a_emb(
-                            continuous_inputs=feat_nxt_in,
-                            categorical_embs=static_cat_1,
-                        )
-                    tok_emb_nxt = all_token_embs[agent_types, next_token_idx]
-                    h_q_next = self.fusion_emb(torch.cat((tok_emb_nxt, x_a_nxt), dim=-1))
+                    x_a_nxt = (
+                        self.x_a_emb.forward_prepacked(feat_nxt_in, x_a_prepacked, static_cat_sum_1)
+                        if x_a_prepacked is not None
+                        else self.x_a_emb(continuous_inputs=feat_nxt_in, categorical_embs=static_cat_1)
+                    )
+                    h_q_next = self.fusion_emb(torch.cat((all_token_embs[agent_types, next_token_idx], x_a_nxt), dim=-1))
 
         gt_valid = data['agent']['valid_mask'][:, self.num_historical_steps:]
         gt_valid = gt_valid & eval_mask.unsqueeze(1)

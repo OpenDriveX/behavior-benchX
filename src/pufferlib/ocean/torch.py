@@ -11,12 +11,9 @@ import torch.nn.functional as F
 
 import pufferlib
 import pufferlib.models
-import numpy as np
-from typing import Tuple, Optional, Dict, List
 
 from pufferlib.models import Default as Policy  # noqa: F401
 from pufferlib.models import Convolutional as Conv  # noqa: F401
-from torch.distributions import Dirichlet
 
 
 Recurrent = pufferlib.models.LSTMWrapper
@@ -47,166 +44,61 @@ def _encode_road_objects(road_encoder: nn.Sequential, road_objects: torch.Tensor
     return road_encoder(torch.cat([road_continuous, road_onehot], dim=2))
 
 
-class Drive(nn.Module):
-    def __init__(self, env, input_size=128, hidden_size=128, action_chunk_size=1, **kwargs):
-        super().__init__()
+def _entity_mlp(in_dim: int, out_dim: int, *, with_gelu: bool = False) -> nn.Sequential:
+    layers = [
+        pufferlib.pytorch.layer_init(nn.Linear(in_dim, out_dim)),
+        nn.LayerNorm(out_dim),
+    ]
+    if with_gelu:
+        layers.append(nn.GELU())
+    layers.append(pufferlib.pytorch.layer_init(nn.Linear(out_dim, out_dim)))
+    return nn.Sequential(*layers)
+
+
+class _DrivePolicyMixin:
+    """Shared observation parsing, action/value decoding, and encoder scaffolding for Drive policies."""
+
+    def _init_drive_metadata(self, env, hidden_size: int, *, include_creward: bool = False) -> None:
         self.hidden_size = hidden_size
-        self.action_chunk_size = action_chunk_size
-        self.observation_size = env.single_observation_space.shape[0]
-        self.max_partner_objects = env.max_partner_objects
-        self.partner_features = env.partner_features
-        self.max_road_objects = env.max_road_objects
-        self.road_features = env.road_features
-        self.road_features_after_onehot = env.road_features + 6  # 6 is the number of one-hot encoded categories
-
-        # Determine ego dimension from environment's dynamics model
-        self.ego_dim = 10 if env.dynamics_model == "jerk" else 7
-        self.ego_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.ego_dim, input_size)),
-            nn.LayerNorm(input_size),
-            # nn.ReLU(),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-
-        self.road_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.road_features_after_onehot, input_size)),
-            nn.LayerNorm(input_size),
-            # nn.ReLU(),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-
-        self.partner_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.partner_features, input_size)),
-            nn.LayerNorm(input_size),
-            # nn.ReLU(),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-
-        self.shared_embedding = nn.Sequential(
-            nn.GELU(),
-            pufferlib.pytorch.layer_init(nn.Linear(3 * input_size, hidden_size)),
-        )
-        self.is_continuous = isinstance(env.single_action_space, pufferlib.spaces.Box)
-
-        if self.is_continuous:
-            self.atn_dim = (env.single_action_space.shape[0],) * 2
-        else:
-            self.atn_dim = env.single_action_space.nvec.tolist()
-
-        self.actor = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, sum(self.atn_dim)), std=0.01)
-        self.value_fn = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, 1), std=1)
-
-    def forward(self, observations, state=None):
-        hidden = self.encode_observations(observations)
-        actions, value = self.decode_actions(hidden)
-        return actions, value
-
-    def forward_train(self, x, state=None):
-        return self.forward(x, state)
-    
-    def forward_eval(self, x, state=None):
-        return self.forward(x, state)
-
-    def encode_observations(self, observations, state=None):
-        ego_dim = self.ego_dim
-        partner_dim = self.max_partner_objects * self.partner_features
-        road_dim = self.max_road_objects * self.road_features
-        ego_obs = observations[:, :ego_dim]
-        partner_obs = observations[:, ego_dim : ego_dim + partner_dim]
-        road_obs = observations[:, ego_dim + partner_dim : ego_dim + partner_dim + road_dim]
-
-        partner_objects = partner_obs.view(-1, self.max_partner_objects, self.partner_features)
-        road_objects = road_obs.view(-1, self.max_road_objects, self.road_features)
-
-        ego_features = self.ego_encoder(ego_obs)
-        partner_features, _ = self.partner_encoder(partner_objects).max(dim=1)
-        road_features, _ = _encode_road_objects(self.road_encoder, road_objects, self.road_features).max(dim=1)
-
-        concat_features = torch.cat([ego_features, road_features, partner_features], dim=1)
-
-        # Pass through shared embedding
-        embedding = F.relu(self.shared_embedding(concat_features))
-        # embedding = self.shared_embedding(concat_features)
-        return embedding
-
-    def decode_actions(self, flat_hidden):
-        if self.is_continuous:
-            parameters = self.actor(flat_hidden)
-            loc, scale = torch.split(parameters, self.atn_dim, dim=1)
-            std = torch.nn.functional.softplus(scale) + 1e-4
-            action = torch.distributions.Normal(loc, std)
-        else:
-            action = self.actor(flat_hidden)
-            action = torch.split(action, self.atn_dim, dim=1)
-
-        value = self.value_fn(flat_hidden)
-
-        return action, value
-
-
-class DriveConditioned(nn.Module):
-    """Drive policy with Gigaflow-paper reward conditioning (Creward).
-
-    Identical to Drive but reads an additional CREWARD_FEATURES-long channel
-    after the road block and encodes it through a separate MLP before
-    concatenating with the ego/partner/road features. Used in combination
-    with `env.reward_conditioning=True` and the `drive_gigaflow_conditioning.ini`
-    config.
-    """
-    def __init__(self, env, input_size=128, hidden_size=128, action_chunk_size=1, **kwargs):
-        super().__init__()
-        from pufferlib.ocean.drive import binding
-        self.hidden_size = hidden_size
-        self.action_chunk_size = action_chunk_size
         self.observation_size = env.single_observation_space.shape[0]
         self.max_partner_objects = env.max_partner_objects
         self.partner_features = env.partner_features
         self.max_road_objects = env.max_road_objects
         self.road_features = env.road_features
         self.road_features_after_onehot = env.road_features + 6
-
         self.ego_dim = 10 if env.dynamics_model == "jerk" else 7
-        self.creward_dim = binding.CREWARD_FEATURES
+        if include_creward:
+            from pufferlib.ocean.drive import binding
+            self.creward_dim = binding.CREWARD_FEATURES
 
-        self.ego_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.ego_dim, input_size)),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.road_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.road_features_after_onehot, input_size)),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.partner_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.partner_features, input_size)),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.creward_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.creward_dim, input_size)),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-
-        # 4 branches now: ego, road, partner, creward
-        self.shared_embedding = nn.Sequential(
-            nn.GELU(),
-            pufferlib.pytorch.layer_init(nn.Linear(4 * input_size, hidden_size)),
-        )
+    def _init_action_value_heads(self, env, hidden_size: int) -> None:
         self.is_continuous = isinstance(env.single_action_space, pufferlib.spaces.Box)
-        if self.is_continuous:
-            self.atn_dim = (env.single_action_space.shape[0],) * 2
-        else:
-            self.atn_dim = env.single_action_space.nvec.tolist()
-
+        self.atn_dim = (
+            (env.single_action_space.shape[0],) * 2
+            if self.is_continuous
+            else env.single_action_space.nvec.tolist()
+        )
         self.actor = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, sum(self.atn_dim)), std=0.01)
         self.value_fn = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, 1), std=1)
 
-    def forward(self, observations, state=None):
+    def _parse_obs(self, observations: torch.Tensor, *, ego_offset: int = 0, include_creward: bool = False):
+        ego_dim = self.ego_dim
+        partner_dim = self.max_partner_objects * self.partner_features
+        road_dim = self.max_road_objects * self.road_features
+        ego_obs = observations[:, ego_offset:ego_dim]
+        p_start = ego_dim
+        r_start = p_start + partner_dim
+        partner_objects = observations[:, p_start:r_start].view(-1, self.max_partner_objects, self.partner_features)
+        road_objects = observations[:, r_start:r_start + road_dim].view(-1, self.max_road_objects, self.road_features)
+        if not include_creward:
+            return ego_obs, partner_objects, road_objects
+        c_start = r_start + road_dim
+        creward_obs = observations[:, c_start:c_start + self.creward_dim]
+        return ego_obs, partner_objects, road_objects, creward_obs
+
+    def forward(self, observations, state=None, trunc_or_term_before=None, episode_ended=False):
         hidden = self.encode_observations(observations)
-        actions, value = self.decode_actions(hidden)
-        return actions, value
+        return self.decode_actions(hidden)
 
     def forward_train(self, x, state=None):
         return self.forward(x, state)
@@ -214,40 +106,54 @@ class DriveConditioned(nn.Module):
     def forward_eval(self, x, state=None):
         return self.forward(x, state)
 
-    def encode_observations(self, observations, state=None):
-        ego_dim = self.ego_dim
-        partner_dim = self.max_partner_objects * self.partner_features
-        road_dim = self.max_road_objects * self.road_features
-        cre_dim = self.creward_dim
-
-        ego_obs = observations[:, :ego_dim]
-        partner_obs = observations[:, ego_dim : ego_dim + partner_dim]
-        road_obs = observations[:, ego_dim + partner_dim : ego_dim + partner_dim + road_dim]
-        creward_obs = observations[:, ego_dim + partner_dim + road_dim : ego_dim + partner_dim + road_dim + cre_dim]
-
-        partner_objects = partner_obs.view(-1, self.max_partner_objects, self.partner_features)
-        road_objects = road_obs.view(-1, self.max_road_objects, self.road_features)
-
-        ego_features = self.ego_encoder(ego_obs)
-        partner_features, _ = self.partner_encoder(partner_objects).max(dim=1)
-        road_features, _ = _encode_road_objects(self.road_encoder, road_objects, self.road_features).max(dim=1)
-        creward_features = self.creward_encoder(creward_obs)
-
-        concat_features = torch.cat([ego_features, road_features, partner_features, creward_features], dim=1)
-        embedding = F.relu(self.shared_embedding(concat_features))
-        return embedding
+    def _decode_from_actor_critic_hidden(self, actor_h: torch.Tensor, critic_h: torch.Tensor):
+        if self.is_continuous:
+            loc, scale = torch.split(self.actor(actor_h), self.atn_dim, dim=1)
+            action = torch.distributions.Normal(loc, F.softplus(scale) + 1e-4)
+        else:
+            action = torch.split(self.actor(actor_h), self.atn_dim, dim=1)
+        return action, self.value_fn(critic_h)
 
     def decode_actions(self, flat_hidden):
-        if self.is_continuous:
-            parameters = self.actor(flat_hidden)
-            loc, scale = torch.split(parameters, self.atn_dim, dim=1)
-            std = torch.nn.functional.softplus(scale) + 1e-4
-            action = torch.distributions.Normal(loc, std)
-        else:
-            action = self.actor(flat_hidden)
-            action = torch.split(action, self.atn_dim, dim=1)
-        value = self.value_fn(flat_hidden)
-        return action, value
+        return self._decode_from_actor_critic_hidden(flat_hidden, flat_hidden)
+
+
+class Drive(_DrivePolicyMixin, nn.Module):
+    _conditioned = False
+
+    def __init__(self, env, input_size=128, hidden_size=128, action_chunk_size=1, **kwargs):
+        super().__init__()
+        self.action_chunk_size = action_chunk_size
+        self._init_drive_metadata(env, hidden_size, include_creward=self._conditioned)
+        self.ego_encoder = _entity_mlp(self.ego_dim, input_size)
+        self.road_encoder = _entity_mlp(self.road_features_after_onehot, input_size)
+        self.partner_encoder = _entity_mlp(self.partner_features, input_size)
+        branches = 3
+        if self._conditioned:
+            self.creward_encoder = _entity_mlp(self.creward_dim, input_size)
+            branches = 4
+        self.shared_embedding = nn.Sequential(
+            nn.GELU(),
+            pufferlib.pytorch.layer_init(nn.Linear(branches * input_size, hidden_size)),
+        )
+        self._init_action_value_heads(env, hidden_size)
+
+    def encode_observations(self, observations, state=None):
+        parsed = self._parse_obs(observations, include_creward=self._conditioned)
+        ego_obs, partner_objects, road_objects = parsed[:3]
+        parts = [
+            self.ego_encoder(ego_obs),
+            _encode_road_objects(self.road_encoder, road_objects, self.road_features).max(dim=1)[0],
+            self.partner_encoder(partner_objects).max(dim=1)[0],
+        ]
+        if self._conditioned:
+            parts.append(self.creward_encoder(parsed[3]))
+        return F.relu(self.shared_embedding(torch.cat(parts, dim=1)))
+
+
+class DriveConditioned(Drive):
+    """Drive policy with Gigaflow-paper reward conditioning (Creward)."""
+    _conditioned = True
 
 
 class DriveTransformer(nn.Module):
@@ -437,626 +343,160 @@ class DriveNoGoal(Drive):
         return embedding
 
 
-class DriveGameFormer(nn.Module):
-    """GameFormer-style encoder-decoder policy for Drive.
-
-    Encoder: full self-attention over all entity tokens (agents + roads).
-    Decoder: self-attention among agent tokens + cross-attention to scene encoding.
-    No level-k iterative refinement -- single-pass decoder for PPO.
-    """
+class _DriveGameFormerBase(_DrivePolicyMixin, nn.Module):
+    """Shared GameFormer encoder-decoder backbone (optionally reward-conditioned)."""
+    _conditioned = False
 
     def __init__(self, env, input_size=128, hidden_size=128,
                  num_heads=4, num_enc_layers=2, ffn_expansion=2, dropout=0.0,
                  **kwargs):
         super().__init__()
-        self.hidden_size = hidden_size
-        self.observation_size = env.single_observation_space.shape[0]
-        self.max_partner_objects = env.max_partner_objects
-        self.partner_features = env.partner_features
-        self.max_road_objects = env.max_road_objects
-        self.road_features = env.road_features
-        self.road_features_after_onehot = env.road_features + 6
-        self.num_agents = 1 + self.max_partner_objects  # ego + partners
-
-        self.ego_dim = 10 if env.dynamics_model == "jerk" else 7
-
-        # --- Per-entity encoders ---
-        self.ego_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.ego_dim, input_size)),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.partner_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.partner_features, input_size)),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.road_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.road_features_after_onehot, input_size)),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-
-        # Type embeddings: 0=ego, 1=partner, 2=road
-        self.type_embed = nn.Embedding(3, input_size)
-
-        # --- Encoder: full self-attention over all tokens ---
-        enc_layer = nn.TransformerEncoderLayer(
-            d_model=input_size,
-            nhead=num_heads,
-            dim_feedforward=input_size * ffn_expansion,
-            dropout=dropout,
-            activation='gelu',
-            batch_first=True,
-            norm_first=True,
-        )
-        self.encoder = nn.TransformerEncoder(
-            enc_layer, num_layers=num_enc_layers, enable_nested_tensor=False,
-        )
-
-        # --- Decoder: self-attention among agents + cross-attention to scene ---
-        # Self-attention among agent tokens
-        self.dec_self_norm = nn.LayerNorm(input_size)
-        self.dec_self_attn = nn.MultiheadAttention(
-            input_size, num_heads, dropout=dropout, batch_first=True,
-        )
-        self.dec_self_ffn_norm = nn.LayerNorm(input_size)
-        self.dec_self_ffn = nn.Sequential(
-            nn.Linear(input_size, input_size * ffn_expansion),
-            nn.GELU(),
-            nn.Linear(input_size * ffn_expansion, input_size),
-        )
-
-        # Cross-attention: agents query full scene encoding
-        self.dec_cross_norm = nn.LayerNorm(input_size)
-        self.dec_cross_attn = nn.MultiheadAttention(
-            input_size, num_heads, dropout=dropout, batch_first=True,
-        )
-        self.dec_cross_ffn_norm = nn.LayerNorm(input_size)
-        self.dec_cross_ffn = nn.Sequential(
-            nn.Linear(input_size, input_size * ffn_expansion),
-            nn.GELU(),
-            nn.Linear(input_size * ffn_expansion, input_size),
-        )
-
-        # --- Output ---
-        self.output_proj = nn.Sequential(
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, hidden_size)),
-            nn.GELU(),
-        )
-
-        self.is_continuous = isinstance(env.single_action_space, pufferlib.spaces.Box)
-        if self.is_continuous:
-            self.atn_dim = (env.single_action_space.shape[0],) * 2
-        else:
-            self.atn_dim = env.single_action_space.nvec.tolist()
-
-        self.actor = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, sum(self.atn_dim)), std=0.01)
-        self.value_fn = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, 1), std=1)
-
-    def forward(self, observations, state=None):
-        hidden = self.encode_observations(observations)
-        actions, value = self.decode_actions(hidden)
-        return actions, value
-
-    def forward_train(self, x, state=None):
-        return self.forward(x, state)
-
-    def forward_eval(self, x, state=None):
-        return self.forward(x, state)
-
-    def encode_observations(self, observations, state=None):
-        B = observations.shape[0]
-        device = observations.device
-        ego_dim = self.ego_dim
-        partner_dim = self.max_partner_objects * self.partner_features
-        road_dim = self.max_road_objects * self.road_features
-
-        # 1. Parse flat observation
-        ego_obs = observations[:, :ego_dim]
-        partner_obs = observations[:, ego_dim:ego_dim + partner_dim]
-        road_obs = observations[:, ego_dim + partner_dim:ego_dim + partner_dim + road_dim]
-
-        # 2. Reshape
-        partner_objects = partner_obs.view(B, self.max_partner_objects, self.partner_features)
-        road_objects = road_obs.view(B, self.max_road_objects, self.road_features)
-
-        # 3. Padding masks (True = ignore)
-        ego_mask = torch.zeros(B, 1, dtype=torch.bool, device=device)
-        partner_mask = partner_objects.abs().sum(-1) == 0                 # (B, 31)
-        road_mask = road_objects.abs().sum(-1) == 0                      # (B, 128)
-        agent_mask = torch.cat([ego_mask, partner_mask], dim=1)          # (B, 32)
-
-        # 4-5. Per-entity encoding without materializing road one-hot tensor
-        ego_emb = self.ego_encoder(ego_obs).unsqueeze(1)         # (B, 1, D)
-        partner_emb = self.partner_encoder(partner_objects)       # (B, 31, D)
-        road_emb = _encode_road_objects(self.road_encoder, road_objects, self.road_features)  # (B, 128, D)
-
-        # 6. Type embeddings (direct weight indexing avoids per-forward index allocations)
-        ego_emb = ego_emb + self.type_embed.weight[0].view(1, 1, -1)
-        partner_emb = partner_emb + self.type_embed.weight[1].view(1, 1, -1)
-        road_emb = road_emb + self.type_embed.weight[2].view(1, 1, -1)
-
-        # 7. Concatenate all tokens: 1 ego + 31 partners + 128 roads = 160
-        tokens = torch.cat([ego_emb, partner_emb, road_emb], dim=1)         # (B, 160, D)
-        scene_mask = torch.cat([ego_mask, partner_mask, road_mask], dim=1)   # (B, 160)
-
-        # === ENCODER: full self-attention ===
-        enc_out = self.encoder(tokens, src_key_padding_mask=scene_mask)  # (B, 48, D)
-
-        # === DECODER ===
-        # Extract agent tokens from encoder output
-        agents = enc_out[:, :self.num_agents]  # (B, 32, D)
-
-        # Self-attention among agents (Pre-LN; need_weights=False enables SDPA fast path)
-        agents_normed = self.dec_self_norm(agents)
-        self_attn_out, _ = self.dec_self_attn(
-            agents_normed, agents_normed, agents_normed,
-            key_padding_mask=agent_mask,
-            need_weights=False,
-        )
-        agents = agents + self_attn_out
-        agents = agents + self.dec_self_ffn(self.dec_self_ffn_norm(agents))
-
-        # Cross-attention: agents query scene encoding (Pre-LN)
-        agents_normed = self.dec_cross_norm(agents)
-        cross_attn_out, _ = self.dec_cross_attn(
-            agents_normed, enc_out, enc_out,
-            key_padding_mask=scene_mask,
-            need_weights=False,
-        )
-        agents = agents + cross_attn_out
-        agents = agents + self.dec_cross_ffn(self.dec_cross_ffn_norm(agents))
-
-        # Extract ego token
-        ego_out = agents[:, 0]  # (B, D)
-        return self.output_proj(ego_out)  # (B, hidden_size)
-
-    def decode_actions(self, flat_hidden):
-        if self.is_continuous:
-            parameters = self.actor(flat_hidden)
-            loc, scale = torch.split(parameters, self.atn_dim, dim=1)
-            std = torch.nn.functional.softplus(scale) + 1e-4
-            action = torch.distributions.Normal(loc, std)
-        else:
-            action = self.actor(flat_hidden)
-            action = torch.split(action, self.atn_dim, dim=1)
-        value = self.value_fn(flat_hidden)
-        return action, value
-
-
-class DriveConditionedPaper(nn.Module):
-    """Paper-exact Gigaflow MLP architecture with reward conditioning.
-
-    Matches arXiv 2502.03349 App. C/D:
-      - Paper App. C: "we do not share any parameters between the policy and
-        the critic". Therefore actor and critic have their OWN per-entity
-        encoders, their own backbones and their own heads — no shared weights.
-      - Per-entity encoders: small 2-layer MLPs (ego, partner, road, creward),
-        duplicated for actor and critic paths.
-      - Permutation-invariant per-set encoding via channel-wise max-pool.
-      - Separate 3-layer [hidden x hidden x hidden] backbones (paper App. D).
-      - Feedforward. Use with `rnn_name = None` (no LSTM wrapper).
-
-    Target parameter count: ~6M at input_size=128, hidden_size=1024.
-    """
-
-    def __init__(self, env, input_size=128, hidden_size=1024, **kwargs):
-        super().__init__()
-        from pufferlib.ocean.drive import binding
-        self.hidden_size = hidden_size
-        self.observation_size = env.single_observation_space.shape[0]
-        self.max_partner_objects = env.max_partner_objects
-        self.partner_features = env.partner_features
-        self.max_road_objects = env.max_road_objects
-        self.road_features = env.road_features
-        self.road_features_after_onehot = env.road_features + 6
-
-        self.ego_dim = 10 if env.dynamics_model == "jerk" else 7
-        self.creward_dim = binding.CREWARD_FEATURES
-        self.input_size = input_size
-
-        # Build an independent MLP "tower" for one of {actor, critic}: per-entity
-        # encoders + 3-layer backbone. Returns a nn.ModuleDict with the pieces
-        # so encode_* can be run against either tower.
-        def build_tower():
-            tower = nn.ModuleDict()
-
-            def entity_encoder(in_dim):
-                return nn.Sequential(
-                    pufferlib.pytorch.layer_init(nn.Linear(in_dim, input_size)),
-                    nn.LayerNorm(input_size),
-                    nn.GELU(),
-                    pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-                )
-            tower["ego"] = entity_encoder(self.ego_dim)
-            tower["partner"] = entity_encoder(self.partner_features)
-            tower["road"] = entity_encoder(self.road_features_after_onehot)
-            tower["creward"] = entity_encoder(self.creward_dim)
-
-            backbone_in = 4 * input_size
-            tower["backbone"] = nn.Sequential(
-                pufferlib.pytorch.layer_init(nn.Linear(backbone_in, hidden_size)),
-                nn.GELU(),
-                pufferlib.pytorch.layer_init(nn.Linear(hidden_size, hidden_size)),
-                nn.GELU(),
-                pufferlib.pytorch.layer_init(nn.Linear(hidden_size, hidden_size)),
-                nn.GELU(),
-            )
-            return tower
-
-        self.actor_tower = build_tower()
-        self.critic_tower = build_tower()
-
-        self.is_continuous = isinstance(env.single_action_space, pufferlib.spaces.Box)
-        if self.is_continuous:
-            self.atn_dim = (env.single_action_space.shape[0],) * 2
-        else:
-            self.atn_dim = env.single_action_space.nvec.tolist()
-
-        self.actor = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, sum(self.atn_dim)), std=0.01)
-        self.value_fn = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, 1), std=1)
-
-    def _parse_obs(self, observations):
-        ego_dim = self.ego_dim
-        partner_dim = self.max_partner_objects * self.partner_features
-        road_dim = self.max_road_objects * self.road_features
-        cre_dim = self.creward_dim
-
-        ego_obs = observations[:, :ego_dim]
-        partner_obs = observations[:, ego_dim : ego_dim + partner_dim]
-        road_obs = observations[:, ego_dim + partner_dim : ego_dim + partner_dim + road_dim]
-        creward_obs = observations[:, ego_dim + partner_dim + road_dim
-                                     : ego_dim + partner_dim + road_dim + cre_dim]
-
-        partner_objects = partner_obs.view(-1, self.max_partner_objects, self.partner_features)
-        road_objects = road_obs.view(-1, self.max_road_objects, self.road_features)
-        return ego_obs, partner_objects, road_objects, creward_obs
-
-    def _tower_forward(self, tower, ego_obs, partner_objects, road_objects, creward_obs):
-        ego_feat = tower["ego"](ego_obs)
-        partner_feat, _ = tower["partner"](partner_objects).max(dim=1)
-        road_feat, _ = _encode_road_objects(tower["road"], road_objects, self.road_features).max(dim=1)
-        creward_feat = tower["creward"](creward_obs)
-        concat = torch.cat([ego_feat, partner_feat, road_feat, creward_feat], dim=1)
-        return tower["backbone"](concat)
-
-    def forward(self, observations, state=None, trunc_or_term_before=None, episode_ended=False):
-        # Accept LSTMWrapper-compatible signature so pufferl can call this bare
-        # policy when rnn_name=None. trunc_or_term_before/episode_ended are
-        # unused by a feedforward policy.
-        hidden = self.encode_observations(observations)
-        actions, value = self.decode_actions(hidden)
-        return actions, value
-
-    def forward_train(self, x, state=None):
-        return self.forward(x, state)
-
-    def forward_eval(self, x, state=None):
-        return self.forward(x, state)
-
-    def encode_observations(self, observations, state=None):
-        # Run both towers independently. Pack outputs into a single tensor of
-        # shape (B, 2*hidden_size) so that downstream code (RNN wrapper, decode)
-        # can operate on a single "hidden" tensor; decode_actions splits it back.
-        ego_obs, partner_objects, road_objects, creward_obs = self._parse_obs(observations)
-        actor_h = self._tower_forward(self.actor_tower, ego_obs, partner_objects, road_objects, creward_obs)
-        critic_h = self._tower_forward(self.critic_tower, ego_obs, partner_objects, road_objects, creward_obs)
-        return torch.cat([actor_h, critic_h], dim=1)
-
-    def decode_actions(self, flat_hidden):
-        actor_h, critic_h = torch.split(flat_hidden, self.hidden_size, dim=1)
-        if self.is_continuous:
-            parameters = self.actor(actor_h)
-            loc, scale = torch.split(parameters, self.atn_dim, dim=1)
-            std = torch.nn.functional.softplus(scale) + 1e-4
-            action = torch.distributions.Normal(loc, std)
-        else:
-            action = self.actor(actor_h)
-            action = torch.split(action, self.atn_dim, dim=1)
-        value = self.value_fn(critic_h)
-        return action, value
-
-
-class DrivePaper(nn.Module):
-    """Paper-exact Gigaflow MLP architecture without reward conditioning.
-
-    Same independent-tower design as DriveConditionedPaper (arXiv 2502.03349
-    App. C/D) but drops the creward branch. Ego dim auto-adapts to the env's
-    dynamics model (7 for classic, 10 for jerk).
-    """
-
-    def __init__(self, env, input_size=128, hidden_size=1024, **kwargs):
-        super().__init__()
-        self.hidden_size = hidden_size
-        self.observation_size = env.single_observation_space.shape[0]
-        self.max_partner_objects = env.max_partner_objects
-        self.partner_features = env.partner_features
-        self.max_road_objects = env.max_road_objects
-        self.road_features = env.road_features
-        self.road_features_after_onehot = env.road_features + 6
-
-        self.ego_dim = 10 if env.dynamics_model == "jerk" else 7
-        self.input_size = input_size
-
-        def build_tower():
-            tower = nn.ModuleDict()
-
-            def entity_encoder(in_dim):
-                return nn.Sequential(
-                    pufferlib.pytorch.layer_init(nn.Linear(in_dim, input_size)),
-                    nn.LayerNorm(input_size),
-                    nn.GELU(),
-                    pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-                )
-            tower["ego"] = entity_encoder(self.ego_dim)
-            tower["partner"] = entity_encoder(self.partner_features)
-            tower["road"] = entity_encoder(self.road_features_after_onehot)
-
-            backbone_in = 3 * input_size
-            tower["backbone"] = nn.Sequential(
-                pufferlib.pytorch.layer_init(nn.Linear(backbone_in, hidden_size)),
-                nn.GELU(),
-                pufferlib.pytorch.layer_init(nn.Linear(hidden_size, hidden_size)),
-                nn.GELU(),
-                pufferlib.pytorch.layer_init(nn.Linear(hidden_size, hidden_size)),
-                nn.GELU(),
-            )
-            return tower
-
-        self.actor_tower = build_tower()
-        self.critic_tower = build_tower()
-
-        self.is_continuous = isinstance(env.single_action_space, pufferlib.spaces.Box)
-        if self.is_continuous:
-            self.atn_dim = (env.single_action_space.shape[0],) * 2
-        else:
-            self.atn_dim = env.single_action_space.nvec.tolist()
-
-        self.actor = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, sum(self.atn_dim)), std=0.01)
-        self.value_fn = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, 1), std=1)
-
-    def _parse_obs(self, observations):
-        ego_dim = self.ego_dim
-        partner_dim = self.max_partner_objects * self.partner_features
-        road_dim = self.max_road_objects * self.road_features
-
-        ego_obs = observations[:, :ego_dim]
-        partner_obs = observations[:, ego_dim : ego_dim + partner_dim]
-        road_obs = observations[:, ego_dim + partner_dim : ego_dim + partner_dim + road_dim]
-
-        partner_objects = partner_obs.view(-1, self.max_partner_objects, self.partner_features)
-        road_objects = road_obs.view(-1, self.max_road_objects, self.road_features)
-        return ego_obs, partner_objects, road_objects
-
-    def _tower_forward(self, tower, ego_obs, partner_objects, road_objects):
-        ego_feat = tower["ego"](ego_obs)
-        partner_feat, _ = tower["partner"](partner_objects).max(dim=1)
-        road_feat, _ = _encode_road_objects(tower["road"], road_objects, self.road_features).max(dim=1)
-        concat = torch.cat([ego_feat, partner_feat, road_feat], dim=1)
-        return tower["backbone"](concat)
-
-    def forward(self, observations, state=None, trunc_or_term_before=None, episode_ended=False):
-        hidden = self.encode_observations(observations)
-        actions, value = self.decode_actions(hidden)
-        return actions, value
-
-    def forward_train(self, x, state=None):
-        return self.forward(x, state)
-
-    def forward_eval(self, x, state=None):
-        return self.forward(x, state)
-
-    def encode_observations(self, observations, state=None):
-        ego_obs, partner_objects, road_objects = self._parse_obs(observations)
-        actor_h = self._tower_forward(self.actor_tower, ego_obs, partner_objects, road_objects)
-        critic_h = self._tower_forward(self.critic_tower, ego_obs, partner_objects, road_objects)
-        return torch.cat([actor_h, critic_h], dim=1)
-
-    def decode_actions(self, flat_hidden):
-        actor_h, critic_h = torch.split(flat_hidden, self.hidden_size, dim=1)
-        if self.is_continuous:
-            parameters = self.actor(actor_h)
-            loc, scale = torch.split(parameters, self.atn_dim, dim=1)
-            std = torch.nn.functional.softplus(scale) + 1e-4
-            action = torch.distributions.Normal(loc, std)
-        else:
-            action = self.actor(actor_h)
-            action = torch.split(action, self.atn_dim, dim=1)
-        value = self.value_fn(critic_h)
-        return action, value
-
-
-class DriveGameFormerConditioned(nn.Module):
-    """DriveGameFormer + reward conditioning (Gigaflow paper S. 14).
-
-    Adds one extra token holding the 9-D Creward vector with its own type id,
-    so the Transformer encoder and decoder can attend to the reward conditioning
-    signal like any other entity. Architecture otherwise identical to
-    DriveGameFormer. Use with env.reward_conditioning=True and obs-dim 1163.
-    """
-
-    def __init__(self, env, input_size=128, hidden_size=128,
-                 num_heads=4, num_enc_layers=2, ffn_expansion=2, dropout=0.0,
-                 **kwargs):
-        super().__init__()
-        from pufferlib.ocean.drive import binding
-        self.hidden_size = hidden_size
-        self.observation_size = env.single_observation_space.shape[0]
-        self.max_partner_objects = env.max_partner_objects
-        self.partner_features = env.partner_features
-        self.max_road_objects = env.max_road_objects
-        self.road_features = env.road_features
-        self.road_features_after_onehot = env.road_features + 6
-        self.num_agents = 1 + self.max_partner_objects  # ego + partners
-        self.ego_dim = 10 if env.dynamics_model == "jerk" else 7
-        self.creward_dim = binding.CREWARD_FEATURES
-
-        # --- Per-entity encoders ---
-        self.ego_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.ego_dim, input_size)),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.partner_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.partner_features, input_size)),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.road_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.road_features_after_onehot, input_size)),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.creward_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.creward_dim, input_size)),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-
-        # Type embeddings: 0=ego, 1=partner, 2=road, 3=creward
-        self.type_embed = nn.Embedding(4, input_size)
+        self._init_drive_metadata(env, hidden_size, include_creward=self._conditioned)
+        self.num_agents = 1 + self.max_partner_objects
+        self.ego_encoder = _entity_mlp(self.ego_dim, input_size)
+        self.partner_encoder = _entity_mlp(self.partner_features, input_size)
+        self.road_encoder = _entity_mlp(self.road_features_after_onehot, input_size)
+        if self._conditioned:
+            self.creward_encoder = _entity_mlp(self.creward_dim, input_size)
+        self.type_embed = nn.Embedding(4 if self._conditioned else 3, input_size)
 
         enc_layer = nn.TransformerEncoderLayer(
-            d_model=input_size,
-            nhead=num_heads,
-            dim_feedforward=input_size * ffn_expansion,
-            dropout=dropout,
-            activation='gelu',
-            batch_first=True,
-            norm_first=True,
+            d_model=input_size, nhead=num_heads, dim_feedforward=input_size * ffn_expansion,
+            dropout=dropout, activation='gelu', batch_first=True, norm_first=True,
         )
-        self.encoder = nn.TransformerEncoder(
-            enc_layer, num_layers=num_enc_layers, enable_nested_tensor=False,
-        )
+        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=num_enc_layers, enable_nested_tensor=False)
 
-        # --- Decoder: self-attention among agents + cross-attention to scene ---
+        def _dec_ffn():
+            return nn.Sequential(
+                nn.Linear(input_size, input_size * ffn_expansion),
+                nn.GELU(),
+                nn.Linear(input_size * ffn_expansion, input_size),
+            )
+
         self.dec_self_norm = nn.LayerNorm(input_size)
-        self.dec_self_attn = nn.MultiheadAttention(
-            input_size, num_heads, dropout=dropout, batch_first=True,
-        )
+        self.dec_self_attn = nn.MultiheadAttention(input_size, num_heads, dropout=dropout, batch_first=True)
         self.dec_self_ffn_norm = nn.LayerNorm(input_size)
-        self.dec_self_ffn = nn.Sequential(
-            nn.Linear(input_size, input_size * ffn_expansion),
-            nn.GELU(),
-            nn.Linear(input_size * ffn_expansion, input_size),
-        )
+        self.dec_self_ffn = _dec_ffn()
 
         self.dec_cross_norm = nn.LayerNorm(input_size)
-        self.dec_cross_attn = nn.MultiheadAttention(
-            input_size, num_heads, dropout=dropout, batch_first=True,
-        )
+        self.dec_cross_attn = nn.MultiheadAttention(input_size, num_heads, dropout=dropout, batch_first=True)
         self.dec_cross_ffn_norm = nn.LayerNorm(input_size)
-        self.dec_cross_ffn = nn.Sequential(
-            nn.Linear(input_size, input_size * ffn_expansion),
-            nn.GELU(),
-            nn.Linear(input_size * ffn_expansion, input_size),
-        )
+        self.dec_cross_ffn = _dec_ffn()
 
         self.output_proj = nn.Sequential(
             nn.LayerNorm(input_size),
             pufferlib.pytorch.layer_init(nn.Linear(input_size, hidden_size)),
             nn.GELU(),
         )
-
-        self.is_continuous = isinstance(env.single_action_space, pufferlib.spaces.Box)
-        if self.is_continuous:
-            self.atn_dim = (env.single_action_space.shape[0],) * 2
-        else:
-            self.atn_dim = env.single_action_space.nvec.tolist()
-
-        self.actor = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, sum(self.atn_dim)), std=0.01)
-        self.value_fn = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, 1), std=1)
-
-    def forward(self, observations, state=None):
-        hidden = self.encode_observations(observations)
-        actions, value = self.decode_actions(hidden)
-        return actions, value
-
-    def forward_train(self, x, state=None):
-        return self.forward(x, state)
-
-    def forward_eval(self, x, state=None):
-        return self.forward(x, state)
+        self._init_action_value_heads(env, hidden_size)
 
     def encode_observations(self, observations, state=None):
         B = observations.shape[0]
         device = observations.device
-        ego_dim = self.ego_dim
-        partner_dim = self.max_partner_objects * self.partner_features
-        road_dim = self.max_road_objects * self.road_features
-        cre_dim = self.creward_dim
+        parsed = self._parse_obs(observations, include_creward=self._conditioned)
+        ego_obs, partner_objects, road_objects = parsed[:3]
 
-        ego_obs = observations[:, :ego_dim]
-        partner_obs = observations[:, ego_dim:ego_dim + partner_dim]
-        road_obs = observations[:, ego_dim + partner_dim:ego_dim + partner_dim + road_dim]
-        creward_obs = observations[:, ego_dim + partner_dim + road_dim
-                                     : ego_dim + partner_dim + road_dim + cre_dim]
-
-        partner_objects = partner_obs.view(B, self.max_partner_objects, self.partner_features)
-        road_objects = road_obs.view(B, self.max_road_objects, self.road_features)
-
-        # Padding masks (True = ignore)
         ego_mask = torch.zeros(B, 1, dtype=torch.bool, device=device)
         partner_mask = partner_objects.abs().sum(-1) == 0
         road_mask = road_objects.abs().sum(-1) == 0
-        creward_mask = torch.zeros(B, 1, dtype=torch.bool, device=device)
         agent_mask = torch.cat([ego_mask, partner_mask], dim=1)
 
-        # Per-entity encoding (without materializing road one-hot tensor)
-        ego_emb = self.ego_encoder(ego_obs).unsqueeze(1)
-        partner_emb = self.partner_encoder(partner_objects)
-        road_emb = _encode_road_objects(self.road_encoder, road_objects, self.road_features)
-        creward_emb = self.creward_encoder(creward_obs).unsqueeze(1)
+        toks = [
+            self.ego_encoder(ego_obs).unsqueeze(1) + self.type_embed.weight[0].view(1, 1, -1),
+            self.partner_encoder(partner_objects) + self.type_embed.weight[1].view(1, 1, -1),
+            _encode_road_objects(self.road_encoder, road_objects, self.road_features) + self.type_embed.weight[2].view(1, 1, -1),
+        ]
+        masks = [ego_mask, partner_mask, road_mask]
+        if self._conditioned:
+            toks.append(self.creward_encoder(parsed[3]).unsqueeze(1) + self.type_embed.weight[3].view(1, 1, -1))
+            masks.append(torch.zeros(B, 1, dtype=torch.bool, device=device))
 
-        # Type embeddings (direct weight indexing avoids per-forward index allocations)
-        ego_emb = ego_emb + self.type_embed.weight[0].view(1, 1, -1)
-        partner_emb = partner_emb + self.type_embed.weight[1].view(1, 1, -1)
-        road_emb = road_emb + self.type_embed.weight[2].view(1, 1, -1)
-        creward_emb = creward_emb + self.type_embed.weight[3].view(1, 1, -1)
-
-        # Concatenate: 1 ego + 31 partners + 128 roads + 1 creward = 161 tokens
-        tokens = torch.cat([ego_emb, partner_emb, road_emb, creward_emb], dim=1)
-        scene_mask = torch.cat([ego_mask, partner_mask, road_mask, creward_mask], dim=1)
-
+        tokens = torch.cat(toks, dim=1)
+        scene_mask = torch.cat(masks, dim=1)
         enc_out = self.encoder(tokens, src_key_padding_mask=scene_mask)
         agents = enc_out[:, :self.num_agents]
 
-        # Self-attention among agents (need_weights=False enables PyTorch SDPA fast path)
-        agents_normed = self.dec_self_norm(agents)
-        self_attn_out, _ = self.dec_self_attn(
-            agents_normed, agents_normed, agents_normed,
-            key_padding_mask=agent_mask,
-            need_weights=False,
-        )
-        agents = agents + self_attn_out
+        an = self.dec_self_norm(agents)
+        agents = agents + self.dec_self_attn(an, an, an, key_padding_mask=agent_mask, need_weights=False)[0]
         agents = agents + self.dec_self_ffn(self.dec_self_ffn_norm(agents))
 
-        # Cross-attention: agents query full scene encoding (incl. creward token)
-        agents_normed = self.dec_cross_norm(agents)
-        cross_attn_out, _ = self.dec_cross_attn(
-            agents_normed, enc_out, enc_out,
-            key_padding_mask=scene_mask,
-            need_weights=False,
-        )
-        agents = agents + cross_attn_out
+        an = self.dec_cross_norm(agents)
+        agents = agents + self.dec_cross_attn(an, enc_out, enc_out, key_padding_mask=scene_mask, need_weights=False)[0]
         agents = agents + self.dec_cross_ffn(self.dec_cross_ffn_norm(agents))
+        return self.output_proj(agents[:, 0])
 
-        ego_out = agents[:, 0]
-        return self.output_proj(ego_out)
+
+class DriveGameFormer(_DriveGameFormerBase):
+    """GameFormer-style encoder-decoder policy for Drive."""
+    _conditioned = False
+
+
+class _DrivePaperBase(_DrivePolicyMixin, nn.Module):
+    """Shared paper-exact Gigaflow separate-tower MLP architecture."""
+    _conditioned = False
+
+    def __init__(self, env, input_size=128, hidden_size=1024, **kwargs):
+        super().__init__()
+        self._init_drive_metadata(env, hidden_size, include_creward=self._conditioned)
+        self.input_size = input_size
+        branches = 4 if self._conditioned else 3
+
+        def build_tower():
+            tower = nn.ModuleDict()
+            tower["ego"] = _entity_mlp(self.ego_dim, input_size, with_gelu=True)
+            tower["partner"] = _entity_mlp(self.partner_features, input_size, with_gelu=True)
+            tower["road"] = _entity_mlp(self.road_features_after_onehot, input_size, with_gelu=True)
+            if self._conditioned:
+                tower["creward"] = _entity_mlp(self.creward_dim, input_size, with_gelu=True)
+            tower["backbone"] = nn.Sequential(
+                pufferlib.pytorch.layer_init(nn.Linear(branches * input_size, hidden_size)),
+                nn.GELU(),
+                pufferlib.pytorch.layer_init(nn.Linear(hidden_size, hidden_size)),
+                nn.GELU(),
+                pufferlib.pytorch.layer_init(nn.Linear(hidden_size, hidden_size)),
+                nn.GELU(),
+            )
+            return tower
+
+        self.actor_tower = build_tower()
+        self.critic_tower = build_tower()
+        self._init_action_value_heads(env, hidden_size)
+
+    def _tower_forward(self, tower, parsed):
+        feats = [
+            tower["ego"](parsed[0]),
+            tower["partner"](parsed[1]).max(dim=1)[0],
+            _encode_road_objects(tower["road"], parsed[2], self.road_features).max(dim=1)[0],
+        ]
+        if self._conditioned:
+            feats.append(tower["creward"](parsed[3]))
+        return tower["backbone"](torch.cat(feats, dim=1))
+
+    def encode_observations(self, observations, state=None):
+        parsed = self._parse_obs(observations, include_creward=self._conditioned)
+        return torch.cat([
+            self._tower_forward(self.actor_tower, parsed),
+            self._tower_forward(self.critic_tower, parsed),
+        ], dim=1)
 
     def decode_actions(self, flat_hidden):
-        if self.is_continuous:
-            parameters = self.actor(flat_hidden)
-            loc, scale = torch.split(parameters, self.atn_dim, dim=1)
-            std = torch.nn.functional.softplus(scale) + 1e-4
-            action = torch.distributions.Normal(loc, std)
-        else:
-            action = self.actor(flat_hidden)
-            action = torch.split(action, self.atn_dim, dim=1)
-        value = self.value_fn(flat_hidden)
-        return action, value
+        actor_h, critic_h = torch.split(flat_hidden, self.hidden_size, dim=1)
+        return self._decode_from_actor_critic_hidden(actor_h, critic_h)
+
+
+class DriveConditionedPaper(_DrivePaperBase):
+    """Paper-exact Gigaflow MLP architecture with reward conditioning."""
+    _conditioned = True
+
+
+class DrivePaper(_DrivePaperBase):
+    """Paper-exact Gigaflow MLP architecture without reward conditioning."""
+    _conditioned = False
+
+
+class DriveGameFormerConditioned(_DriveGameFormerBase):
+    """DriveGameFormer + reward conditioning (Gigaflow paper S. 14)."""
+    _conditioned = True
 
 
 class DriveLatentWorldModel(nn.Module):

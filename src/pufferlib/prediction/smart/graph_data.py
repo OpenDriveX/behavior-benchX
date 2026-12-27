@@ -339,6 +339,55 @@ class Batch(HeteroData):
             slabs=slabs_tuple,
         )
 
+    @staticmethod
+    def _can_h2d_fast(s: torch.Tensor, target_dev: torch.device, h2d_op) -> bool:
+        return (
+            h2d_op is not None
+            and target_dev.type == "cuda"
+            and s.device.type == "cpu"
+            and not s.is_pinned()
+            and not s.requires_grad
+            and s.is_contiguous()
+            and s.dim() == 1
+            and s.storage_offset() == 0
+            and s.nbytes >= 4 * 1024 * 1024
+        )
+
+    def _clone_slice_dict(self) -> dict[str, dict[str, torch.Tensor]]:
+        sd_cache: dict[int, torch.Tensor] = {}
+        out: dict[str, dict[str, torch.Tensor]] = {}
+        for nt, sd in self._slice_dict.items():
+            nsd: dict[str, torch.Tensor] = {}
+            for k, t in sd.items():
+                tid = id(t)
+                if (ct := sd_cache.get(tid)) is None:
+                    ct = sd_cache[tid] = t.clone()
+                nsd[k] = ct
+            out[nt] = nsd
+        return out
+
+    @staticmethod
+    def _rebind_store(store: NodeStore, ptr_map: dict[int, torch.Tensor], fallback_fn, in_place: bool = False) -> NodeStore:
+        dst = store if in_place else NodeStore()
+        for k, v in (list(store.items()) if in_place else store.items()):
+            if isinstance(v, torch.Tensor):
+                ns = ptr_map.get(v.untyped_storage().data_ptr())
+                if (
+                    ns is not None
+                    and ns.dim() == 1
+                    and not v.requires_grad
+                    and v.is_contiguous()
+                    and v.dtype == ns.dtype
+                    and 0 <= v.storage_offset() <= ns.numel()
+                    and v.numel() <= ns.numel() - v.storage_offset()
+                ):
+                    dst[k] = ns.narrow(0, v.storage_offset(), v.numel()).view(v.shape)
+                else:
+                    dst[k] = fallback_fn(v)
+            elif not in_place:
+                dst[k] = v
+        return dst
+
     def _rebind_slabs(
         self,
         new_slabs: tuple[torch.Tensor, ...],
@@ -346,21 +395,7 @@ class Batch(HeteroData):
         fallback_fn,
     ) -> None:
         for store in self._stores.values():
-            for k, v in list(store.items()):
-                if torch.is_tensor(v):
-                    ns = ptr_map.get(v.untyped_storage().data_ptr())
-                    if (
-                        ns is not None
-                        and ns.dim() == 1
-                        and not v.requires_grad
-                        and v.is_contiguous()
-                        and v.dtype == ns.dtype
-                        and 0 <= v.storage_offset() <= ns.numel()
-                        and v.numel() <= ns.numel() - v.storage_offset()
-                    ):
-                        store[k] = ns.narrow(0, v.storage_offset(), v.numel()).view(v.shape)
-                    else:
-                        store[k] = fallback_fn(v)
+            self._rebind_store(store, ptr_map, fallback_fn, in_place=True)
         self._slabs = new_slabs
         self._slab_clone_plan = None
 
@@ -393,14 +428,7 @@ class Batch(HeteroData):
                 ns = s
             else:
                 all_same_dev = False
-                if (
-                    target_dev.type == "cuda"
-                    and s.device.type == "cpu"
-                    and not s.is_pinned()
-                    and not s.requires_grad
-                    and s.nbytes >= 4 * 1024 * 1024
-                    and h2d_op is not None
-                ):
+                if self._can_h2d_fast(s, target_dev, h2d_op):
                     ns = h2d_op(s, int(target_dev.index or 0), 4)
                 else:
                     ns = s.to(device=target_dev, non_blocking=non_blocking)
@@ -448,25 +476,13 @@ class Batch(HeteroData):
         """Return an independent copy of this ``Batch`` on ``device`` without mutating ``self``."""
         target_dev = _normalize_target_device(device)
         if self._slabs is None:
-            sd_cache: dict[int, torch.Tensor] = {}
-            new_slice_dict: dict[str, dict[str, torch.Tensor]] = {}
-            for nt, sd in self._slice_dict.items():
-                nsd: dict[str, torch.Tensor] = {}
-                for k, t in sd.items():
-                    tid = id(t)
-                    ct = sd_cache.get(tid)
-                    if ct is None:
-                        ct = t.clone()
-                        sd_cache[tid] = ct
-                    nsd[k] = ct
-                new_slice_dict[nt] = nsd
             return Batch(
                 stores={
                     k: v.copy_to(device=target_dev, non_blocking=non_blocking)
                     for k, v in self._stores.items()
                 },
                 num_graphs=self.num_graphs,
-                slice_dict=new_slice_dict,
+                slice_dict=self._clone_slice_dict(),
                 max_graph_nodes=dict(self._max_graph_nodes),
             )
 
@@ -477,67 +493,30 @@ class Batch(HeteroData):
         ):
             return self.clone()
 
-        sd_cache = {}
-        new_slice_dict = {}
-        for nt, sd in self._slice_dict.items():
-            nsd = {}
-            for k, t in sd.items():
-                tid = id(t)
-                ct = sd_cache.get(tid)
-                if ct is None:
-                    ct = t.clone()
-                    sd_cache[tid] = ct
-                nsd[k] = ct
-            new_slice_dict[nt] = nsd
-
+        new_slice_dict = self._clone_slice_dict()
         _, h2d_op = _get_graph_cpp_ops()
-        ptr_map: dict[int, tuple[torch.Tensor, int]] = {}
+        ptr_map: dict[int, torch.Tensor] = {}
         new_slabs: list[torch.Tensor] = []
         for s in self._slabs:
             if s.numel() == 0:
                 ns = s.to(device=target_dev, non_blocking=non_blocking).clone()
             elif s.device == target_dev:
                 ns = s.clone()
-            elif (
-                target_dev.type == "cuda"
-                and s.device.type == "cpu"
-                and not s.is_pinned()
-                and not s.requires_grad
-                and s.is_contiguous()
-                and s.dim() == 1
-                and s.storage_offset() == 0
-                and s.nbytes >= 4 * 1024 * 1024
-                and h2d_op is not None
-            ):
+            elif self._can_h2d_fast(s, target_dev, h2d_op):
                 ns = h2d_op(s, int(target_dev.index or 0), 4)
             else:
                 ns = s.to(device=target_dev, non_blocking=non_blocking)
             if s.numel() > 0 and s.dim() == 1 and s.storage_offset() == 0 and not s.requires_grad and s.is_contiguous():
-                ptr_map[s.untyped_storage().data_ptr()] = (ns, s.numel())
+                ptr_map[s.untyped_storage().data_ptr()] = ns
             new_slabs.append(ns)
 
-        new_stores: dict[str, NodeStore] = {}
-        for nt, store in self._stores.items():
-            ns_store = NodeStore()
-            for k, v in store.items():
-                if isinstance(v, torch.Tensor):
-                    hit = ptr_map.get(v.untyped_storage().data_ptr())
-                    if (
-                        hit is not None
-                        and not v.requires_grad
-                        and v.is_contiguous()
-                        and v.dtype == hit[0].dtype
-                        and 0 <= v.storage_offset() <= hit[1]
-                        and v.numel() <= hit[1] - v.storage_offset()
-                    ):
-                        ns_store[k] = hit[0].narrow(0, v.storage_offset(), v.numel()).view(v.shape)
-                    elif v.device == target_dev:
-                        ns_store[k] = v.clone()
-                    else:
-                        ns_store[k] = v.to(device=target_dev, non_blocking=non_blocking)
-                else:
-                    ns_store[k] = v
-            new_stores[nt] = ns_store
+        new_stores = {
+            nt: self._rebind_store(
+                store, ptr_map,
+                lambda v: v.clone() if v.device == target_dev else v.to(device=target_dev, non_blocking=non_blocking),
+            )
+            for nt, store in self._stores.items()
+        }
 
         return Batch(
             stores=new_stores,
@@ -666,19 +645,7 @@ class Batch(HeteroData):
         return plan
 
     def clone(self) -> Batch:
-        sd_cache: dict[int, torch.Tensor] = {}
-        new_slice_dict: dict[str, dict[str, torch.Tensor]] = {}
-        for nt, sd in self._slice_dict.items():
-            nsd: dict[str, torch.Tensor] = {}
-            for k, t in sd.items():
-                tid = id(t)
-                ct = sd_cache.get(tid)
-                if ct is None:
-                    ct = t.clone()
-                    sd_cache[tid] = ct
-                nsd[k] = ct
-            new_slice_dict[nt] = nsd
-
+        new_slice_dict = self._clone_slice_dict()
         if self._slabs is None:
             return Batch(
                 stores={k: v.clone() for k, v in self._stores.items()},
@@ -704,12 +671,7 @@ class Batch(HeteroData):
                     src_store = self._stores[nt]
                     d: dict[str, Any] = {}
                     for k, mode in entries:
-                        if mode >= 0:
-                            d[k] = res[3 + mode]
-                        elif mode == -1:
-                            d[k] = src_store[k].clone()
-                        else:
-                            d[k] = src_store[k]
+                        d[k] = res[3 + mode] if mode >= 0 else (src_store[k].clone() if mode == -1 else src_store[k])
                     new_stores[nt] = NodeStore(d)
                 return Batch(
                     stores=new_stores,
@@ -719,33 +681,14 @@ class Batch(HeteroData):
                     slabs=new_slabs_t,
                 )
 
-        ptr_map: dict[int, tuple[torch.Tensor, int]] = {}
+        ptr_map: dict[int, torch.Tensor] = {}
         new_slabs: list[torch.Tensor] = []
         for s in self._slabs:
             ns = s.clone()
             if s.numel() > 0 and s.dim() == 1 and s.storage_offset() == 0 and not s.requires_grad and s.is_contiguous():
-                ptr_map[s.untyped_storage().data_ptr()] = (ns, s.numel())
+                ptr_map[s.untyped_storage().data_ptr()] = ns
             new_slabs.append(ns)
-        new_stores = {}
-        for nt, store in self._stores.items():
-            ns_store = NodeStore()
-            for k, v in store.items():
-                if isinstance(v, torch.Tensor):
-                    hit = ptr_map.get(v.untyped_storage().data_ptr())
-                    if (
-                        hit is not None
-                        and not v.requires_grad
-                        and v.is_contiguous()
-                        and v.dtype == hit[0].dtype
-                        and 0 <= v.storage_offset() <= hit[1]
-                        and v.numel() <= hit[1] - v.storage_offset()
-                    ):
-                        ns_store[k] = hit[0].narrow(0, v.storage_offset(), v.numel()).view(v.shape)
-                    else:
-                        ns_store[k] = v.clone()
-                else:
-                    ns_store[k] = v
-            new_stores[nt] = ns_store
+        new_stores = {nt: self._rebind_store(store, ptr_map, lambda v: v.clone()) for nt, store in self._stores.items()}
         return Batch(
             stores=new_stores,
             num_graphs=self.num_graphs,

@@ -71,36 +71,24 @@ __device__ __forceinline__ bool bbx_argmax_better_f32(
     return (cand_v > cur_v) || (cand_v == cur_v && cand_i < cur_i);
 }
 
-__device__ __forceinline__ float warp_reduce_sum(float val) {
-    val += __shfl_xor_sync(0xffffffff, val, 16);
-    val += __shfl_xor_sync(0xffffffff, val, 8);
-    val += __shfl_xor_sync(0xffffffff, val, 4);
-    val += __shfl_xor_sync(0xffffffff, val, 2);
-    val += __shfl_xor_sync(0xffffffff, val, 1);
+template <int Width>
+__device__ __forceinline__ float subwarp_reduce_sum_masked(float val, unsigned mask) {
+    for (int d = Width >> 1; d >= 1; d >>= 1) {
+        val += __shfl_xor_sync(mask, val, d, Width);
+    }
     return val;
 }
 
-__device__ __forceinline__ float subwarp16_reduce_sum(float val) {
-    val += __shfl_xor_sync(0xffffffff, val, 8, 16);
-    val += __shfl_xor_sync(0xffffffff, val, 4, 16);
-    val += __shfl_xor_sync(0xffffffff, val, 2, 16);
-    val += __shfl_xor_sync(0xffffffff, val, 1, 16);
-    return val;
+__device__ __forceinline__ float warp_reduce_sum(float val) {
+    return subwarp_reduce_sum_masked<32>(val, 0xffffffffu);
 }
 
 __device__ __forceinline__ float subwarp16_reduce_sum_masked(float val, unsigned mask) {
-    val += __shfl_xor_sync(mask, val, 8, 16);
-    val += __shfl_xor_sync(mask, val, 4, 16);
-    val += __shfl_xor_sync(mask, val, 2, 16);
-    val += __shfl_xor_sync(mask, val, 1, 16);
-    return val;
+    return subwarp_reduce_sum_masked<16>(val, mask);
 }
 
 __device__ __forceinline__ float subwarp8_reduce_sum_masked(float val, unsigned mask) {
-    val += __shfl_xor_sync(mask, val, 4, 8);
-    val += __shfl_xor_sync(mask, val, 2, 8);
-    val += __shfl_xor_sync(mask, val, 1, 8);
-    return val;
+    return subwarp_reduce_sum_masked<8>(val, mask);
 }
 
 inline torch::Tensor ensure_f32_contig(const torch::Tensor& t) {
@@ -2571,7 +2559,7 @@ std::vector<torch::Tensor> smart_step_edges_cuda(
     const float r_a2a_sq = (a2a_radius > 0.0) ? (static_cast<float>(a2a_radius) * static_cast<float>(a2a_radius)) : 0.0f;
     const float r_pl2a_sq = (pl2a_radius > 0.0) ? (static_cast<float>(pl2a_radius) * static_cast<float>(pl2a_radius)) : 0.0f;
 
-    // 1. All 3 count + cumsum passes queued back-to-back with ZERO host syncs
+    // 1-2. Single 3-block prefix-sum+totals kernel -> ONE 12-byte D2H sync for all 3 edge totals
     auto counts_t = torch::empty({N}, opts_i32);
     auto counts_a = torch::empty({N}, opts_i32);
     auto counts_p = torch::empty({N}, opts_i32);
@@ -2581,10 +2569,7 @@ std::vector<torch::Tensor> smart_step_edges_cuda(
             mw.data_ptr<bool>(), counts_t.data_ptr<int32_t>(), N, static_cast<int>(win_len)
         );
         C10_CUDA_KERNEL_LAUNCH_CHECK();
-        auto tail_t = dst_ptr_t.narrow(0, 1, N);
-        at::cumsum_out(tail_t, counts_t, 0);
     }
-
     if (r_a2a_sq > 0.0f) {
         radius_2d_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
             pq.data_ptr<float>(), pq.data_ptr<float>(),
@@ -2593,10 +2578,7 @@ std::vector<torch::Tensor> smart_step_edges_cuda(
             r_a2a_sq, static_cast<int>(a2a_max_neighbors), true
         );
         C10_CUDA_KERNEL_LAUNCH_CHECK();
-        auto tail_a = dst_ptr_a.narrow(0, 1, N);
-        at::cumsum_out(tail_a, counts_a, 0);
     }
-
     if (M > 0 && r_pl2a_sq > 0.0f) {
         radius_2d_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
             ppl.data_ptr<float>(), pq.data_ptr<float>(),
@@ -2605,17 +2587,14 @@ std::vector<torch::Tensor> smart_step_edges_cuda(
             r_pl2a_sq, static_cast<int>(pl2a_max_neighbors), false
         );
         C10_CUDA_KERNEL_LAUNCH_CHECK();
-        auto tail_p = dst_ptr_p.narrow(0, 1, N);
-        at::cumsum_out(tail_p, counts_p, 0);
     }
 
-    // 2. ONE single 12-byte D2H sync for all 3 edge totals
     auto totals_dev = torch::empty({3}, opts_i32);
-    gather_3_i32_kernel<<<1, 1, 0, stream>>>(
-        win_len > 0 ? dst_ptr_t.data_ptr<int32_t>() : nullptr, N,
-        dst_ptr_a.data_ptr<int32_t>(), N,
-        M > 0 ? dst_ptr_p.data_ptr<int32_t>() : nullptr, N,
-        totals_dev.data_ptr<int32_t>()
+    prefix_sum_3_i32_kernel<<<3, 256, 0, stream>>>(
+        counts_t.data_ptr<int32_t>(), dst_ptr_t.data_ptr<int32_t>(), win_len > 0,
+        counts_a.data_ptr<int32_t>(), dst_ptr_a.data_ptr<int32_t>(), r_a2a_sq > 0.0f,
+        counts_p.data_ptr<int32_t>(), dst_ptr_p.data_ptr<int32_t>(), M > 0 && r_pl2a_sq > 0.0f,
+        totals_dev.data_ptr<int32_t>(), N
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     int32_t h_totals[3] = {0, 0, 0};
@@ -3857,7 +3836,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> build_csr_cuda(
 // 8-lane sub-warp (4 adjacent heads of same dst per warp) for head_dim <= 8 && num_heads % 4 == 0:
 // 100% active lanes for head_dim == 8 (SMART_epoch_030: num_heads=4, head_dim=8 -> 1 warp = all 4 heads!),
 // 2x fewer dst_ptr/src_idx loads, 3-shuffle reduction, 0-ULP identical to subwarp16.
-__global__ void csr_graph_attn_subwarp8_kernel(
+template <int SubwarpSize>
+__global__ void csr_graph_attn_kernel(
     const float* __restrict__ q,
     int64_t q_stride,
     const float* __restrict__ kv,
@@ -3875,20 +3855,21 @@ __global__ void csr_graph_attn_subwarp8_kernel(
     int head_dim,
     float scale
 ) {
+    constexpr int kGroupsPerWarp = 32 / SubwarpSize;
     const int warp_in_block = threadIdx.y;
     const int lane = threadIdx.x;
-    const int quarter = lane >> 3;      // 0..3
-    const int sub_lane = lane & 7;      // 0..7
-    const unsigned mask8 = 0xffu << (quarter << 3);
-    const int q_heads = num_heads >> 2;
+    const int grp = lane / SubwarpSize;
+    const int sub_lane = lane & (SubwarpSize - 1);
+    const unsigned mask = (SubwarpSize == 32) ? 0xffffffffu : (((1u << SubwarpSize) - 1u) << (grp * SubwarpSize));
+    const int grp_heads = num_heads / kGroupsPerWarp;
 
     const int64_t wp_id = static_cast<int64_t>(blockIdx.x) * blockDim.y + warp_in_block;
-    const int64_t total_wps = num_dst * q_heads;
+    const int64_t total_wps = num_dst * grp_heads;
     if (wp_id >= total_wps) return;
 
-    const int64_t dst = (q_heads == 1) ? wp_id : (wp_id / q_heads);
-    const int h_grp = (q_heads == 1) ? 0 : static_cast<int>(wp_id - dst * q_heads);
-    const int h = (h_grp << 2) + quarter;
+    const int64_t dst = (grp_heads == 1) ? wp_id : (wp_id / grp_heads);
+    const int h_grp = (grp_heads == 1) ? 0 : static_cast<int>(wp_id - dst * grp_heads);
+    const int h = h_grp * kGroupsPerWarp + grp;
     const int hd = num_heads * head_dim;
     const int h_off = h * head_dim;
     const bool active = (sub_lane < head_dim);
@@ -3897,9 +3878,7 @@ __global__ void csr_graph_attn_subwarp8_kernel(
     const int32_t e_end = dst_ptr[dst + 1];
 
     if (e_start >= e_end) {
-        if (active) {
-            out[dst * hd + h_off + sub_lane] = 0.0f;
-        }
+        if (active) out[dst * hd + h_off + sub_lane] = 0.0f;
         return;
     }
 
@@ -3910,47 +3889,29 @@ __global__ void csr_graph_attn_subwarp8_kernel(
     float l_val = 0.0f;
     float acc = 0.0f;
 
+    auto step_edge = [&](int32_t e, bool has_pos, float bk_val, float bv_val) {
+        const int64_t s = static_cast<int64_t>(src_idx[e]);
+        const float* __restrict__ kv_row = kv_base + s * kv_stride;
+        const float* __restrict__ r_row = has_pos ? (krvr + static_cast<int64_t>(e) * krvr_stride + h_off) : nullptr;
+        const float k_val = active ? (kv_row[sub_lane] + (has_pos ? (r_row[sub_lane] + bk_val) : 0.0f)) : 0.0f;
+        const float sim = subwarp_reduce_sum_masked<SubwarpSize>(q_val * k_val, mask) * scale;
+        const float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
+        const float alpha = (!has_m) ? 0.0f
+            : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
+        const float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
+        has_m = true;
+        l_val = l_val * alpha + p;
+        const float v_val = active ? (kv_row[hd + sub_lane] + (has_pos ? (r_row[hd + sub_lane] + bv_val) : 0.0f)) : 0.0f;
+        acc = acc * alpha + p * v_val;
+        m_val = new_m;
+    };
+
     if (krvr != nullptr) {
         const float bk_val = (b_krvr != nullptr && active) ? b_krvr[h_off + sub_lane] : 0.0f;
         const float bv_val = (b_krvr != nullptr && active) ? b_krvr[hd + h_off + sub_lane] : 0.0f;
-        for (int32_t e = e_start; e < e_end; ++e) {
-            const int64_t s = static_cast<int64_t>(src_idx[e]);
-            const float* __restrict__ kv_row = kv_base + s * kv_stride;
-            const float* __restrict__ r_row = krvr + static_cast<int64_t>(e) * krvr_stride + h_off;
-
-            const float k_val = active ? (kv_row[sub_lane] + r_row[sub_lane] + bk_val) : 0.0f;
-            const float prod = subwarp8_reduce_sum_masked(q_val * k_val, mask8);
-
-            const float sim = prod * scale;
-            const float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
-            const float alpha = (!has_m) ? 0.0f
-                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
-            const float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
-            has_m = true;
-            l_val = l_val * alpha + p;
-            const float v_val = active ? (kv_row[hd + sub_lane] + r_row[hd + sub_lane] + bv_val) : 0.0f;
-            acc = acc * alpha + p * v_val;
-            m_val = new_m;
-        }
+        for (int32_t e = e_start; e < e_end; ++e) step_edge(e, true, bk_val, bv_val);
     } else {
-        for (int32_t e = e_start; e < e_end; ++e) {
-            const int64_t s = static_cast<int64_t>(src_idx[e]);
-            const float* __restrict__ kv_row = kv_base + s * kv_stride;
-
-            const float k_val = active ? kv_row[sub_lane] : 0.0f;
-            const float prod = subwarp8_reduce_sum_masked(q_val * k_val, mask8);
-
-            const float sim = prod * scale;
-            const float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
-            const float alpha = (!has_m) ? 0.0f
-                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
-            const float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
-            has_m = true;
-            l_val = l_val * alpha + p;
-            const float v_val = active ? kv_row[hd + sub_lane] : 0.0f;
-            acc = acc * alpha + p * v_val;
-            m_val = new_m;
-        }
+        for (int32_t e = e_start; e < e_end; ++e) step_edge(e, false, 0.0f, 0.0f);
     }
 
     if (active) {
@@ -4146,200 +4107,7 @@ __global__ __launch_bounds__(256, 3) void csr_graph_attn_subwarp8_fused_krvr_k64
     out[dst * 32 + lane] = (l_val == 0.0f && !isnan(l_val)) ? CUDART_NAN_F : (acc / (l_val + 1e-16f));
 }
 
-__global__ void csr_graph_attn_subwarp16_kernel(
-    const float* __restrict__ q,
-    int64_t q_stride,
-    const float* __restrict__ kv,
-    int64_t kv_stride,
-    int64_t kv_dst_stride_delta,
-    int64_t kv_base_off,
-    const float* __restrict__ krvr,
-    int64_t krvr_stride,
-    const float* __restrict__ b_krvr,
-    const int32_t* __restrict__ dst_ptr,
-    const int32_t* __restrict__ src_idx,
-    float* __restrict__ out,
-    int64_t num_dst,
-    int num_heads,
-    int head_dim,
-    float scale
-) {
-    const int warp_in_block = threadIdx.y;
-    const int lane = threadIdx.x;
-    const int half = lane >> 4;
-    const int sub_lane = lane & 15;
-    const int half_heads = num_heads >> 1;
-
-    const int64_t wp_id = static_cast<int64_t>(blockIdx.x) * blockDim.y + warp_in_block;
-    const int64_t total_wps = num_dst * half_heads;
-    if (wp_id >= total_wps) return;
-
-    const int64_t dst = wp_id / half_heads;
-    const int h_pair = static_cast<int>(wp_id - dst * half_heads);
-    const int h = (h_pair << 1) + half;
-    const int hd = num_heads * head_dim;
-    const int h_off = h * head_dim;
-    const bool active = (sub_lane < head_dim);
-
-    const int32_t e_start = dst_ptr[dst];
-    const int32_t e_end = dst_ptr[dst + 1];
-
-    if (e_start >= e_end) {
-        if (active) {
-            out[dst * hd + h_off + sub_lane] = 0.0f;
-        }
-        return;
-    }
-
-    const float q_val = active ? q[dst * q_stride + h_off + sub_lane] : 0.0f;
-    const float* __restrict__ kv_base = kv + dst * kv_dst_stride_delta + kv_base_off + h_off;
-    float m_val = -INFINITY;
-    bool has_m = false;
-    float l_val = 0.0f;
-    float acc = 0.0f;
-
-    if (krvr != nullptr) {
-        const float bk_val = (b_krvr != nullptr && active) ? b_krvr[h_off + sub_lane] : 0.0f;
-        const float bv_val = (b_krvr != nullptr && active) ? b_krvr[hd + h_off + sub_lane] : 0.0f;
-        for (int32_t e = e_start; e < e_end; ++e) {
-            const int64_t s = static_cast<int64_t>(src_idx[e]);
-            const float* __restrict__ kv_row = kv_base + s * kv_stride;
-            const float* __restrict__ r_row = krvr + static_cast<int64_t>(e) * krvr_stride + h_off;
-
-            const float k_val = active ? (kv_row[sub_lane] + r_row[sub_lane] + bk_val) : 0.0f;
-            const float prod = subwarp16_reduce_sum(q_val * k_val);
-
-            const float sim = prod * scale;
-            const float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
-            const float alpha = (!has_m) ? 0.0f
-                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
-            const float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
-            has_m = true;
-            l_val = l_val * alpha + p;
-            const float v_val = active ? (kv_row[hd + sub_lane] + r_row[hd + sub_lane] + bv_val) : 0.0f;
-            acc = acc * alpha + p * v_val;
-            m_val = new_m;
-        }
-    } else {
-        for (int32_t e = e_start; e < e_end; ++e) {
-            const int64_t s = static_cast<int64_t>(src_idx[e]);
-            const float* __restrict__ kv_row = kv_base + s * kv_stride;
-
-            const float k_val = active ? kv_row[sub_lane] : 0.0f;
-            const float prod = subwarp16_reduce_sum(q_val * k_val);
-
-            const float sim = prod * scale;
-            const float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
-            const float alpha = (!has_m) ? 0.0f
-                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
-            const float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
-            has_m = true;
-            l_val = l_val * alpha + p;
-            const float v_val = active ? kv_row[hd + sub_lane] : 0.0f;
-            acc = acc * alpha + p * v_val;
-            m_val = new_m;
-        }
-    }
-
-    if (active) {
-        out[dst * hd + h_off + sub_lane] = (l_val == 0.0f && !isnan(l_val)) ? CUDART_NAN_F : (acc / (l_val + 1e-16f));
-    }
-}
-
-__global__ void csr_graph_attn_warp_kernel(
-    const float* __restrict__ q,
-    int64_t q_stride,
-    const float* __restrict__ kv,
-    int64_t kv_stride,
-    int64_t kv_dst_stride_delta,
-    int64_t kv_base_off,
-    const float* __restrict__ krvr,
-    int64_t krvr_stride,
-    const float* __restrict__ b_krvr,
-    const int32_t* __restrict__ dst_ptr,
-    const int32_t* __restrict__ src_idx,
-    float* __restrict__ out,
-    int64_t num_dst,
-    int num_heads,
-    int head_dim,
-    float scale
-) {
-    int warp_in_block = threadIdx.y;
-    int lane = threadIdx.x;
-    int64_t pair_id = static_cast<int64_t>(blockIdx.x) * blockDim.y + warp_in_block;
-    int64_t total_pairs = num_dst * num_heads;
-    if (pair_id >= total_pairs) return;
-
-    int64_t dst = pair_id / num_heads;
-    int h = static_cast<int>(pair_id - dst * num_heads);
-    int hd = num_heads * head_dim;
-    int h_off = h * head_dim;
-
-    int32_t e_start = dst_ptr[dst];
-    int32_t e_end = dst_ptr[dst + 1];
-
-    if (e_start >= e_end) {
-        if (lane < head_dim) {
-            out[dst * hd + h_off + lane] = 0.0f;
-        }
-        return;
-    }
-
-    float q_val = (lane < head_dim) ? q[dst * q_stride + h_off + lane] : 0.0f;
-    const float* __restrict__ kv_base = kv + dst * kv_dst_stride_delta + kv_base_off + h_off;
-    float m_val = -INFINITY;
-    bool has_m = false;
-    float l_val = 0.0f;
-    float acc = 0.0f;
-    bool active = (lane < head_dim);
-
-    if (krvr != nullptr) {
-        const float bk_val = (b_krvr != nullptr && active) ? b_krvr[h_off + lane] : 0.0f;
-        const float bv_val = (b_krvr != nullptr && active) ? b_krvr[hd + h_off + lane] : 0.0f;
-        for (int32_t e = e_start; e < e_end; ++e) {
-            int64_t s = static_cast<int64_t>(src_idx[e]);
-            const float* kv_row = kv_base + s * kv_stride;
-            const float* r_row = krvr + static_cast<int64_t>(e) * krvr_stride + h_off;
-
-            float k_val = active ? (kv_row[lane] + r_row[lane] + bk_val) : 0.0f;
-            float prod = warp_reduce_sum(q_val * k_val);
-
-            float sim = prod * scale;
-            float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
-            float alpha = (!has_m) ? 0.0f
-                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
-            float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
-            has_m = true;
-            l_val = l_val * alpha + p;
-            float v_val = active ? (kv_row[hd + lane] + r_row[hd + lane] + bv_val) : 0.0f;
-            acc = acc * alpha + p * v_val;
-            m_val = new_m;
-        }
-    } else {
-        for (int32_t e = e_start; e < e_end; ++e) {
-            int64_t s = static_cast<int64_t>(src_idx[e]);
-            const float* kv_row = kv_base + s * kv_stride;
-
-            float k_val = active ? kv_row[lane] : 0.0f;
-            float prod = warp_reduce_sum(q_val * k_val);
-
-            float sim = prod * scale;
-            float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
-            float alpha = (!has_m) ? 0.0f
-                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
-            float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
-            has_m = true;
-            l_val = l_val * alpha + p;
-            float v_val = active ? kv_row[hd + lane] : 0.0f;
-            acc = acc * alpha + p * v_val;
-            m_val = new_m;
-        }
-    }
-
-    if (active) {
-        out[dst * hd + h_off + lane] = (l_val == 0.0f && !isnan(l_val)) ? CUDART_NAN_F : (acc / (l_val + 1e-16f));
-    }
-}
+// (subwarp16 & warp kernels unified into template <int SubwarpSize> csr_graph_attn_kernel above)
 
 // ============================================================================
 // 4. Fused sigmoid gate blend kernel: out = agg + sigmoid(g1 + g2) * (s - agg)
@@ -4663,42 +4431,23 @@ static void run_attn_layer_fast(
                 krvr_ptr = ws.krvr;
                 b_krvr_ptr = (w[11].numel() > 0) ? w[11].data_ptr<float>() : nullptr;
             }
-            if (head_dim <= 8 && (num_heads & 3) == 0) {
-                const int64_t total_wps = n_dst * (num_heads >> 2);
-                constexpr int ATTN_WARPS = 8;
+            auto launch_attn = [&](auto sw_tag) {
+                constexpr int SW = decltype(sw_tag)::value;
+                const int64_t total_wps = n_dst * (num_heads / (32 / SW));
+                constexpr int ATTN_WARPS = (SW < 32) ? 8 : WARPS;
                 dim3 block(32, ATTN_WARPS);
                 dim3 grid(static_cast<unsigned int>((total_wps + ATTN_WARPS - 1) / ATTN_WARPS));
-                csr_graph_attn_subwarp8_kernel<<<grid, block, 0, stream>>>(
+                csr_graph_attn_kernel<SW><<<grid, block, 0, stream>>>(
                     ws.qgs_buf, qgs_stride,
                     kv_data_ptr, kv_stride, eff_kv_delta, eff_kv_base,
                     krvr_ptr, 2 * hd, b_krvr_ptr,
                     dst_ptr, src_sorted, ws.agg,
                     n_dst, static_cast<int>(num_heads), static_cast<int>(head_dim), static_cast<float>(scale)
                 );
-            } else if (head_dim <= 16 && (num_heads & 1) == 0) {
-                const int64_t total_wps = n_dst * (num_heads >> 1);
-                constexpr int ATTN_WARPS = 8;
-                dim3 block(32, ATTN_WARPS);
-                dim3 grid(static_cast<unsigned int>((total_wps + ATTN_WARPS - 1) / ATTN_WARPS));
-                csr_graph_attn_subwarp16_kernel<<<grid, block, 0, stream>>>(
-                    ws.qgs_buf, qgs_stride,
-                    kv_data_ptr, kv_stride, eff_kv_delta, eff_kv_base,
-                    krvr_ptr, 2 * hd, b_krvr_ptr,
-                    dst_ptr, src_sorted, ws.agg,
-                    n_dst, static_cast<int>(num_heads), static_cast<int>(head_dim), static_cast<float>(scale)
-                );
-            } else {
-                int64_t total_pairs = n_dst * num_heads;
-                dim3 block(32, WARPS);
-                dim3 grid(static_cast<unsigned int>((total_pairs + WARPS - 1) / WARPS));
-                csr_graph_attn_warp_kernel<<<grid, block, 0, stream>>>(
-                    ws.qgs_buf, qgs_stride,
-                    kv_data_ptr, kv_stride, eff_kv_delta, eff_kv_base,
-                    krvr_ptr, 2 * hd, b_krvr_ptr,
-                    dst_ptr, src_sorted, ws.agg,
-                    n_dst, static_cast<int>(num_heads), static_cast<int>(head_dim), static_cast<float>(scale)
-                );
-            }
+            };
+            if (head_dim <= 8 && (num_heads & 3) == 0) launch_attn(std::integral_constant<int, 8>{});
+            else if (head_dim <= 16 && (num_heads & 1) == 0) launch_attn(std::integral_constant<int, 16>{});
+            else launch_attn(std::integral_constant<int, 32>{});
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
     }
@@ -4941,6 +4690,94 @@ std::tuple<torch::Tensor, torch::Tensor> smart_attn_layer_eval(
 
 // Single C++ dispatch for an ENTIRE multi-layer SMART autoregressive step (t >= 1):
 // ZERO per-layer ATen allocs or dispatch overhead!
+static bool smart_check_need_edge_bufs(
+    int64_t hidden, int64_t num_heads, int64_t head_dim,
+    const torch::Tensor* w_base, int64_t num_layers,
+    const float* rt_ptr, int64_t e_t,
+    const float* rp_ptr, int64_t e_p,
+    const float* ra_ptr, int64_t e_a
+) {
+    constexpr int64_t W_PER_LAYER = 27;
+    if (!(hidden == 64 && num_heads == 4 && head_dim == 8)) return true;
+    if ((e_t > 0 && rt_ptr && (reinterpret_cast<uintptr_t>(rt_ptr) & 15u) != 0u) ||
+        (e_p > 0 && rp_ptr && (reinterpret_cast<uintptr_t>(rp_ptr) & 15u) != 0u) ||
+        (e_a > 0 && ra_ptr && (reinterpret_cast<uintptr_t>(ra_ptr) & 15u) != 0u)) {
+        return true;
+    }
+    for (int64_t i = 0; i < num_layers * 3; ++i) {
+        if ((reinterpret_cast<uintptr_t>(w_base[i * W_PER_LAYER + 10].data_ptr<float>()) & 15u) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void smart_run_step_decoder_layers(
+    const float* cur_in, float* final_ptr,
+    int64_t n_dst, int64_t hidden, int64_t num_layers,
+    int64_t num_heads, int64_t head_dim, int64_t hd2, double scale,
+    const std::vector<torch::Tensor>& pt2a_kv_caches,
+    const std::vector<torch::Tensor>& kv_t_caches,
+    int64_t r_start, int64_t q, int64_t win_len, bool write_cache,
+    const float* rt_ptr, int64_t e_t, const int32_t* dpt_ptr, const int32_t* sst_ptr,
+    const float* rp_ptr, int64_t e_p, const int32_t* dpp_ptr, const int32_t* ssp_ptr,
+    const float* ra_ptr, int64_t e_a, const int32_t* dpa_ptr, const int32_t* ssa_ptr,
+    const torch::Tensor* w_base, AttnWorkspace& ws, cublasHandle_t handle, cudaStream_t stream
+) {
+    constexpr int64_t W_PER_LAYER = 27;
+    const int64_t num_pt2a = static_cast<int64_t>(pt2a_kv_caches.size());
+    for (int64_t i = 0; i < num_layers; ++i) {
+        const int64_t base = i * 3 * W_PER_LAYER;
+        const torch::Tensor* w_t = w_base + base;
+        const torch::Tensor* w_p = w_base + base + W_PER_LAYER;
+        const torch::Tensor* w_a = w_base + base + 2 * W_PER_LAYER;
+
+        const int64_t T_cap = kv_t_caches[i].size(1);
+        float* cache_ptr = kv_t_caches[i].data_ptr<float>();
+
+        run_attn_layer_fast(
+            cur_in, n_dst, hidden,
+            nullptr, 0,
+            /*has_kv_pre=*/true,
+            win_len > 0 ? cache_ptr : nullptr, hd2,
+            win_len > 0 ? ((T_cap - win_len) * hd2) : 0,
+            win_len > 0 ? (r_start * hd2) : 0,
+            e_t > 0 ? rt_ptr : nullptr, e_t, dpt_ptr, sst_ptr,
+            w_t, num_heads, head_dim, scale, /*is_self_attn=*/false, /*has_pos_emb=*/true,
+            ws.ping,
+            write_cache ? cache_ptr : nullptr, T_cap * hd2, q * hd2,
+            ws, handle, stream
+        );
+
+        const auto& pt_kv = pt2a_kv_caches[i % num_pt2a];
+        run_attn_layer_fast(
+            ws.ping, n_dst, hidden,
+            nullptr, 0,
+            /*has_kv_pre=*/true, pt_kv.size(0) > 0 ? pt_kv.data_ptr<float>() : nullptr, pt_kv.stride(0),
+            0, 0,
+            e_p > 0 ? rp_ptr : nullptr, e_p, dpp_ptr, ssp_ptr,
+            w_p, num_heads, head_dim, scale, /*is_self_attn=*/false, /*has_pos_emb=*/true,
+            ws.pong,
+            nullptr, 0, 0,
+            ws, handle, stream
+        );
+
+        float* step_out = (i + 1 == num_layers) ? final_ptr : ws.ping;
+        run_attn_layer_fast(
+            ws.pong, n_dst, hidden,
+            nullptr, 0,
+            /*has_kv_pre=*/false, nullptr, 0,
+            0, 0,
+            e_a > 0 ? ra_ptr : nullptr, e_a, dpa_ptr, ssa_ptr,
+            w_a, num_heads, head_dim, scale, /*is_self_attn=*/true, /*has_pos_emb=*/true,
+            step_out,
+            nullptr, 0, 0,
+            ws, handle, stream
+        );
+        cur_in = step_out;
+    }
+}
+
 torch::Tensor smart_decoder_step_eval(
     torch::Tensor h_q,
     std::vector<torch::Tensor> kv_t_caches,     // num_layers x (N, T, 2*HD)
@@ -5016,87 +4853,27 @@ torch::Tensor smart_decoder_step_eval(
     auto stream = at::cuda::getCurrentCUDAStream();
     auto handle = at::cuda::getCurrentCUDABlasHandle();
 
-    bool need_edge_bufs = !(hidden == 64 && num_heads == 4 && head_dim == 8);
-    if (!need_edge_bufs) {
-        if ((e_t > 0 && (reinterpret_cast<uintptr_t>(rt_c.data_ptr<float>()) & 15u) != 0u) ||
-            (e_p > 0 && (reinterpret_cast<uintptr_t>(rp_c.data_ptr<float>()) & 15u) != 0u) ||
-            (e_a > 0 && (reinterpret_cast<uintptr_t>(ra_c.data_ptr<float>()) & 15u) != 0u)) {
-            need_edge_bufs = true;
-        }
-        for (int64_t i = 0; !need_edge_bufs && i < num_layers * 3; ++i) {
-            if ((reinterpret_cast<uintptr_t>(all_weights[i * W_PER_LAYER + 10].data_ptr<float>()) & 15u) != 0u) {
-                need_edge_bufs = true;
-            }
-        }
-    }
+    bool need_edge_bufs = smart_check_need_edge_bufs(
+        hidden, num_heads, head_dim, all_weights.data(), num_layers,
+        rt_c.data_ptr<float>(), e_t, rp_c.data_ptr<float>(), e_p, ra_c.data_ptr<float>(), e_a);
     AttnWorkspace ws;
     ws.allocate(n_dst, hidden, hd, max_ff_dim, max_edges, h_c.options(), need_edge_bufs);
     auto final_out = torch::empty({n_dst, hidden}, h_c.options());
 
     // Direct strided read from kv_t_caches[i] — ZERO kv_win_buf allocation, ZERO gather copies!
     TORCH_CHECK(r_start >= 0 && win_len >= 0, "smart_decoder_step_eval requires 0 <= r_start <= q");
-
-    const torch::Tensor* w_base = all_weights.data();
-    const float* cur_in = h_c.data_ptr<float>();
-
     for (int64_t i = 0; i < num_layers; ++i) {
-        int64_t base = i * 3 * W_PER_LAYER;
-        const torch::Tensor* w_t = w_base + base;
-        const torch::Tensor* w_p = w_base + base + W_PER_LAYER;
-        const torch::Tensor* w_a = w_base + base + 2 * W_PER_LAYER;
-
         int64_t T_cap = kv_t_caches[i].size(1);
         TORCH_CHECK(q <= T_cap && (!write_cache || q < T_cap), "smart_decoder_step_eval q out of kv_t_cache bounds");
-        float* cache_ptr = kv_t_caches[i].data_ptr<float>();
-
-        // 1) Temporal attention reading directly from strided kv_t_caches[i] (0 copy launches!)
-        run_attn_layer_fast(
-            cur_in, n_dst, hidden,
-            nullptr, 0,
-            /*has_kv_pre=*/true,
-            win_len > 0 ? cache_ptr : nullptr,
-            hd2,
-            win_len > 0 ? ((T_cap - win_len) * hd2) : 0,
-            win_len > 0 ? (r_start * hd2) : 0,
-            e_t > 0 ? rt_c.data_ptr<float>() : nullptr, e_t,
-            dpt_c.data_ptr<int32_t>(), sst_c.data_ptr<int32_t>(),
-            w_t, num_heads, head_dim, scale, /*is_self_attn=*/false, /*has_pos_emb=*/true,
-            ws.ping,
-            write_cache ? cache_ptr : nullptr, T_cap * hd2, q * hd2,
-            ws, handle, stream
-        );
-
-        // 2) Map-to-agent attention
-        const auto& pt_kv = pt2a_kv_caches[i % num_pt2a];
-        run_attn_layer_fast(
-            ws.ping, n_dst, hidden,
-            nullptr, 0,
-            /*has_kv_pre=*/true, pt_kv.size(0) > 0 ? pt_kv.data_ptr<float>() : nullptr, pt_kv.stride(0),
-            0, 0,
-            e_p > 0 ? rp_c.data_ptr<float>() : nullptr, e_p,
-            dpp_c.data_ptr<int32_t>(), ssp_c.data_ptr<int32_t>(),
-            w_p, num_heads, head_dim, scale, /*is_self_attn=*/false, /*has_pos_emb=*/true,
-            ws.pong,
-            nullptr, 0, 0,
-            ws, handle, stream
-        );
-
-        // 3) Agent-to-agent self-attention (last layer writes directly into final_out!)
-        float* step_out = (i + 1 == num_layers) ? final_out.data_ptr<float>() : ws.ping;
-        run_attn_layer_fast(
-            ws.pong, n_dst, hidden,
-            nullptr, 0,
-            /*has_kv_pre=*/false, nullptr, 0,
-            0, 0,
-            e_a > 0 ? ra_c.data_ptr<float>() : nullptr, e_a,
-            dpa_c.data_ptr<int32_t>(), ssa_c.data_ptr<int32_t>(),
-            w_a, num_heads, head_dim, scale, /*is_self_attn=*/true, /*has_pos_emb=*/true,
-            step_out,
-            nullptr, 0, 0,
-            ws, handle, stream
-        );
-        cur_in = step_out;
     }
+    smart_run_step_decoder_layers(
+        h_c.data_ptr<float>(), final_out.data_ptr<float>(),
+        n_dst, hidden, num_layers, num_heads, head_dim, hd2, scale,
+        pt2a_kv_caches, kv_t_caches, r_start, q, win_len, write_cache,
+        rt_c.data_ptr<float>(), e_t, dpt_c.data_ptr<int32_t>(), sst_c.data_ptr<int32_t>(),
+        rp_c.data_ptr<float>(), e_p, dpp_c.data_ptr<int32_t>(), ssp_c.data_ptr<int32_t>(),
+        ra_c.data_ptr<float>(), e_a, dpa_c.data_ptr<int32_t>(), ssa_c.data_ptr<int32_t>(),
+        all_weights.data(), ws, handle, stream);
     return final_out;
 }
 
@@ -5178,19 +4955,9 @@ torch::Tensor smart_decoder_full_eval(
     auto stream = at::cuda::getCurrentCUDAStream();
     auto handle = at::cuda::getCurrentCUDABlasHandle();
 
-    bool need_edge_bufs = !(hidden == 64 && num_heads == 4 && head_dim == 8);
-    if (!need_edge_bufs) {
-        if ((e_t > 0 && (reinterpret_cast<uintptr_t>(rt_c.data_ptr<float>()) & 15u) != 0u) ||
-            (e_p > 0 && (reinterpret_cast<uintptr_t>(rp_c.data_ptr<float>()) & 15u) != 0u) ||
-            (e_a > 0 && (reinterpret_cast<uintptr_t>(ra_c.data_ptr<float>()) & 15u) != 0u)) {
-            need_edge_bufs = true;
-        }
-        for (int64_t i = 0; !need_edge_bufs && i < num_layers * 3; ++i) {
-            if ((reinterpret_cast<uintptr_t>(all_weights[i * W_PER_LAYER + 10].data_ptr<float>()) & 15u) != 0u) {
-                need_edge_bufs = true;
-            }
-        }
-    }
+    bool need_edge_bufs = smart_check_need_edge_bufs(
+        hidden, num_heads, head_dim, all_weights.data(), num_layers,
+        rt_c.data_ptr<float>(), e_t, rp_c.data_ptr<float>(), e_p, ra_c.data_ptr<float>(), e_a);
     AttnWorkspace ws;
     ws.allocate(n_flat, hidden, hd, max_ff_dim, max_edges, h_c.options(), need_edge_bufs);
     auto final_out = torch::empty({num_agent, num_tokens, hidden}, h_c.options());
@@ -6028,15 +5795,8 @@ void smart_decoder_rollout_cuda(
         }
 
         // 3. Ensure grow-only AttnWorkspace capacity & run all num_layers x 3 attention layers
-        bool rollout_need_edge_bufs = !(hidden == 64 && num_heads == 4 && head_dim == 8);
-        if (!rollout_need_edge_bufs) {
-            for (int64_t i = 0; i < num_layers * 3; ++i) {
-                if ((reinterpret_cast<uintptr_t>(w_base[i * W_PER_LAYER + 10].data_ptr<float>()) & 15u) != 0u) {
-                    rollout_need_edge_bufs = true;
-                    break;
-                }
-            }
-        }
+        bool rollout_need_edge_bufs = smart_check_need_edge_bufs(
+            hidden, num_heads, head_dim, w_base, num_layers, nullptr, 0, nullptr, 0, nullptr, 0);
         const int64_t max_edges = rollout_need_edge_bufs ? std::max({e_t, e_a, e_p}) : 0;
         if (max_edges > attn_ws_edge_cap) {
             attn_ws_edge_cap = rollout_need_edge_bufs
@@ -6045,61 +5805,17 @@ void smart_decoder_rollout_cuda(
             attn_ws.allocate(N, hidden, hd, max_ff_dim, attn_ws_edge_cap, opts_f32, rollout_need_edge_bufs);
         }
 
-        const float* cur_in = h_cur_buf.data_ptr<float>();
-        for (int64_t i = 0; i < num_layers; ++i) {
-            const int64_t base = i * 3 * W_PER_LAYER;
-            const torch::Tensor* w_t = w_base + base;
-            const torch::Tensor* w_p = w_base + base + W_PER_LAYER;
-            const torch::Tensor* w_a = w_base + base + 2 * W_PER_LAYER;
-
-            const int64_t T_cap = kv_t_caches[i].size(1);
-            float* cache_ptr = kv_t_caches[i].data_ptr<float>();
-
-            run_attn_layer_fast(
-                cur_in, N, hidden,
-                nullptr, 0,
-                /*has_kv_pre=*/true,
-                win_len > 0 ? cache_ptr : nullptr,
-                hd2,
-                win_len > 0 ? ((T_cap - win_len) * hd2) : 0,
-                win_len > 0 ? (r_start * hd2) : 0,
-                e_t > 0 ? emb_t_buf.data_ptr<float>() : nullptr, e_t,
-                dst_ptr_t.data_ptr<int32_t>(), e_t > 0 ? src_t_buf.data_ptr<int32_t>() : nullptr,
-                w_t, num_heads, head_dim, scale, /*is_self_attn=*/false, /*has_pos_emb=*/true,
-                attn_ws.ping,
-                compute_nxt ? cache_ptr : nullptr, T_cap * hd2, q * hd2,
-                attn_ws, handle, stream
-            );
-
-            const auto& pt_kv = pt2a_kv_caches[i % num_pt2a];
-            run_attn_layer_fast(
-                attn_ws.ping, N, hidden,
-                nullptr, 0,
-                /*has_kv_pre=*/true, pt_kv.size(0) > 0 ? pt_kv.data_ptr<float>() : nullptr, pt_kv.stride(0),
-                0, 0,
-                e_p > 0 ? emb_p_buf.data_ptr<float>() : nullptr, e_p,
-                dst_ptr_p.data_ptr<int32_t>(), e_p > 0 ? src_p_buf.data_ptr<int32_t>() : nullptr,
-                w_p, num_heads, head_dim, scale, /*is_self_attn=*/false, /*has_pos_emb=*/true,
-                attn_ws.pong,
-                nullptr, 0, 0,
-                attn_ws, handle, stream
-            );
-
-            float* step_out = (i + 1 == num_layers) ? h_cur_buf.data_ptr<float>() : attn_ws.ping;
-            run_attn_layer_fast(
-                attn_ws.pong, N, hidden,
-                nullptr, 0,
-                /*has_kv_pre=*/false, nullptr, 0,
-                0, 0,
-                e_a > 0 ? emb_a_buf.data_ptr<float>() : nullptr, e_a,
-                dst_ptr_a.data_ptr<int32_t>(), e_a > 0 ? src_a_buf.data_ptr<int32_t>() : nullptr,
-                w_a, num_heads, head_dim, scale, /*is_self_attn=*/true, /*has_pos_emb=*/true,
-                step_out,
-                nullptr, 0, 0,
-                attn_ws, handle, stream
-            );
-            cur_in = step_out;
-        }
+        smart_run_step_decoder_layers(
+            h_cur_buf.data_ptr<float>(), h_cur_buf.data_ptr<float>(),
+            N, hidden, num_layers, num_heads, head_dim, hd2, scale,
+            pt2a_kv_caches, kv_t_caches, r_start, q, win_len, compute_nxt,
+            e_t > 0 ? emb_t_buf.data_ptr<float>() : nullptr, e_t,
+            dst_ptr_t.data_ptr<int32_t>(), e_t > 0 ? src_t_buf.data_ptr<int32_t>() : nullptr,
+            e_p > 0 ? emb_p_buf.data_ptr<float>() : nullptr, e_p,
+            dst_ptr_p.data_ptr<int32_t>(), e_p > 0 ? src_p_buf.data_ptr<int32_t>() : nullptr,
+            e_a > 0 ? emb_a_buf.data_ptr<float>() : nullptr, e_a,
+            dst_ptr_a.data_ptr<int32_t>(), e_a > 0 ? src_a_buf.data_ptr<int32_t>() : nullptr,
+            w_base, attn_ws, handle, stream);
 
         // 4. Predict next token + postprocess + embed next token
         run_head_post_embed(h_cur_buf.data_ptr<float>(), q, nxt, t, compute_nxt);

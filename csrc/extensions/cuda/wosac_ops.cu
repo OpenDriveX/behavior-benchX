@@ -204,6 +204,43 @@ __device__ __forceinline__ float exact_rounded_box_sd_dev(
 constexpr int kInterJTile = 64;
 constexpr int kInterTTile = 16;
 
+__device__ __forceinline__ bool wosac_ttc_cand_step_dev(
+    float kx, float ky, float kh, float hl_k, float hw_k, float spd_k,
+    float ex, float ey, float eh, float cn, float sn, float ehl, float ehw,
+    float kMaxHeadingDiff, float kMaxHeadingDiffSmall, float kSmallOverlap,
+    float max_ld_cap, float& best_ld, float& best_spd
+) {
+    const float yd = fabsf(rn_sub(kh, eh));
+    if (yd > kMaxHeadingDiff) return false;
+    const float rx = rn_sub(kx, ex);
+    const float ry = rn_sub(ky, ey);
+    const float rotx = rn_sub(rn_mul(cn, rx), rn_mul(sn, ry));
+    const float rx_m_ehl = rn_sub(rotx, ehl);
+    if (rx_m_ehl <= 0.0f) return false;
+    const float roty = rn_add(rn_mul(sn, rx), rn_mul(cn, ry));
+    const float abs_roty = fabsf(roty);
+    const float sy_ub = (yd < 1.0f) ? yd : 1.0f;
+    const float hl_abs = fabsf(hl_k);
+    const float hw_abs = fabsf(hw_k);
+    const float lat_off_ub = rn_add(rn_add(rn_mul(hl_abs, sy_ub), hw_abs), 1e-5f);
+    if (rn_sub(rn_sub(abs_roty, ehw), lat_off_ub) >= 0.0f) return false;
+    const float lb = rn_sub(rx_m_ehl, rn_add(rn_add(hl_abs, rn_mul(hw_abs, sy_ub)), 1e-5f));
+    if (lb > max_ld_cap || lb > best_ld) return false;
+    const float ac = fabsf(cosf(yd));
+    const float as = fabsf(sinf(yd));
+    const float long_dist = rn_sub(rx_m_ehl, rn_add(rn_mul(hl_k, ac), rn_mul(hw_k, as)));
+    if (long_dist <= 0.0f) return false;
+    const float lat_ov = rn_sub(rn_sub(abs_roty, ehw), rn_add(rn_mul(hl_k, as), rn_mul(hw_k, ac)));
+    if (lat_ov < 0.0f && (lat_ov < -kSmallOverlap || yd <= kMaxHeadingDiffSmall)) {
+        if (long_dist < best_ld) {
+            best_ld = long_dist;
+            best_spd = spd_k;
+            return true;
+        }
+    }
+    return false;
+}
+
 __global__ void wosac_interaction_tiled_kernel(
     const float* __restrict__ cx_p,       // (N_tot, R_full, T)
     const float* __restrict__ cy_p,
@@ -388,38 +425,11 @@ __global__ void wosac_interaction_tiled_kernel(
                             }
                         }
                         if (do_ttc_e) {
-                            const float yd = fabsf(rn_sub(s_h[k][lt], eh));
-                            if (yd <= kMaxHeadingDiff) {
-                                const float rx = rn_sub(kx, ex);
-                                const float ry = rn_sub(ky, ey);
-                                const float rotx = rn_sub(rn_mul(cn, rx), rn_mul(sn, ry));
-                                const float rx_m_ehl = rn_sub(rotx, ehl);
-                                if (rx_m_ehl > 0.0f) {
-                                    const float roty = rn_add(rn_mul(sn, rx), rn_mul(cn, ry));
-                                    const float abs_roty = fabsf(roty);
-                                    const float sy_ub = (yd < 1.0f) ? yd : 1.0f;
-                                    const float hl_abs = fabsf(s_hl[k]);
-                                    const float hw_abs = fabsf(s_hw[k]);
-                                    const float lat_off_ub = rn_add(rn_add(rn_mul(hl_abs, sy_ub), hw_abs), 1e-5f);
-                                    if (rn_sub(rn_sub(abs_roty, ehw), lat_off_ub) < 0.0f) {
-                                        const float lb = rn_sub(rx_m_ehl, rn_add(rn_add(hl_abs, rn_mul(hw_abs, sy_ub)), 1e-5f));
-                                        if (lb <= max_ld_cap && lb <= best_ld) {
-                                            const float ac = fabsf(cosf(yd));
-                                            const float as = fabsf(sinf(yd));
-                                            const float long_dist = rn_sub(rx_m_ehl, rn_add(rn_mul(s_hl[k], ac), rn_mul(s_hw[k], as)));
-                                            if (long_dist > 0.0f) {
-                                                const float lat_ov = rn_sub(rn_sub(abs_roty, ehw), rn_add(rn_mul(s_hl[k], as), rn_mul(s_hw[k], ac)));
-                                                if (lat_ov < 0.0f && (lat_ov < -kSmallOverlap || yd <= kMaxHeadingDiffSmall)) {
-                                                    if (long_dist < best_ld) {
-                                                        best_ld = long_dist;
-                                                        best_spd = s_spd[k][lt];
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            wosac_ttc_cand_step_dev(
+                                kx, ky, s_h[k][lt], s_hl[k], s_hw[k], s_spd[k][lt],
+                                ex, ey, eh, cn, sn, ehl, ehw,
+                                kMaxHeadingDiff, kMaxHeadingDiffSmall, kSmallOverlap,
+                                max_ld_cap, best_ld, best_spd);
                         }
                     }
                 }
@@ -563,40 +573,12 @@ __global__ void wosac_interaction_tiled_kernel(
                             bk_sl = s_sl[k]; bk_sw = s_sw[k]; bk_shr = s_shr[k];
                         }
                     }
-                    if (do_ttc_e) {
-                        const float yd = fabsf(rn_sub(s_h[k][lt], eh));
-                        if (yd <= kMaxHeadingDiff) {
-                            const float rx = rn_sub(kx, ex);
-                            const float ry = rn_sub(ky, ey);
-                            const float rotx = rn_sub(rn_mul(cn, rx), rn_mul(sn, ry));
-                            const float rx_m_ehl = rn_sub(rotx, ehl);
-                            if (rx_m_ehl > 0.0f) {
-                                const float roty = rn_add(rn_mul(sn, rx), rn_mul(cn, ry));
-                                const float abs_roty = fabsf(roty);
-                                const float sy_ub = (yd < 1.0f) ? yd : 1.0f;
-                                const float hl_abs = fabsf(s_hl[k]);
-                                const float hw_abs = fabsf(s_hw[k]);
-                                const float lat_off_ub = rn_add(rn_add(rn_mul(hl_abs, sy_ub), hw_abs), 1e-5f);
-                                if (rn_sub(rn_sub(abs_roty, ehw), lat_off_ub) < 0.0f) {
-                                    const float lb = rn_sub(rx_m_ehl, rn_add(rn_add(hl_abs, rn_mul(hw_abs, sy_ub)), 1e-5f));
-                                    if (lb <= max_ld_cap && lb <= best_ld) {
-                                        const float ac = fabsf(cosf(yd));
-                                        const float as = fabsf(sinf(yd));
-                                        const float long_dist = rn_sub(rx_m_ehl, rn_add(rn_mul(s_hl[k], ac), rn_mul(s_hw[k], as)));
-                                        if (long_dist > 0.0f) {
-                                            const float lat_ov = rn_sub(rn_sub(abs_roty, ehw), rn_add(rn_mul(s_hl[k], as), rn_mul(s_hw[k], ac)));
-                                            if (lat_ov < 0.0f && (lat_ov < -kSmallOverlap || yd <= kMaxHeadingDiffSmall)) {
-                                                if (long_dist < best_ld) {
-                                                    best_ld = long_dist;
-                                                    best_spd = s_spd[k][lt];
-                                                    have_ttc_hit = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if (do_ttc_e && wosac_ttc_cand_step_dev(
+                            kx, ky, s_h[k][lt], s_hl[k], s_hw[k], s_spd[k][lt],
+                            ex, ey, eh, cn, sn, ehl, ehw,
+                            kMaxHeadingDiff, kMaxHeadingDiffSmall, kSmallOverlap,
+                            max_ld_cap, best_ld, best_spd)) {
+                        have_ttc_hit = true;
                     }
                 }
             }
@@ -1574,6 +1556,25 @@ __device__ __forceinline__ int wosac_find_bin_dev(
     return b;
 }
 
+__device__ __forceinline__ double wosac_hist_setup_grid_dev(
+    int tid, int num_bins, double min_val, double max_val,
+    double* __restrict__ s_edges, bool& valid_range
+) {
+    valid_range = (num_bins > 1 && max_val > min_val && isfinite(min_val) && isfinite(max_val));
+    double step = 0.0;
+    if (valid_range) {
+        const double span = max_val - min_val;
+        step = isfinite(span) ? (span / static_cast<double>(num_bins))
+            : ((max_val / static_cast<double>(num_bins)) - (min_val / static_cast<double>(num_bins)));
+    }
+    for (int b = tid; b <= num_bins; b += blockDim.x) {
+        if (b == 0) s_edges[0] = min_val;
+        else if (b == num_bins) s_edges[num_bins] = max_val;
+        else s_edges[b] = static_cast<double>(b) * step + min_val;
+    }
+    return (valid_range && step > 0.0 && isfinite(step)) ? (1.0 / step) : 0.0;
+}
+
 // Fused histogram log-likelihood + validity-masked temporal mean on GPU (1 block per eval agent)
 template <typename TVal>
 __global__ void wosac_hist_ll_reduce_indep_kernel(
@@ -1600,21 +1601,9 @@ __global__ void wosac_hist_ll_reduce_indep_kernel(
     if (a >= E) return;
 
     const int tid = static_cast<int>(threadIdx.x);
-    const bool valid_range = (num_bins > 1 && max_val > min_val && isfinite(min_val) && isfinite(max_val));
-    double step = 0.0;
-    if (valid_range) {
-        const double span = max_val - min_val;
-        step = isfinite(span) ? (span / static_cast<double>(num_bins))
-            : ((max_val / static_cast<double>(num_bins)) - (min_val / static_cast<double>(num_bins)));
-    }
-    const double inv_step = (valid_range && step > 0.0 && isfinite(step)) ? (1.0 / step) : 0.0;
+    bool valid_range = false;
+    const double inv_step = wosac_hist_setup_grid_dev(tid, num_bins, min_val, max_val, s_edges, valid_range);
     const int last_bin = num_bins - 1;
-
-    for (int b = tid; b <= num_bins; b += blockDim.x) {
-        if (b == 0) s_edges[0] = min_val;
-        else if (b == num_bins) s_edges[num_bins] = max_val;
-        else s_edges[b] = static_cast<double>(b) * step + min_val;
-    }
     for (int b = tid; b < num_bins; b += blockDim.x) {
         s_counts[b] = 0;
     }
@@ -1706,23 +1695,11 @@ __global__ void wosac_hist_ll_reduce_perstep_kernel(
     if (a >= E) return;
 
     const int tid = static_cast<int>(threadIdx.x);
-    const bool valid_range = (num_bins > 1 && max_val > min_val && isfinite(min_val) && isfinite(max_val));
-    double step = 0.0;
-    if (valid_range) {
-        const double span = max_val - min_val;
-        step = isfinite(span) ? (span / static_cast<double>(num_bins))
-            : ((max_val / static_cast<double>(num_bins)) - (min_val / static_cast<double>(num_bins)));
-    }
-    const double inv_step = (valid_range && step > 0.0 && isfinite(step)) ? (1.0 / step) : 0.0;
+    bool valid_range = false;
+    const double inv_step = wosac_hist_setup_grid_dev(tid, num_bins, min_val, max_val, s_edges, valid_range);
     const int last_bin = num_bins - 1;
     const double smooth_total = static_cast<double>(num_bins) * additive_smoothing;
     const bool broadcast_det = (R_stored == 1 && R_effective > 1);
-
-    for (int b = tid; b <= num_bins; b += blockDim.x) {
-        if (b == 0) s_edges[0] = min_val;
-        else if (b == num_bins) s_edges[num_bins] = max_val;
-        else s_edges[b] = static_cast<double>(b) * step + min_val;
-    }
     __syncthreads();
 
     const TVal* sp = sim_p + a * R_stored * T;

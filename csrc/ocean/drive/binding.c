@@ -25,7 +25,6 @@ static PyObject* vec_get_agent_log(PyObject* self, PyObject* args);
 static PyObject* vec_set_movement_mode(PyObject* self, PyObject* args);
 static PyObject* vec_set_idm_proposals(PyObject* self, PyObject* args);
 static PyObject* vec_set_idm_target_velocity(PyObject* self, PyObject* args);
-static PyObject* vec_get_ego_state(PyObject* self, PyObject* args);
 static PyObject* vec_set_idm_params(PyObject* self, PyObject* args);
 static PyObject* vec_set_goals(PyObject* self, PyObject* args);
 static PyObject* vec_set_positions(PyObject* self, PyObject* args);
@@ -85,7 +84,6 @@ static PyObject* clear_get_state_cache(PyObject* self, PyObject* args);
     {"vec_set_movement_mode", vec_set_movement_mode, METH_VARARGS, "Set movement mode for agents (0=dynamics, 1=IDM)"}, \
     {"vec_set_idm_proposals", vec_set_idm_proposals, METH_VARARGS, "Set IDM mode with per-env velocity and lateral offset"}, \
     {"vec_set_idm_target_velocity", vec_set_idm_target_velocity, METH_VARARGS, "Set IDM target velocity for given agents"}, \
-    {"vec_get_ego_state", vec_get_ego_state, METH_VARARGS, "Get ego agent speed and heading for all envs"}, \
     {"vec_set_idm_params", vec_set_idm_params, METH_VARARGS, "Set IDM parameters (min_gap, headway_time, accel_max, decel_max) on all sub-envs"}, \
     {"vec_set_goals", vec_set_goals, METH_VARARGS, "Set goal positions for specific agents"}, \
     {"vec_set_positions", vec_set_positions, METH_VARARGS, "Set positions and headings for specific agents"}, \
@@ -564,37 +562,59 @@ static int bbx_adjust_index_bounds(Py_ssize_t len, PyObject* args, PyObject** ou
 }
 
 // Forward declarations of types
+typedef enum BbxLazyKind {
+    BBX_LAZY_FLOAT = 0,
+    BBX_LAZY_INT = 1,
+    BBX_LAZY_ENTITY = 2,
+} BbxLazyKind;
+
+typedef struct BbxEntitySnap BbxEntitySnap;
+
+#define BBX_ENTITY_INLINE_SLOTS 4
+typedef struct BbxLazyList {
+    PyListObject base;
+    int kind;
+    int materialized;
+    int length;
+    const void* data;
+    MapAsset* asset_owner;
+    RouteData* route_owner;
+    void* owned_buf;
+    int num_objects;
+    int inline_cnt;
+    int inline_idx[BBX_ENTITY_INLINE_SLOTS];
+    PyObject* inline_val[BBX_ENTITY_INLINE_SLOTS];
+    BbxEntitySnap* snaps;
+    PyObject** slots;
+} BbxLazyList;
+
+typedef struct BbxLazyListIter {
+    PyObject_HEAD
+    BbxLazyList* seq;
+    Py_ssize_t index;
+    int reversed;
+} BbxLazyListIter;
+
 static PyTypeObject BbxFloatListType;
-static PyTypeObject BbxFloatListIterType;
 static PyTypeObject BbxIntListType;
-static PyTypeObject BbxIntListIterType;
+static PyTypeObject BbxLazyListIterType;
 static PyTypeObject BbxEntityListType;
-static PyTypeObject BbxEntityListIterType;
 static PyObject* bbx_lazy_list_nb_add(PyObject* v, PyObject* w);
+static int bbx_init_lazy_types(void);
 
 static PyNumberMethods bbx_lazy_list_as_number = {
     .nb_add = bbx_lazy_list_nb_add,
 };
 
-// --- BbxFloatList ---
-typedef struct BbxFloatList {
-    PyListObject base;
-    int materialized;
-    int length;
-    const float* data;
-    MapAsset* asset_owner;
-    RouteData* route_owner;
-    float* owned_buf;
-} BbxFloatList;
+// --- Unified Lazy List Core (shared by _BbxFloatList, _BbxIntList, _BbxEntityList) ---
+static PyObject* bbx_entity_list_get_slot_lazy(BbxLazyList* self, Py_ssize_t i);
+static void bbx_entity_list_release_lazy(BbxLazyList* self);
 
-typedef struct BbxFloatListIter {
-    PyObject_HEAD
-    BbxFloatList* seq;
-    Py_ssize_t index;
-    int reversed;
-} BbxFloatListIter;
-
-static void bbx_float_list_release_backing(BbxFloatList* self) {
+static void bbx_ll_release_backing(BbxLazyList* self) {
+    if (self->kind == BBX_LAZY_ENTITY) {
+        bbx_entity_list_release_lazy(self);
+        return;
+    }
     if (self->asset_owner) {
         map_asset_release(self->asset_owner);
         self->asset_owner = NULL;
@@ -611,62 +631,84 @@ static void bbx_float_list_release_backing(BbxFloatList* self) {
     self->length = 0;
 }
 
-static int bbx_float_list_materialize(BbxFloatList* self) {
+static PyObject* bbx_ll_raw_item(BbxLazyList* self, Py_ssize_t i) {
+    if (self->kind == BBX_LAZY_FLOAT) {
+        return bbx_float_obj(((const float*)self->data)[i]);
+    }
+    if (self->kind == BBX_LAZY_INT) {
+        if (bbx_init_my_get_keys() < 0) return NULL;
+        return bbx_int_obj(((const int*)self->data)[i]);
+    }
+    return bbx_entity_list_get_slot_lazy(self, i);
+}
+
+static int bbx_ll_materialize(BbxLazyList* self) {
     if (self->materialized) return 0;
-    if (bbx_init_my_get_keys() < 0) return -1;
+    if (self->kind == BBX_LAZY_INT && bbx_init_my_get_keys() < 0) return -1;
     int n = self->length;
     if (n > 0) {
         PyObject* tmp = PyList_New(n);
         if (!tmp) return -1;
-        const float* d = self->data;
         for (int i = 0; i < n; i++) {
-            PyObject* fv = bbx_float_obj(d[i]);
-            if (!fv) { Py_DECREF(tmp); return -1; }
-            PyList_SET_ITEM(tmp, i, fv);
+            PyObject* item = bbx_ll_raw_item(self, i);
+            if (!item) { Py_DECREF(tmp); return -1; }
+            PyList_SET_ITEM(tmp, i, item);
         }
         int rc = PyList_SetSlice((PyObject*)self, 0, 0, tmp);
         Py_DECREF(tmp);
         if (rc < 0) return -1;
     }
-    bbx_float_list_release_backing(self);
+    bbx_ll_release_backing(self);
     self->materialized = 1;
     return 0;
 }
 
-static PyObject* bbx_float_list_to_plain_list(BbxFloatList* self) {
+static PyObject* bbx_ll_to_plain_list(BbxLazyList* self) {
     if (self->materialized) {
         return PyList_GetSlice((PyObject*)self, 0, PyList_GET_SIZE(self));
     }
-    if (bbx_init_my_get_keys() < 0) return NULL;
+    if (self->kind == BBX_LAZY_INT && bbx_init_my_get_keys() < 0) return NULL;
     PyObject* out = PyList_New(self->length);
     if (!out) return NULL;
-    const float* d = self->data;
     for (int i = 0; i < self->length; i++) {
-        PyObject* fv = bbx_float_obj(d[i]);
-        if (!fv) { Py_DECREF(out); return NULL; }
-        PyList_SET_ITEM(out, i, fv);
+        PyObject* item = bbx_ll_raw_item(self, i);
+        if (!item) { Py_DECREF(out); return NULL; }
+        PyList_SET_ITEM(out, i, item);
     }
     return out;
 }
 
-static void bbx_float_list_dealloc(BbxFloatList* self) {
-    bbx_float_list_release_backing(self);
+static void bbx_ll_dealloc(BbxLazyList* self) {
+    bbx_ll_release_backing(self);
     PyList_Type.tp_dealloc((PyObject*)self);
 }
 
-static int bbx_float_list_traverse(BbxFloatList* self, visitproc visit, void* arg) {
+static int bbx_ll_traverse(BbxLazyList* self, visitproc visit, void* arg) {
+    if (self->kind == BBX_LAZY_ENTITY) {
+        for (int k = 0; k < self->inline_cnt; k++) Py_VISIT(self->inline_val[k]);
+        if (self->slots) {
+            for (int i = 0; i < self->length; i++) Py_VISIT(self->slots[i]);
+        }
+    }
     return PyList_Type.tp_traverse((PyObject*)self, visit, arg);
 }
 
-static int bbx_float_list_clear(BbxFloatList* self) {
+static int bbx_ll_tp_clear(BbxLazyList* self) {
+    if (self->kind == BBX_LAZY_ENTITY) {
+        for (int k = 0; k < self->inline_cnt; k++) Py_CLEAR(self->inline_val[k]);
+        self->inline_cnt = 0;
+        if (self->slots) {
+            for (int i = 0; i < self->length; i++) Py_CLEAR(self->slots[i]);
+        }
+    }
     return PyList_Type.tp_clear((PyObject*)self);
 }
 
-static Py_ssize_t bbx_float_list_len(BbxFloatList* self) {
+static Py_ssize_t bbx_ll_len(BbxLazyList* self) {
     return self->materialized ? PyList_GET_SIZE(self) : (Py_ssize_t)self->length;
 }
 
-static PyObject* bbx_float_list_item(BbxFloatList* self, Py_ssize_t i) {
+static PyObject* bbx_ll_item(BbxLazyList* self, Py_ssize_t i) {
     if (self->materialized) {
         return PyList_Type.tp_as_sequence->sq_item((PyObject*)self, i);
     }
@@ -674,11 +716,10 @@ static PyObject* bbx_float_list_item(BbxFloatList* self, Py_ssize_t i) {
         PyErr_SetString(PyExc_IndexError, "list index out of range");
         return NULL;
     }
-    if (bbx_init_my_get_keys() < 0) return NULL;
-    return bbx_float_obj(self->data[i]);
+    return bbx_ll_raw_item(self, i);
 }
 
-static PyObject* bbx_float_list_subscript(BbxFloatList* self, PyObject* item) {
+static PyObject* bbx_ll_subscript(BbxLazyList* self, PyObject* item) {
     if (self->materialized) {
         return PyList_Type.tp_as_mapping->mp_subscript((PyObject*)self, item);
     }
@@ -686,20 +727,20 @@ static PyObject* bbx_float_list_subscript(BbxFloatList* self, PyObject* item) {
         Py_ssize_t i = PyNumber_AsSsize_t(item, PyExc_IndexError);
         if (i == -1 && PyErr_Occurred()) return NULL;
         if (i < 0) i += self->length;
-        return bbx_float_list_item(self, i);
+        return bbx_ll_item(self, i);
     }
     if (PySlice_Check(item)) {
         Py_ssize_t start, stop, step;
         if (PySlice_Unpack(item, &start, &stop, &step) < 0) return NULL;
         Py_ssize_t slicelen = PySlice_AdjustIndices(self->length, &start, &stop, step);
-        if (bbx_init_my_get_keys() < 0) return NULL;
+        if (self->kind == BBX_LAZY_INT && bbx_init_my_get_keys() < 0) return NULL;
         PyObject* out = PyList_New(slicelen);
         if (!out) return NULL;
         Py_ssize_t cur = start;
         for (Py_ssize_t k = 0; k < slicelen; k++, cur += step) {
-            PyObject* fv = bbx_float_obj(self->data[cur]);
-            if (!fv) { Py_DECREF(out); return NULL; }
-            PyList_SET_ITEM(out, k, fv);
+            PyObject* el = bbx_ll_raw_item(self, cur);
+            if (!el) { Py_DECREF(out); return NULL; }
+            PyList_SET_ITEM(out, k, el);
         }
         return out;
     }
@@ -707,44 +748,55 @@ static PyObject* bbx_float_list_subscript(BbxFloatList* self, PyObject* item) {
     return NULL;
 }
 
-static int bbx_float_list_ass_item(BbxFloatList* self, Py_ssize_t i, PyObject* v) {
-    if (bbx_float_list_materialize(self) < 0) return -1;
+static int bbx_ll_ass_item(BbxLazyList* self, Py_ssize_t i, PyObject* v) {
+    if (bbx_ll_materialize(self) < 0) return -1;
     return PyList_Type.tp_as_sequence->sq_ass_item((PyObject*)self, i, v);
 }
 
-static int bbx_float_list_ass_subscript(BbxFloatList* self, PyObject* item, PyObject* value) {
-    if (bbx_float_list_materialize(self) < 0) return -1;
+static int bbx_ll_ass_subscript(BbxLazyList* self, PyObject* item, PyObject* value) {
+    if (bbx_ll_materialize(self) < 0) return -1;
     return PyList_Type.tp_as_mapping->mp_ass_subscript((PyObject*)self, item, value);
 }
 
-static int bbx_float_list_contains(BbxFloatList* self, PyObject* el) {
+static int bbx_ll_contains(BbxLazyList* self, PyObject* el) {
     if (self->materialized) {
         return PyList_Type.tp_as_sequence->sq_contains((PyObject*)self, el);
     }
-    if (PyFloat_CheckExact(el)) {
-        double v = PyFloat_AS_DOUBLE(el);
+    if (self->kind == BBX_LAZY_INT && PyLong_CheckExact(el)) {
+        int ov = 0;
+        long v = PyLong_AsLongAndOverflow(el, &ov);
+        if (ov != 0 || v < INT_MIN || v > INT_MAX) return 0;
+        const int* d = (const int*)self->data;
         for (int i = 0; i < self->length; i++) {
-            if ((double)self->data[i] == v) return 1;
+            if (d[i] == (int)v) return 1;
         }
         return 0;
     }
-    if (bbx_init_my_get_keys() < 0) return -1;
+    if (self->kind == BBX_LAZY_FLOAT && PyFloat_CheckExact(el)) {
+        double v = PyFloat_AS_DOUBLE(el);
+        const float* d = (const float*)self->data;
+        for (int i = 0; i < self->length; i++) {
+            if ((double)d[i] == v) return 1;
+        }
+        return 0;
+    }
+    if (self->kind == BBX_LAZY_INT && bbx_init_my_get_keys() < 0) return -1;
     for (int i = 0; i < self->length; i++) {
-        PyObject* fv = bbx_float_obj(self->data[i]);
-        if (!fv) return -1;
-        int cmp = PyObject_RichCompareBool(fv, el, Py_EQ);
-        Py_DECREF(fv);
+        PyObject* item = bbx_ll_raw_item(self, i);
+        if (!item) return -1;
+        int cmp = PyObject_RichCompareBool(item, el, Py_EQ);
+        Py_DECREF(item);
         if (cmp != 0) return cmp;
     }
     return 0;
 }
 
-static PyObject* bbx_float_list_concat(BbxFloatList* self, PyObject* other) {
+static PyObject* bbx_ll_concat(BbxLazyList* self, PyObject* other) {
     if (!PyList_Check(other)) {
         PyErr_Format(PyExc_TypeError, "can only concatenate list (not \"%.200s\") to list", Py_TYPE(other)->tp_name);
         return NULL;
     }
-    PyObject* out = bbx_float_list_to_plain_list(self);
+    PyObject* out = bbx_ll_to_plain_list(self);
     if (!out) return NULL;
     if (PyList_CheckExact(other)) {
         Py_ssize_t n2 = PyList_GET_SIZE(other);
@@ -766,125 +818,126 @@ static PyObject* bbx_float_list_concat(BbxFloatList* self, PyObject* other) {
     return out;
 }
 
-static PyObject* bbx_float_list_repeat(BbxFloatList* self, Py_ssize_t n) {
+static PyObject* bbx_ll_repeat(BbxLazyList* self, Py_ssize_t n) {
     if (self->materialized) {
         return PyList_Type.tp_as_sequence->sq_repeat((PyObject*)self, n);
     }
     if (n <= 0 || self->length == 0) return PyList_New(0);
     if (self->length > PY_SSIZE_T_MAX / n) return PyErr_NoMemory();
     Py_ssize_t total = (Py_ssize_t)self->length * n;
-    if (bbx_init_my_get_keys() < 0) return NULL;
+    if (self->kind == BBX_LAZY_INT && bbx_init_my_get_keys() < 0) return NULL;
     PyObject* out = PyList_New(total);
     if (!out) return NULL;
     for (int i = 0; i < self->length; i++) {
-        PyObject* fv = bbx_float_obj(self->data[i]);
-        if (!fv) { Py_DECREF(out); return NULL; }
-        PyList_SET_ITEM(out, i, fv);
+        PyObject* item = bbx_ll_raw_item(self, i);
+        if (!item) { Py_DECREF(out); return NULL; }
+        PyList_SET_ITEM(out, i, item);
         for (Py_ssize_t r = 1; r < n; r++) {
-            Py_INCREF(fv);
-            PyList_SET_ITEM(out, r * (Py_ssize_t)self->length + i, fv);
+            Py_INCREF(item);
+            PyList_SET_ITEM(out, r * (Py_ssize_t)self->length + i, item);
         }
     }
     return out;
 }
 
-static PyObject* bbx_float_list_inplace_concat(BbxFloatList* self, PyObject* other) {
-    if (bbx_float_list_materialize(self) < 0) return NULL;
+static PyObject* bbx_ll_inplace_concat(BbxLazyList* self, PyObject* other) {
+    if (bbx_ll_materialize(self) < 0) return NULL;
     return PyList_Type.tp_as_sequence->sq_inplace_concat((PyObject*)self, other);
 }
 
-static PyObject* bbx_float_list_inplace_repeat(BbxFloatList* self, Py_ssize_t n) {
-    if (bbx_float_list_materialize(self) < 0) return NULL;
+static PyObject* bbx_ll_inplace_repeat(BbxLazyList* self, Py_ssize_t n) {
+    if (bbx_ll_materialize(self) < 0) return NULL;
     return PyList_Type.tp_as_sequence->sq_inplace_repeat((PyObject*)self, n);
 }
 
-static PyObject* bbx_float_list_repr(BbxFloatList* self) {
+static PyObject* bbx_ll_repr(BbxLazyList* self) {
     if (self->materialized) return PyList_Type.tp_repr((PyObject*)self);
-    PyObject* plain = bbx_float_list_to_plain_list(self);
+    PyObject* plain = bbx_ll_to_plain_list(self);
     if (!plain) return NULL;
     PyObject* r = PyObject_Repr(plain);
     Py_DECREF(plain);
     return r;
 }
 
-static PyObject* bbx_float_list_richcompare(PyObject* v, PyObject* w, int op) {
-    if (!PyList_Check(w)) {
-        Py_RETURN_NOTIMPLEMENTED;
-    }
-    BbxFloatList* a = (BbxFloatList*)v;
-    if (v == w && (op == Py_EQ || op == Py_NE)) {
-        return PyBool_FromLong(op == Py_EQ);
-    }
-    if (a->materialized && PyList_CheckExact(w)) {
-        return PyList_Type.tp_richcompare(v, w, op);
-    }
-    if (!a->materialized && Py_IS_TYPE(w, &BbxFloatListType) && !((BbxFloatList*)w)->materialized) {
-        BbxFloatList* b = (BbxFloatList*)w;
+static PyObject* bbx_ll_richcompare(PyObject* v, PyObject* w, int op) {
+    if (!PyList_Check(w)) Py_RETURN_NOTIMPLEMENTED;
+    BbxLazyList* a = (BbxLazyList*)v;
+    if (v == w && (op == Py_EQ || op == Py_NE)) return PyBool_FromLong(op == Py_EQ);
+    if (a->materialized && PyList_CheckExact(w)) return PyList_Type.tp_richcompare(v, w, op);
+
+    if (!a->materialized && Py_IS_TYPE(w, Py_TYPE(v)) && !((BbxLazyList*)w)->materialized) {
+        BbxLazyList* b = (BbxLazyList*)w;
         int na = a->length, nb = b->length;
-        if (op == Py_EQ || op == Py_NE) {
-            if (na != nb) return PyBool_FromLong(op == Py_NE);
-            for (int i = 0; i < na; i++) {
-                if (!(a->data[i] == b->data[i])) return PyBool_FromLong(op == Py_NE);
+        if (a->kind == BBX_LAZY_INT) {
+            const int* da = (const int*)a->data;
+            const int* db = (const int*)b->data;
+            if (op == Py_EQ || op == Py_NE) {
+                if (na != nb) return PyBool_FromLong(op == Py_NE);
+                int same = (da == db || memcmp(da, db, (size_t)na * sizeof(int)) == 0);
+                return PyBool_FromLong(same ? (op == Py_EQ) : (op == Py_NE));
             }
-            return PyBool_FromLong(op == Py_EQ);
-        }
-        int nmin = (na < nb) ? na : nb;
-        for (int i = 0; i < nmin; i++) {
-            double da = (double)a->data[i];
-            double db = (double)b->data[i];
-            if (!(da == db)) {
-                int res = 0;
-                switch (op) {
-                    case Py_LT: res = (da < db); break;
-                    case Py_LE: res = (da <= db); break;
-                    case Py_GT: res = (da > db); break;
-                    case Py_GE: res = (da >= db); break;
-                    default: break;
+            int nmin = (na < nb) ? na : nb;
+            for (int i = 0; i < nmin; i++) {
+                if (da[i] != db[i]) {
+                    int res = (op == Py_LT) ? (da[i] < db[i]) : (op == Py_LE) ? (da[i] <= db[i]) : (op == Py_GT) ? (da[i] > db[i]) : (da[i] >= db[i]);
+                    return PyBool_FromLong(res);
                 }
-                return PyBool_FromLong(res);
             }
+            int res = (op == Py_LT) ? (na < nb) : (op == Py_LE) ? (na <= nb) : (op == Py_GT) ? (na > nb) : (na >= nb);
+            return PyBool_FromLong(res);
+        } else if (a->kind == BBX_LAZY_FLOAT) {
+            const float* da = (const float*)a->data;
+            const float* db = (const float*)b->data;
+            if ((op == Py_EQ || op == Py_NE) && na != nb) return PyBool_FromLong(op == Py_NE);
+            int nmin = (na < nb) ? na : nb;
+            for (int i = 0; i < nmin; i++) {
+                if (da[i] != db[i]) {
+                    if (op == Py_EQ) Py_RETURN_FALSE;
+                    if (op == Py_NE) Py_RETURN_TRUE;
+                    if (isnan(da[i]) || isnan(db[i])) Py_RETURN_FALSE;
+                    int res = (op == Py_LT) ? (da[i] < db[i]) : (op == Py_LE) ? (da[i] <= db[i]) : (op == Py_GT) ? (da[i] > db[i]) : (da[i] >= db[i]);
+                    return PyBool_FromLong(res);
+                }
+            }
+            int res = (op == Py_EQ) ? (na == nb) : (op == Py_NE) ? (na != nb) : (op == Py_LT) ? (na < nb) : (op == Py_LE) ? (na <= nb) : (op == Py_GT) ? (na > nb) : (na >= nb);
+            return PyBool_FromLong(res);
         }
-        int res = 0;
-        switch (op) {
-            case Py_LT: res = (na < nb); break;
-            case Py_LE: res = (na <= nb); break;
-            case Py_GT: res = (na > nb); break;
-            case Py_GE: res = (na >= nb); break;
-            default: break;
-        }
-        return PyBool_FromLong(res);
     }
-    // General case against plain list or materialized subclass
-    Py_ssize_t na = bbx_float_list_len(a);
+
+    Py_ssize_t na = bbx_ll_len(a);
     Py_ssize_t nb = PySequence_Size(w);
     if (nb < 0) return NULL;
-    if ((op == Py_EQ || op == Py_NE) && na != nb) {
-        return PyBool_FromLong(op == Py_NE);
-    }
+    if ((op == Py_EQ || op == Py_NE) && na != nb) return PyBool_FromLong(op == Py_NE);
     Py_ssize_t nmin = (na < nb) ? na : nb;
-    if (bbx_init_my_get_keys() < 0) return NULL;
+    if (a->kind == BBX_LAZY_INT && bbx_init_my_get_keys() < 0) return NULL;
     int w_exact = PyList_CheckExact(w);
     for (Py_ssize_t i = 0; i < nmin; i++) {
         PyObject* bi = w_exact ? PyList_GET_ITEM(w, i) : PySequence_GetItem(w, i);
         if (!bi) return NULL;
-        if (!a->materialized && PyFloat_CheckExact(bi)) {
-            double da = (double)a->data[i];
-            double db = PyFloat_AS_DOUBLE(bi);
+        if (!a->materialized && a->kind == BBX_LAZY_INT && PyLong_CheckExact(bi)) {
+            int ov = 0;
+            long vb = PyLong_AsLongAndOverflow(bi, &ov);
             if (!w_exact) Py_DECREF(bi);
-            if (da == db) continue;
+            int va = ((const int*)a->data)[i];
+            if (ov == 0 && (long)va == vb) continue;
             if (op == Py_EQ) Py_RETURN_FALSE;
             if (op == Py_NE) Py_RETURN_TRUE;
-            int res = 0;
-            switch (op) {
-                case Py_LT: res = (da < db); break;
-                case Py_LE: res = (da <= db); break;
-                case Py_GT: res = (da > db); break;
-                case Py_GE: res = (da >= db); break;
-                default: break;
-            }
+            int lt = (ov > 0) || (ov == 0 && (long)va < vb);
+            return PyBool_FromLong((op == Py_LT || op == Py_LE) ? lt : !lt);
+        }
+        if (!a->materialized && a->kind == BBX_LAZY_FLOAT && (PyFloat_CheckExact(bi) || PyLong_CheckExact(bi))) {
+            double vb = PyFloat_CheckExact(bi) ? PyFloat_AS_DOUBLE(bi) : PyLong_AsDouble(bi);
+            if (!w_exact) Py_DECREF(bi);
+            if (vb == -1.0 && PyErr_Occurred()) return NULL;
+            double va = (double)((const float*)a->data)[i];
+            if (va == vb) continue;
+            if (op == Py_EQ) Py_RETURN_FALSE;
+            if (op == Py_NE) Py_RETURN_TRUE;
+            if (isnan(va) || isnan(vb)) Py_RETURN_FALSE;
+            int res = (op == Py_LT) ? (va < vb) : (op == Py_LE) ? (va <= vb) : (op == Py_GT) ? (va > vb) : (va >= vb);
             return PyBool_FromLong(res);
         }
-        PyObject* ai = a->materialized ? Py_NewRef(PyList_GET_ITEM(a, i)) : bbx_float_obj(a->data[i]);
+        PyObject* ai = a->materialized ? Py_NewRef(PyList_GET_ITEM(a, i)) : bbx_ll_raw_item(a, i);
         if (!ai) { if (!w_exact) Py_DECREF(bi); return NULL; }
         int eq = PyObject_RichCompareBool(ai, bi, Py_EQ);
         if (eq < 0) { Py_DECREF(ai); if (!w_exact) Py_DECREF(bi); return NULL; }
@@ -899,185 +952,154 @@ static PyObject* bbx_float_list_richcompare(PyObject* v, PyObject* w, int op) {
         Py_DECREF(ai);
         if (!w_exact) Py_DECREF(bi);
     }
-    int res = 0;
-    switch (op) {
-        case Py_EQ: res = (na == nb); break;
-        case Py_NE: res = (na != nb); break;
-        case Py_LT: res = (na < nb); break;
-        case Py_LE: res = (na <= nb); break;
-        case Py_GT: res = (na > nb); break;
-        case Py_GE: res = (na >= nb); break;
-        default: break;
-    }
+    int res = (op == Py_EQ) ? (na == nb) : (op == Py_NE) ? (na != nb) : (op == Py_LT) ? (na < nb) : (op == Py_LE) ? (na <= nb) : (op == Py_GT) ? (na > nb) : (na >= nb);
     return PyBool_FromLong(res);
 }
 
-static PyObject* bbx_float_list_iter_new(BbxFloatList* seq, int reversed) {
-    BbxFloatListIter* it = PyObject_GC_New(BbxFloatListIter, &BbxFloatListIterType);
+static PyObject* bbx_ll_iter_new(BbxLazyList* seq, int reversed) {
+    BbxLazyListIter* it = PyObject_GC_New(BbxLazyListIter, &BbxLazyListIterType);
     if (!it) return NULL;
     Py_INCREF(seq);
     it->seq = seq;
     it->reversed = reversed;
-    it->index = reversed ? (bbx_float_list_len(seq) - 1) : 0;
+    it->index = reversed ? (bbx_ll_len(seq) - 1) : 0;
     PyObject_GC_Track(it);
     return (PyObject*)it;
 }
 
-static PyObject* bbx_float_list_iter(BbxFloatList* self) {
+static PyObject* bbx_ll_iter(BbxLazyList* self) {
     if (self->materialized) return PyList_Type.tp_iter((PyObject*)self);
-    return bbx_float_list_iter_new(self, 0);
+    return bbx_ll_iter_new(self, 0);
 }
 
-static void bbx_float_list_iter_dealloc(BbxFloatListIter* it) {
+static void bbx_ll_iter_dealloc(BbxLazyListIter* it) {
     PyObject_GC_UnTrack(it);
     Py_XDECREF(it->seq);
     PyObject_GC_Del(it);
 }
 
-static int bbx_float_list_iter_traverse(BbxFloatListIter* it, visitproc visit, void* arg) {
+static int bbx_ll_iter_traverse(BbxLazyListIter* it, visitproc visit, void* arg) {
     Py_VISIT(it->seq);
     return 0;
 }
 
-static int bbx_float_list_iter_clear(BbxFloatListIter* it) {
+static int bbx_ll_iter_clear(BbxLazyListIter* it) {
     Py_CLEAR(it->seq);
     return 0;
 }
 
-static PyObject* bbx_float_list_iter_next(BbxFloatListIter* it) {
-    BbxFloatList* seq = it->seq;
+static PyObject* bbx_ll_iter_next(BbxLazyListIter* it) {
+    BbxLazyList* seq = it->seq;
     if (!seq) return NULL;
-    Py_ssize_t len = bbx_float_list_len(seq);
+    Py_ssize_t len = bbx_ll_len(seq);
+    Py_ssize_t idx;
     if (it->reversed) {
-        if (it->index < 0 || it->index >= len) {
-            Py_CLEAR(it->seq);
-            return NULL;
-        }
-        Py_ssize_t idx = it->index--;
-        if (seq->materialized) {
-            PyObject* item = PyList_GET_ITEM(seq, idx);
-            Py_INCREF(item);
-            return item;
-        }
-        if (bbx_init_my_get_keys() < 0) return NULL;
-        return bbx_float_obj(seq->data[idx]);
+        if (it->index < 0 || it->index >= len) { Py_CLEAR(it->seq); return NULL; }
+        idx = it->index--;
+    } else {
+        if (it->index >= len) { Py_CLEAR(it->seq); return NULL; }
+        idx = it->index++;
     }
-    if (it->index >= len) {
-        Py_CLEAR(it->seq);
-        return NULL;
-    }
-    Py_ssize_t idx = it->index++;
     if (seq->materialized) {
         PyObject* item = PyList_GET_ITEM(seq, idx);
         Py_INCREF(item);
         return item;
     }
-    if (bbx_init_my_get_keys() < 0) return NULL;
-    return bbx_float_obj(seq->data[idx]);
+    return bbx_ll_raw_item(seq, idx);
 }
 
-static PyObject* bbx_float_list_iter_len_hint(BbxFloatListIter* it, PyObject* Py_UNUSED(ignored)) {
+static PyObject* bbx_ll_iter_len_hint(BbxLazyListIter* it, PyObject* Py_UNUSED(ignored)) {
     if (!it->seq) return PyLong_FromLong(0);
-    Py_ssize_t len = bbx_float_list_len(it->seq);
+    Py_ssize_t len = bbx_ll_len(it->seq);
     Py_ssize_t rem = it->reversed ? (it->index + 1) : (len - it->index);
     if (rem < 0) rem = 0;
     if (rem > len) rem = len;
     return PyLong_FromSsize_t(rem);
 }
 
-static PyMethodDef bbx_float_list_iter_methods[] = {
-    {"__length_hint__", (PyCFunction)bbx_float_list_iter_len_hint, METH_NOARGS, NULL},
+static PyMethodDef bbx_ll_iter_methods[] = {
+    {"__length_hint__", (PyCFunction)bbx_ll_iter_len_hint, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL}
 };
 
-static PyTypeObject BbxFloatListIterType = {
+static PyTypeObject BbxLazyListIterType = {
     PyVarObject_HEAD_INIT(NULL, 0)
-    .tp_name = "pufferlib.ocean.drive.binding._BbxFloatListIter",
-    .tp_basicsize = sizeof(BbxFloatListIter),
-    .tp_dealloc = (destructor)bbx_float_list_iter_dealloc,
+    .tp_name = "pufferlib.ocean.drive.binding._BbxLazyListIter",
+    .tp_basicsize = sizeof(BbxLazyListIter),
+    .tp_dealloc = (destructor)bbx_ll_iter_dealloc,
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_traverse = (traverseproc)bbx_float_list_iter_traverse,
-    .tp_clear = (inquiry)bbx_float_list_iter_clear,
+    .tp_traverse = (traverseproc)bbx_ll_iter_traverse,
+    .tp_clear = (inquiry)bbx_ll_iter_clear,
     .tp_iter = PyObject_SelfIter,
-    .tp_iternext = (iternextfunc)bbx_float_list_iter_next,
-    .tp_methods = bbx_float_list_iter_methods,
+    .tp_iternext = (iternextfunc)bbx_ll_iter_next,
+    .tp_methods = bbx_ll_iter_methods,
 };
 
-static PyObject* bbx_fl_append(BbxFloatList* self, PyObject* arg) {
-    if (bbx_float_list_materialize(self) < 0) return NULL;
-    if (PyList_Append((PyObject*)self, arg) < 0) return NULL;
+static PyObject* bbx_ll_append(BbxLazyList* self, PyObject* arg) {
+    if (bbx_ll_materialize(self) < 0 || PyList_Append((PyObject*)self, arg) < 0) return NULL;
     Py_RETURN_NONE;
 }
-static PyObject* bbx_fl_insert(BbxFloatList* self, PyObject* args) {
-    Py_ssize_t idx;
-    PyObject* obj;
+static PyObject* bbx_ll_insert(BbxLazyList* self, PyObject* args) {
+    Py_ssize_t idx; PyObject* obj;
     if (!PyArg_ParseTuple(args, "nO:insert", &idx, &obj)) return NULL;
-    if (bbx_float_list_materialize(self) < 0) return NULL;
-    if (PyList_Insert((PyObject*)self, idx, obj) < 0) return NULL;
+    if (bbx_ll_materialize(self) < 0 || PyList_Insert((PyObject*)self, idx, obj) < 0) return NULL;
     Py_RETURN_NONE;
 }
-static PyObject* bbx_fl_extend(BbxFloatList* self, PyObject* args) {
-    if (bbx_float_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.extend, (PyObject*)self, args, NULL);
+static PyObject* bbx_ll_call_std(BbxLazyList* self, PyObject** fn_slot, PyObject* args, PyObject* kwargs) {
+    if (bbx_ll_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
+    return bbx_call_list_method(*fn_slot, (PyObject*)self, args, kwargs);
 }
-static PyObject* bbx_fl_pop(BbxFloatList* self, PyObject* args) {
-    if (bbx_float_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.pop, (PyObject*)self, args, NULL);
-}
-static PyObject* bbx_fl_remove(BbxFloatList* self, PyObject* args) {
-    if (bbx_float_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.remove, (PyObject*)self, args, NULL);
-}
-static PyObject* bbx_fl_clear(BbxFloatList* self, PyObject* Py_UNUSED(ignored)) {
+static PyObject* bbx_ll_extend(BbxLazyList* self, PyObject* args) { return bbx_ll_call_std(self, &g_list_methods.extend, args, NULL); }
+static PyObject* bbx_ll_pop(BbxLazyList* self, PyObject* args) { return bbx_ll_call_std(self, &g_list_methods.pop, args, NULL); }
+static PyObject* bbx_ll_remove(BbxLazyList* self, PyObject* args) { return bbx_ll_call_std(self, &g_list_methods.remove, args, NULL); }
+static PyObject* bbx_ll_sort(BbxLazyList* self, PyObject* args, PyObject* kwargs) { return bbx_ll_call_std(self, &g_list_methods.sort, args, kwargs); }
+static PyObject* bbx_ll_clear_method(BbxLazyList* self, PyObject* Py_UNUSED(ignored)) {
     if (!self->materialized) {
-        bbx_float_list_release_backing(self);
+        bbx_ll_release_backing(self);
         self->materialized = 1;
         Py_RETURN_NONE;
     }
     if (PyList_SetSlice((PyObject*)self, 0, PyList_GET_SIZE(self), NULL) < 0) return NULL;
     Py_RETURN_NONE;
 }
-static PyObject* bbx_fl_sort(BbxFloatList* self, PyObject* args, PyObject* kwargs) {
-    if (bbx_float_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.sort, (PyObject*)self, args, kwargs);
-}
-static PyObject* bbx_fl_reverse(BbxFloatList* self, PyObject* Py_UNUSED(ignored)) {
-    if (bbx_float_list_materialize(self) < 0) return NULL;
-    if (PyList_Reverse((PyObject*)self) < 0) return NULL;
+static PyObject* bbx_ll_reverse(BbxLazyList* self, PyObject* Py_UNUSED(ignored)) {
+    if (bbx_ll_materialize(self) < 0 || PyList_Reverse((PyObject*)self) < 0) return NULL;
     Py_RETURN_NONE;
 }
-static PyObject* bbx_fl_copy(BbxFloatList* self, PyObject* Py_UNUSED(ignored)) {
-    return bbx_float_list_to_plain_list(self);
-}
-static PyObject* bbx_fl_index(BbxFloatList* self, PyObject* args) {
+static PyObject* bbx_ll_copy(BbxLazyList* self, PyObject* Py_UNUSED(ignored)) { return bbx_ll_to_plain_list(self); }
+
+static PyObject* bbx_ll_index(BbxLazyList* self, PyObject* args) {
     if (self->materialized) {
         if (bbx_init_list_methods() < 0) return NULL;
         return bbx_call_list_method(g_list_methods.index, (PyObject*)self, args, NULL);
     }
-    PyObject* val = NULL;
-    Py_ssize_t start = 0, stop = 0;
+    PyObject* val = NULL; Py_ssize_t start = 0, stop = 0;
     if (bbx_adjust_index_bounds(self->length, args, &val, &start, &stop) < 0) return NULL;
-    if (PyFloat_CheckExact(val)) {
-        double target = PyFloat_AS_DOUBLE(val);
-        for (Py_ssize_t i = start; i < stop; i++) {
-            if ((double)self->data[i] == target) return PyLong_FromSsize_t(i);
+    if (self->kind == BBX_LAZY_INT && PyLong_CheckExact(val)) {
+        int ov = 0; long target = PyLong_AsLongAndOverflow(val, &ov);
+        if (ov == 0 && target >= INT_MIN && target <= INT_MAX) {
+            const int* d = (const int*)self->data;
+            for (Py_ssize_t i = start; i < stop; i++) {
+                if (d[i] == (int)target) return PyLong_FromSsize_t(i);
+            }
         }
         PyErr_Format(PyExc_ValueError, "%R is not in list", val);
         return NULL;
     }
-    if (bbx_init_my_get_keys() < 0) return NULL;
+    if (self->kind == BBX_LAZY_INT && bbx_init_my_get_keys() < 0) return NULL;
     for (Py_ssize_t i = start; i < stop; i++) {
-        PyObject* fv = bbx_float_obj(self->data[i]);
-        if (!fv) return NULL;
-        int eq = PyObject_RichCompareBool(fv, val, Py_EQ);
-        Py_DECREF(fv);
+        PyObject* item = bbx_ll_raw_item(self, i);
+        if (!item) return NULL;
+        int eq = PyObject_RichCompareBool(item, val, Py_EQ);
+        Py_DECREF(item);
         if (eq < 0) return NULL;
         if (eq) return PyLong_FromSsize_t(i);
     }
     PyErr_Format(PyExc_ValueError, "%R is not in list", val);
     return NULL;
 }
-static PyObject* bbx_fl_count(BbxFloatList* self, PyObject* val) {
+
+static PyObject* bbx_ll_count(BbxLazyList* self, PyObject* val) {
     if (self->materialized) {
         if (bbx_init_list_methods() < 0) return NULL;
         PyObject* t = PyTuple_Pack(1, val);
@@ -1087,49 +1109,74 @@ static PyObject* bbx_fl_count(BbxFloatList* self, PyObject* val) {
         return r;
     }
     Py_ssize_t cnt = 0;
-    if (PyFloat_CheckExact(val)) {
-        double target = PyFloat_AS_DOUBLE(val);
-        for (int i = 0; i < self->length; i++) {
-            if ((double)self->data[i] == target) cnt++;
+    if (self->kind == BBX_LAZY_INT && PyLong_CheckExact(val)) {
+        int ov = 0; long target = PyLong_AsLongAndOverflow(val, &ov);
+        if (ov == 0 && target >= INT_MIN && target <= INT_MAX) {
+            const int* d = (const int*)self->data;
+            for (int i = 0; i < self->length; i++) if (d[i] == (int)target) cnt++;
         }
         return PyLong_FromSsize_t(cnt);
     }
-    if (bbx_init_my_get_keys() < 0) return NULL;
+    if (self->kind == BBX_LAZY_INT && bbx_init_my_get_keys() < 0) return NULL;
     for (int i = 0; i < self->length; i++) {
-        PyObject* fv = bbx_float_obj(self->data[i]);
-        if (!fv) return NULL;
-        int eq = PyObject_RichCompareBool(fv, val, Py_EQ);
-        Py_DECREF(fv);
+        PyObject* item = bbx_ll_raw_item(self, i);
+        if (!item) return NULL;
+        int eq = PyObject_RichCompareBool(item, val, Py_EQ);
+        Py_DECREF(item);
         if (eq < 0) return NULL;
         if (eq) cnt++;
     }
     return PyLong_FromSsize_t(cnt);
 }
-static PyObject* bbx_fl_reversed(BbxFloatList* self, PyObject* Py_UNUSED(ignored)) {
+
+static PyObject* bbx_ll_reversed(BbxLazyList* self, PyObject* Py_UNUSED(ignored)) {
     if (self->materialized) {
         if (bbx_init_list_methods() < 0) return NULL;
         return bbx_call_list_method(g_list_methods.reversed, (PyObject*)self, NULL, NULL);
     }
-    return bbx_float_list_iter_new(self, 1);
+    return bbx_ll_iter_new(self, 1);
 }
-static PyObject* bbx_fl_reduce(BbxFloatList* self, PyObject* args) {
+
+static PyObject* bbx_ll_reduce(BbxLazyList* self, PyObject* args) {
     (void)args;
-    PyObject* plain = bbx_float_list_to_plain_list(self);
+    PyObject* plain = bbx_ll_to_plain_list(self);
     if (!plain) return NULL;
-    PyObject* tup = Py_BuildValue("(O(N))", (PyObject*)&PyList_Type, plain);
-    return tup;
+    return Py_BuildValue("(O(N))", (PyObject*)&PyList_Type, plain);
 }
-static PyObject* bbx_fl_deepcopy(BbxFloatList* self, PyObject* memo) {
-    (void)memo;
-    return bbx_float_list_to_plain_list(self);
+
+static PyObject* bbx_ll_deepcopy(BbxLazyList* self, PyObject* memo) {
+    if (self->kind != BBX_LAZY_ENTITY) {
+        (void)memo;
+        return bbx_ll_to_plain_list(self);
+    }
+    PyObject* copy_mod = PyImport_ImportModule("copy");
+    if (!copy_mod) return NULL;
+    PyObject* dc_fn = PyObject_GetAttrString(copy_mod, "deepcopy");
+    Py_DECREF(copy_mod);
+    if (!dc_fn) return NULL;
+    Py_ssize_t n = bbx_ll_len(self);
+    PyObject* out = PyList_New(n);
+    if (!out) { Py_DECREF(dc_fn); return NULL; }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject* ent = self->materialized ? Py_NewRef(PyList_GET_ITEM(self, i)) : bbx_ll_raw_item(self, i);
+        if (!ent) { Py_DECREF(dc_fn); Py_DECREF(out); return NULL; }
+        PyObject* args_dc = PyTuple_Pack(2, ent, memo);
+        Py_DECREF(ent);
+        if (!args_dc) { Py_DECREF(dc_fn); Py_DECREF(out); return NULL; }
+        PyObject* cloned = PyObject_CallObject(dc_fn, args_dc);
+        Py_DECREF(args_dc);
+        if (!cloned) { Py_DECREF(dc_fn); Py_DECREF(out); return NULL; }
+        PyList_SET_ITEM(out, i, cloned);
+    }
+    Py_DECREF(dc_fn);
+    return out;
 }
-static PyObject* bbx_fl_array(BbxFloatList* self, PyObject* args, PyObject* kwargs) {
+
+static PyObject* bbx_ll_array(BbxLazyList* self, PyObject* args, PyObject* kwargs) {
     static char* kwlist[] = {"dtype", "copy", NULL};
     PyObject* dtype_obj = Py_None;
     PyObject* copy_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|OO:__array__", kwlist, &dtype_obj, &copy_obj)) {
-        return NULL;
-    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|OO:__array__", kwlist, &dtype_obj, &copy_obj)) return NULL;
     if (copy_obj != Py_None) {
         int copy_flag = PyObject_IsTrue(copy_obj);
         if (copy_flag < 0) return NULL;
@@ -1139,36 +1186,50 @@ static PyObject* bbx_fl_array(BbxFloatList* self, PyObject* args, PyObject* kwar
         }
     }
     PyArray_Descr* descr = NULL;
-    if (dtype_obj != Py_None) {
-        if (!PyArray_DescrConverter(dtype_obj, &descr)) return NULL;
-    }
+    if (dtype_obj != Py_None && !PyArray_DescrConverter(dtype_obj, &descr)) return NULL;
     if (self->materialized) {
-        PyObject* plain = bbx_float_list_to_plain_list(self);
+        PyObject* plain = bbx_ll_to_plain_list(self);
         if (!plain) { Py_XDECREF(descr); return NULL; }
         PyObject* res = PyArray_FromAny(plain, descr, 0, 0, NPY_ARRAY_ENSURECOPY, NULL);
         Py_DECREF(plain);
         return res;
     }
     npy_intp dim = (npy_intp)self->length;
-    if (descr && descr->type_num == NPY_FLOAT && PyArray_ISNBO(descr->byteorder)) {
-        Py_DECREF(descr);
-        PyObject* arr = PyArray_SimpleNew(1, &dim, NPY_FLOAT);
-        if (!arr) return NULL;
-        if (self->length > 0) {
-            memcpy(PyArray_DATA((PyArrayObject*)arr), self->data, (size_t)self->length * sizeof(float));
+    if (self->kind == BBX_LAZY_FLOAT) {
+        const float* src = (const float*)self->data;
+        if (descr && descr->type_num == NPY_FLOAT32 && PyArray_ISNBO(descr->byteorder)) {
+            Py_DECREF(descr);
+            PyObject* arr = PyArray_SimpleNew(1, &dim, NPY_FLOAT32);
+            if (!arr) return NULL;
+            if (self->length > 0) memcpy(PyArray_DATA((PyArrayObject*)arr), src, (size_t)self->length * sizeof(float));
+            return arr;
+        }
+        PyObject* arr = PyArray_SimpleNew(1, &dim, NPY_FLOAT64);
+        if (!arr) { Py_XDECREF(descr); return NULL; }
+        double* dst = (double*)PyArray_DATA((PyArrayObject*)arr);
+        for (int i = 0; i < self->length; i++) dst[i] = (double)src[i];
+        if (descr) {
+            if (descr->type_num == NPY_FLOAT64 && PyArray_ISNBO(descr->byteorder)) { Py_DECREF(descr); return arr; }
+            PyObject* cast = PyArray_FromArray((PyArrayObject*)arr, descr, NPY_ARRAY_FORCECAST);
+            Py_DECREF(arr);
+            return cast;
         }
         return arr;
     }
-    PyObject* arr = PyArray_SimpleNew(1, &dim, NPY_DOUBLE);
+    const int* src = (const int*)self->data;
+    if (descr && descr->type_num == NPY_INT32 && PyArray_ISNBO(descr->byteorder) && sizeof(int) == 4) {
+        Py_DECREF(descr);
+        PyObject* arr = PyArray_SimpleNew(1, &dim, NPY_INT32);
+        if (!arr) return NULL;
+        if (self->length > 0) memcpy(PyArray_DATA((PyArrayObject*)arr), src, (size_t)self->length * sizeof(int));
+        return arr;
+    }
+    PyObject* arr = PyArray_SimpleNew(1, &dim, NPY_INT64);
     if (!arr) { Py_XDECREF(descr); return NULL; }
-    double* dst = (double*)PyArray_DATA((PyArrayObject*)arr);
-    const float* src = self->data;
-    for (int i = 0; i < self->length; i++) dst[i] = (double)src[i];
+    int64_t* dst = (int64_t*)PyArray_DATA((PyArrayObject*)arr);
+    for (int i = 0; i < self->length; i++) dst[i] = (int64_t)src[i];
     if (descr) {
-        if (descr->type_num == NPY_DOUBLE && PyArray_ISNBO(descr->byteorder)) {
-            Py_DECREF(descr);
-            return arr;
-        }
+        if (descr->type_num == NPY_INT64 && PyArray_ISNBO(descr->byteorder)) { Py_DECREF(descr); return arr; }
         PyObject* cast = PyArray_FromArray((PyArrayObject*)arr, descr, NPY_ARRAY_FORCECAST);
         Py_DECREF(arr);
         return cast;
@@ -1176,65 +1237,104 @@ static PyObject* bbx_fl_array(BbxFloatList* self, PyObject* args, PyObject* kwar
     return arr;
 }
 
-static PySequenceMethods bbx_float_list_as_seq = {
-    .sq_length = (lenfunc)bbx_float_list_len,
-    .sq_concat = (binaryfunc)bbx_float_list_concat,
-    .sq_repeat = (ssizeargfunc)bbx_float_list_repeat,
-    .sq_item = (ssizeargfunc)bbx_float_list_item,
-    .sq_ass_item = (ssizeobjargproc)bbx_float_list_ass_item,
-    .sq_contains = (objobjproc)bbx_float_list_contains,
-    .sq_inplace_concat = (binaryfunc)bbx_float_list_inplace_concat,
-    .sq_inplace_repeat = (ssizeargfunc)bbx_float_list_inplace_repeat,
+static PySequenceMethods bbx_ll_as_seq = {
+    .sq_length = (lenfunc)bbx_ll_len,
+    .sq_concat = (binaryfunc)bbx_ll_concat,
+    .sq_repeat = (ssizeargfunc)bbx_ll_repeat,
+    .sq_item = (ssizeargfunc)bbx_ll_item,
+    .sq_ass_item = (ssizeobjargproc)bbx_ll_ass_item,
+    .sq_contains = (objobjproc)bbx_ll_contains,
+    .sq_inplace_concat = (binaryfunc)bbx_ll_inplace_concat,
+    .sq_inplace_repeat = (ssizeargfunc)bbx_ll_inplace_repeat,
 };
 
-static PyMappingMethods bbx_float_list_as_map = {
-    .mp_length = (lenfunc)bbx_float_list_len,
-    .mp_subscript = (binaryfunc)bbx_float_list_subscript,
-    .mp_ass_subscript = (objobjargproc)bbx_float_list_ass_subscript,
+static PyMappingMethods bbx_ll_as_map = {
+    .mp_length = (lenfunc)bbx_ll_len,
+    .mp_subscript = (binaryfunc)bbx_ll_subscript,
+    .mp_ass_subscript = (objobjargproc)bbx_ll_ass_subscript,
 };
 
-static PyMethodDef bbx_float_list_methods[] = {
-    {"append", (PyCFunction)bbx_fl_append, METH_O, NULL},
-    {"insert", (PyCFunction)bbx_fl_insert, METH_VARARGS, NULL},
-    {"extend", (PyCFunction)bbx_fl_extend, METH_VARARGS, NULL},
-    {"pop", (PyCFunction)bbx_fl_pop, METH_VARARGS, NULL},
-    {"remove", (PyCFunction)bbx_fl_remove, METH_VARARGS, NULL},
-    {"clear", (PyCFunction)bbx_fl_clear, METH_NOARGS, NULL},
-    {"sort", (PyCFunction)(void (*)(void))bbx_fl_sort, METH_VARARGS | METH_KEYWORDS, NULL},
-    {"reverse", (PyCFunction)bbx_fl_reverse, METH_NOARGS, NULL},
-    {"copy", (PyCFunction)bbx_fl_copy, METH_NOARGS, NULL},
-    {"index", (PyCFunction)bbx_fl_index, METH_VARARGS, NULL},
-    {"count", (PyCFunction)bbx_fl_count, METH_O, NULL},
-    {"__reversed__", (PyCFunction)bbx_fl_reversed, METH_NOARGS, NULL},
-    {"__reduce__", (PyCFunction)bbx_fl_reduce, METH_VARARGS, NULL},
-    {"__reduce_ex__", (PyCFunction)bbx_fl_reduce, METH_VARARGS, NULL},
-    {"__deepcopy__", (PyCFunction)bbx_fl_deepcopy, METH_O, NULL},
-    {"__array__", (PyCFunction)(void (*)(void))bbx_fl_array, METH_VARARGS | METH_KEYWORDS, NULL},
+static PyMethodDef bbx_ll_scalar_methods[] = {
+    {"append", (PyCFunction)bbx_ll_append, METH_O, NULL},
+    {"insert", (PyCFunction)bbx_ll_insert, METH_VARARGS, NULL},
+    {"extend", (PyCFunction)bbx_ll_extend, METH_VARARGS, NULL},
+    {"pop", (PyCFunction)bbx_ll_pop, METH_VARARGS, NULL},
+    {"remove", (PyCFunction)bbx_ll_remove, METH_VARARGS, NULL},
+    {"clear", (PyCFunction)bbx_ll_clear_method, METH_NOARGS, NULL},
+    {"sort", (PyCFunction)(void (*)(void))bbx_ll_sort, METH_VARARGS | METH_KEYWORDS, NULL},
+    {"reverse", (PyCFunction)bbx_ll_reverse, METH_NOARGS, NULL},
+    {"copy", (PyCFunction)bbx_ll_copy, METH_NOARGS, NULL},
+    {"index", (PyCFunction)bbx_ll_index, METH_VARARGS, NULL},
+    {"count", (PyCFunction)bbx_ll_count, METH_O, NULL},
+    {"__reversed__", (PyCFunction)bbx_ll_reversed, METH_NOARGS, NULL},
+    {"__reduce__", (PyCFunction)bbx_ll_reduce, METH_VARARGS, NULL},
+    {"__reduce_ex__", (PyCFunction)bbx_ll_reduce, METH_VARARGS, NULL},
+    {"__deepcopy__", (PyCFunction)bbx_ll_deepcopy, METH_O, NULL},
+    {"__array__", (PyCFunction)(void (*)(void))bbx_ll_array, METH_VARARGS | METH_KEYWORDS, NULL},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyMethodDef bbx_ll_entity_methods[] = {
+    {"append", (PyCFunction)bbx_ll_append, METH_O, NULL},
+    {"insert", (PyCFunction)bbx_ll_insert, METH_VARARGS, NULL},
+    {"extend", (PyCFunction)bbx_ll_extend, METH_VARARGS, NULL},
+    {"pop", (PyCFunction)bbx_ll_pop, METH_VARARGS, NULL},
+    {"remove", (PyCFunction)bbx_ll_remove, METH_VARARGS, NULL},
+    {"clear", (PyCFunction)bbx_ll_clear_method, METH_NOARGS, NULL},
+    {"sort", (PyCFunction)(void (*)(void))bbx_ll_sort, METH_VARARGS | METH_KEYWORDS, NULL},
+    {"reverse", (PyCFunction)bbx_ll_reverse, METH_NOARGS, NULL},
+    {"copy", (PyCFunction)bbx_ll_copy, METH_NOARGS, NULL},
+    {"index", (PyCFunction)bbx_ll_index, METH_VARARGS, NULL},
+    {"count", (PyCFunction)bbx_ll_count, METH_O, NULL},
+    {"__reversed__", (PyCFunction)bbx_ll_reversed, METH_NOARGS, NULL},
+    {"__reduce__", (PyCFunction)bbx_ll_reduce, METH_VARARGS, NULL},
+    {"__reduce_ex__", (PyCFunction)bbx_ll_reduce, METH_VARARGS, NULL},
+    {"__deepcopy__", (PyCFunction)bbx_ll_deepcopy, METH_O, NULL},
     {NULL, NULL, 0, NULL}
 };
 
 static PyTypeObject BbxFloatListType = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "pufferlib.ocean.drive.binding._BbxFloatList",
-    .tp_basicsize = sizeof(BbxFloatList),
-    .tp_dealloc = (destructor)bbx_float_list_dealloc,
-    .tp_repr = (reprfunc)bbx_float_list_repr,
+    .tp_basicsize = sizeof(BbxLazyList),
+    .tp_dealloc = (destructor)bbx_ll_dealloc,
+    .tp_repr = (reprfunc)bbx_ll_repr,
     .tp_as_number = &bbx_lazy_list_as_number,
-    .tp_as_sequence = &bbx_float_list_as_seq,
-    .tp_as_mapping = &bbx_float_list_as_map,
+    .tp_as_sequence = &bbx_ll_as_seq,
+    .tp_as_mapping = &bbx_ll_as_map,
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_traverse = (traverseproc)bbx_float_list_traverse,
-    .tp_clear = (inquiry)bbx_float_list_clear,
-    .tp_richcompare = bbx_float_list_richcompare,
-    .tp_iter = (getiterfunc)bbx_float_list_iter,
-    .tp_methods = bbx_float_list_methods,
+    .tp_traverse = (traverseproc)bbx_ll_traverse,
+    .tp_clear = (inquiry)bbx_ll_tp_clear,
+    .tp_richcompare = bbx_ll_richcompare,
+    .tp_iter = (getiterfunc)bbx_ll_iter,
+    .tp_methods = bbx_ll_scalar_methods,
+    .tp_base = &PyList_Type,
+};
+
+static PyTypeObject BbxIntListType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "pufferlib.ocean.drive.binding._BbxIntList",
+    .tp_basicsize = sizeof(BbxLazyList),
+    .tp_dealloc = (destructor)bbx_ll_dealloc,
+    .tp_repr = (reprfunc)bbx_ll_repr,
+    .tp_as_number = &bbx_lazy_list_as_number,
+    .tp_as_sequence = &bbx_ll_as_seq,
+    .tp_as_mapping = &bbx_ll_as_map,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = (traverseproc)bbx_ll_traverse,
+    .tp_clear = (inquiry)bbx_ll_tp_clear,
+    .tp_richcompare = bbx_ll_richcompare,
+    .tp_iter = (getiterfunc)bbx_ll_iter,
+    .tp_methods = bbx_ll_scalar_methods,
     .tp_base = &PyList_Type,
 };
 
 static PyObject* bbx_float_list_new_asset(const float* data, int n, MapAsset* asset) {
     if (!data || n <= 0) Py_RETURN_NONE;
-    BbxFloatList* obj = (BbxFloatList*)BbxFloatListType.tp_alloc(&BbxFloatListType, 0);
+    if (bbx_init_lazy_types() < 0) return NULL;
+    BbxLazyList* obj = (BbxLazyList*)BbxFloatListType.tp_alloc(&BbxFloatListType, 0);
     if (!obj) return NULL;
+    obj->kind = BBX_LAZY_FLOAT;
     obj->materialized = 0;
     obj->length = n;
     obj->data = data;
@@ -1244,8 +1344,10 @@ static PyObject* bbx_float_list_new_asset(const float* data, int n, MapAsset* as
 
 static PyObject* bbx_float_list_new_route(const float* data, int n, RouteData* rd) {
     if (!data || n <= 0) Py_RETURN_NONE;
-    BbxFloatList* obj = (BbxFloatList*)BbxFloatListType.tp_alloc(&BbxFloatListType, 0);
+    if (bbx_init_lazy_types() < 0) return NULL;
+    BbxLazyList* obj = (BbxLazyList*)BbxFloatListType.tp_alloc(&BbxFloatListType, 0);
     if (!obj) return NULL;
+    obj->kind = BBX_LAZY_FLOAT;
     obj->materialized = 0;
     obj->length = n;
     obj->data = data;
@@ -1255,11 +1357,13 @@ static PyObject* bbx_float_list_new_route(const float* data, int n, RouteData* r
 
 static PyObject* bbx_float_list_new_copy(const float* data, int n) {
     if (!data || n <= 0) Py_RETURN_NONE;
+    if (bbx_init_lazy_types() < 0) return NULL;
     float* buf = (float*)malloc((size_t)n * sizeof(float));
     if (!buf) return PyErr_NoMemory();
     memcpy(buf, data, (size_t)n * sizeof(float));
-    BbxFloatList* obj = (BbxFloatList*)BbxFloatListType.tp_alloc(&BbxFloatListType, 0);
+    BbxLazyList* obj = (BbxLazyList*)BbxFloatListType.tp_alloc(&BbxFloatListType, 0);
     if (!obj) { free(buf); return NULL; }
+    obj->kind = BBX_LAZY_FLOAT;
     obj->materialized = 0;
     obj->length = n;
     obj->data = buf;
@@ -1267,658 +1371,12 @@ static PyObject* bbx_float_list_new_copy(const float* data, int n) {
     return (PyObject*)obj;
 }
 
-// --- BbxIntList ---
-typedef struct BbxIntList {
-    PyListObject base;
-    int materialized;
-    int length;
-    const int* data;
-    MapAsset* asset_owner;
-    int* owned_buf;
-} BbxIntList;
-
-typedef struct BbxIntListIter {
-    PyObject_HEAD
-    BbxIntList* seq;
-    Py_ssize_t index;
-    int reversed;
-} BbxIntListIter;
-
-static void bbx_int_list_release_backing(BbxIntList* self) {
-    if (self->asset_owner) {
-        map_asset_release(self->asset_owner);
-        self->asset_owner = NULL;
-    }
-    if (self->owned_buf) {
-        free(self->owned_buf);
-        self->owned_buf = NULL;
-    }
-    self->data = NULL;
-    self->length = 0;
-}
-
-static int bbx_int_list_materialize(BbxIntList* self) {
-    if (self->materialized) return 0;
-    if (bbx_init_my_get_keys() < 0) return -1;
-    int n = self->length;
-    if (n > 0) {
-        PyObject* tmp = PyList_New(n);
-        if (!tmp) return -1;
-        const int* d = self->data;
-        for (int i = 0; i < n; i++) {
-            PyObject* iv = bbx_int_obj(d[i]);
-            if (!iv) { Py_DECREF(tmp); return -1; }
-            PyList_SET_ITEM(tmp, i, iv);
-        }
-        int rc = PyList_SetSlice((PyObject*)self, 0, 0, tmp);
-        Py_DECREF(tmp);
-        if (rc < 0) return -1;
-    }
-    bbx_int_list_release_backing(self);
-    self->materialized = 1;
-    return 0;
-}
-
-static PyObject* bbx_int_list_to_plain_list(BbxIntList* self) {
-    if (self->materialized) {
-        return PyList_GetSlice((PyObject*)self, 0, PyList_GET_SIZE(self));
-    }
-    if (bbx_init_my_get_keys() < 0) return NULL;
-    PyObject* out = PyList_New(self->length);
-    if (!out) return NULL;
-    const int* d = self->data;
-    for (int i = 0; i < self->length; i++) {
-        PyObject* iv = bbx_int_obj(d[i]);
-        if (!iv) { Py_DECREF(out); return NULL; }
-        PyList_SET_ITEM(out, i, iv);
-    }
-    return out;
-}
-
-static void bbx_int_list_dealloc(BbxIntList* self) {
-    bbx_int_list_release_backing(self);
-    PyList_Type.tp_dealloc((PyObject*)self);
-}
-
-static int bbx_int_list_traverse(BbxIntList* self, visitproc visit, void* arg) {
-    return PyList_Type.tp_traverse((PyObject*)self, visit, arg);
-}
-
-static int bbx_int_list_clear(BbxIntList* self) {
-    return PyList_Type.tp_clear((PyObject*)self);
-}
-
-static Py_ssize_t bbx_int_list_len(BbxIntList* self) {
-    return self->materialized ? PyList_GET_SIZE(self) : (Py_ssize_t)self->length;
-}
-
-static PyObject* bbx_int_list_item(BbxIntList* self, Py_ssize_t i) {
-    if (self->materialized) {
-        return PyList_Type.tp_as_sequence->sq_item((PyObject*)self, i);
-    }
-    if (i < 0 || i >= self->length) {
-        PyErr_SetString(PyExc_IndexError, "list index out of range");
-        return NULL;
-    }
-    if (bbx_init_my_get_keys() < 0) return NULL;
-    return bbx_int_obj(self->data[i]);
-}
-
-static PyObject* bbx_int_list_subscript(BbxIntList* self, PyObject* item) {
-    if (self->materialized) {
-        return PyList_Type.tp_as_mapping->mp_subscript((PyObject*)self, item);
-    }
-    if (PyIndex_Check(item)) {
-        Py_ssize_t i = PyNumber_AsSsize_t(item, PyExc_IndexError);
-        if (i == -1 && PyErr_Occurred()) return NULL;
-        if (i < 0) i += self->length;
-        return bbx_int_list_item(self, i);
-    }
-    if (PySlice_Check(item)) {
-        Py_ssize_t start, stop, step;
-        if (PySlice_Unpack(item, &start, &stop, &step) < 0) return NULL;
-        Py_ssize_t slicelen = PySlice_AdjustIndices(self->length, &start, &stop, step);
-        if (bbx_init_my_get_keys() < 0) return NULL;
-        PyObject* out = PyList_New(slicelen);
-        if (!out) return NULL;
-        Py_ssize_t cur = start;
-        for (Py_ssize_t k = 0; k < slicelen; k++, cur += step) {
-            PyObject* iv = bbx_int_obj(self->data[cur]);
-            if (!iv) { Py_DECREF(out); return NULL; }
-            PyList_SET_ITEM(out, k, iv);
-        }
-        return out;
-    }
-    PyErr_Format(PyExc_TypeError, "list indices must be integers or slices, not %.200s", Py_TYPE(item)->tp_name);
-    return NULL;
-}
-
-static int bbx_int_list_ass_item(BbxIntList* self, Py_ssize_t i, PyObject* v) {
-    if (bbx_int_list_materialize(self) < 0) return -1;
-    return PyList_Type.tp_as_sequence->sq_ass_item((PyObject*)self, i, v);
-}
-
-static int bbx_int_list_ass_subscript(BbxIntList* self, PyObject* item, PyObject* value) {
-    if (bbx_int_list_materialize(self) < 0) return -1;
-    return PyList_Type.tp_as_mapping->mp_ass_subscript((PyObject*)self, item, value);
-}
-
-static int bbx_int_list_contains(BbxIntList* self, PyObject* el) {
-    if (self->materialized) {
-        return PyList_Type.tp_as_sequence->sq_contains((PyObject*)self, el);
-    }
-    if (PyLong_CheckExact(el)) {
-        int ov = 0;
-        long v = PyLong_AsLongAndOverflow(el, &ov);
-        if (ov != 0 || v < INT_MIN || v > INT_MAX) return 0;
-        for (int i = 0; i < self->length; i++) {
-            if (self->data[i] == (int)v) return 1;
-        }
-        return 0;
-    }
-    if (bbx_init_my_get_keys() < 0) return -1;
-    for (int i = 0; i < self->length; i++) {
-        PyObject* iv = bbx_int_obj(self->data[i]);
-        if (!iv) return -1;
-        int cmp = PyObject_RichCompareBool(iv, el, Py_EQ);
-        Py_DECREF(iv);
-        if (cmp != 0) return cmp;
-    }
-    return 0;
-}
-
-static PyObject* bbx_int_list_concat(BbxIntList* self, PyObject* other) {
-    if (!PyList_Check(other)) {
-        PyErr_Format(PyExc_TypeError, "can only concatenate list (not \"%.200s\") to list", Py_TYPE(other)->tp_name);
-        return NULL;
-    }
-    PyObject* out = bbx_int_list_to_plain_list(self);
-    if (!out) return NULL;
-    if (PyList_CheckExact(other)) {
-        Py_ssize_t n2 = PyList_GET_SIZE(other);
-        for (Py_ssize_t i = 0; i < n2; i++) {
-            if (PyList_Append(out, PyList_GET_ITEM(other, i)) < 0) { Py_DECREF(out); return NULL; }
-        }
-        return out;
-    }
-    PyObject* it = PyObject_GetIter(other);
-    if (!it) { Py_DECREF(out); return NULL; }
-    PyObject* item;
-    while ((item = PyIter_Next(it)) != NULL) {
-        int rc = PyList_Append(out, item);
-        Py_DECREF(item);
-        if (rc < 0) { Py_DECREF(it); Py_DECREF(out); return NULL; }
-    }
-    Py_DECREF(it);
-    if (PyErr_Occurred()) { Py_DECREF(out); return NULL; }
-    return out;
-}
-
-static PyObject* bbx_int_list_repeat(BbxIntList* self, Py_ssize_t n) {
-    if (self->materialized) {
-        return PyList_Type.tp_as_sequence->sq_repeat((PyObject*)self, n);
-    }
-    if (n <= 0 || self->length == 0) return PyList_New(0);
-    if (self->length > PY_SSIZE_T_MAX / n) return PyErr_NoMemory();
-    Py_ssize_t total = (Py_ssize_t)self->length * n;
-    if (bbx_init_my_get_keys() < 0) return NULL;
-    PyObject* out = PyList_New(total);
-    if (!out) return NULL;
-    for (int i = 0; i < self->length; i++) {
-        PyObject* iv = bbx_int_obj(self->data[i]);
-        if (!iv) { Py_DECREF(out); return NULL; }
-        PyList_SET_ITEM(out, i, iv);
-        for (Py_ssize_t r = 1; r < n; r++) {
-            Py_INCREF(iv);
-            PyList_SET_ITEM(out, r * (Py_ssize_t)self->length + i, iv);
-        }
-    }
-    return out;
-}
-
-static PyObject* bbx_int_list_inplace_concat(BbxIntList* self, PyObject* other) {
-    if (bbx_int_list_materialize(self) < 0) return NULL;
-    return PyList_Type.tp_as_sequence->sq_inplace_concat((PyObject*)self, other);
-}
-
-static PyObject* bbx_int_list_inplace_repeat(BbxIntList* self, Py_ssize_t n) {
-    if (bbx_int_list_materialize(self) < 0) return NULL;
-    return PyList_Type.tp_as_sequence->sq_inplace_repeat((PyObject*)self, n);
-}
-
-static PyObject* bbx_int_list_repr(BbxIntList* self) {
-    if (self->materialized) return PyList_Type.tp_repr((PyObject*)self);
-    PyObject* plain = bbx_int_list_to_plain_list(self);
-    if (!plain) return NULL;
-    PyObject* r = PyObject_Repr(plain);
-    Py_DECREF(plain);
-    return r;
-}
-
-static PyObject* bbx_int_list_richcompare(PyObject* v, PyObject* w, int op) {
-    if (!PyList_Check(w)) {
-        Py_RETURN_NOTIMPLEMENTED;
-    }
-    BbxIntList* a = (BbxIntList*)v;
-    if (v == w && (op == Py_EQ || op == Py_NE)) {
-        return PyBool_FromLong(op == Py_EQ);
-    }
-    if (a->materialized && PyList_CheckExact(w)) {
-        return PyList_Type.tp_richcompare(v, w, op);
-    }
-    if (!a->materialized && Py_IS_TYPE(w, &BbxIntListType) && !((BbxIntList*)w)->materialized) {
-        BbxIntList* b = (BbxIntList*)w;
-        int na = a->length, nb = b->length;
-        if (op == Py_EQ || op == Py_NE) {
-            if (na != nb) return PyBool_FromLong(op == Py_NE);
-            if (a->data == b->data || memcmp(a->data, b->data, (size_t)na * sizeof(int)) == 0) {
-                return PyBool_FromLong(op == Py_EQ);
-            }
-            return PyBool_FromLong(op == Py_NE);
-        }
-        int nmin = (na < nb) ? na : nb;
-        for (int i = 0; i < nmin; i++) {
-            if (a->data[i] != b->data[i]) {
-                int res = 0;
-                switch (op) {
-                    case Py_LT: res = (a->data[i] < b->data[i]); break;
-                    case Py_LE: res = (a->data[i] <= b->data[i]); break;
-                    case Py_GT: res = (a->data[i] > b->data[i]); break;
-                    case Py_GE: res = (a->data[i] >= b->data[i]); break;
-                    default: break;
-                }
-                return PyBool_FromLong(res);
-            }
-        }
-        int res = 0;
-        switch (op) {
-            case Py_LT: res = (na < nb); break;
-            case Py_LE: res = (na <= nb); break;
-            case Py_GT: res = (na > nb); break;
-            case Py_GE: res = (na >= nb); break;
-            default: break;
-        }
-        return PyBool_FromLong(res);
-    }
-    Py_ssize_t na = bbx_int_list_len(a);
-    Py_ssize_t nb = PySequence_Size(w);
-    if (nb < 0) return NULL;
-    if ((op == Py_EQ || op == Py_NE) && na != nb) {
-        return PyBool_FromLong(op == Py_NE);
-    }
-    Py_ssize_t nmin = (na < nb) ? na : nb;
-    if (bbx_init_my_get_keys() < 0) return NULL;
-    int w_exact = PyList_CheckExact(w);
-    for (Py_ssize_t i = 0; i < nmin; i++) {
-        PyObject* bi = w_exact ? PyList_GET_ITEM(w, i) : PySequence_GetItem(w, i);
-        if (!bi) return NULL;
-        if (!a->materialized && PyLong_CheckExact(bi)) {
-            int ov = 0;
-            long vb = PyLong_AsLongAndOverflow(bi, &ov);
-            if (!w_exact) Py_DECREF(bi);
-            if (ov == 0 && (long)a->data[i] == vb) continue;
-            if (op == Py_EQ) Py_RETURN_FALSE;
-            if (op == Py_NE) Py_RETURN_TRUE;
-            int lt = (ov > 0) || (ov == 0 && (long)a->data[i] < vb);
-            int res = (op == Py_LT || op == Py_LE) ? lt : !lt;
-            return PyBool_FromLong(res);
-        }
-        PyObject* ai = a->materialized ? Py_NewRef(PyList_GET_ITEM(a, i)) : bbx_int_obj(a->data[i]);
-        if (!ai) { if (!w_exact) Py_DECREF(bi); return NULL; }
-        int eq = PyObject_RichCompareBool(ai, bi, Py_EQ);
-        if (eq < 0) { Py_DECREF(ai); if (!w_exact) Py_DECREF(bi); return NULL; }
-        if (!eq) {
-            if (op == Py_EQ) { Py_DECREF(ai); if (!w_exact) Py_DECREF(bi); Py_RETURN_FALSE; }
-            if (op == Py_NE) { Py_DECREF(ai); if (!w_exact) Py_DECREF(bi); Py_RETURN_TRUE; }
-            PyObject* r = PyObject_RichCompare(ai, bi, op);
-            Py_DECREF(ai);
-            if (!w_exact) Py_DECREF(bi);
-            return r;
-        }
-        Py_DECREF(ai);
-        if (!w_exact) Py_DECREF(bi);
-    }
-    int res = 0;
-    switch (op) {
-        case Py_EQ: res = (na == nb); break;
-        case Py_NE: res = (na != nb); break;
-        case Py_LT: res = (na < nb); break;
-        case Py_LE: res = (na <= nb); break;
-        case Py_GT: res = (na > nb); break;
-        case Py_GE: res = (na >= nb); break;
-        default: break;
-    }
-    return PyBool_FromLong(res);
-}
-
-static PyObject* bbx_int_list_iter_new(BbxIntList* seq, int reversed) {
-    BbxIntListIter* it = PyObject_GC_New(BbxIntListIter, &BbxIntListIterType);
-    if (!it) return NULL;
-    Py_INCREF(seq);
-    it->seq = seq;
-    it->reversed = reversed;
-    it->index = reversed ? (bbx_int_list_len(seq) - 1) : 0;
-    PyObject_GC_Track(it);
-    return (PyObject*)it;
-}
-
-static PyObject* bbx_int_list_iter(BbxIntList* self) {
-    if (self->materialized) return PyList_Type.tp_iter((PyObject*)self);
-    return bbx_int_list_iter_new(self, 0);
-}
-
-static void bbx_int_list_iter_dealloc(BbxIntListIter* it) {
-    PyObject_GC_UnTrack(it);
-    Py_XDECREF(it->seq);
-    PyObject_GC_Del(it);
-}
-
-static int bbx_int_list_iter_traverse(BbxIntListIter* it, visitproc visit, void* arg) {
-    Py_VISIT(it->seq);
-    return 0;
-}
-
-static int bbx_int_list_iter_clear(BbxIntListIter* it) {
-    Py_CLEAR(it->seq);
-    return 0;
-}
-
-static PyObject* bbx_int_list_iter_next(BbxIntListIter* it) {
-    BbxIntList* seq = it->seq;
-    if (!seq) return NULL;
-    Py_ssize_t len = bbx_int_list_len(seq);
-    if (it->reversed) {
-        if (it->index < 0 || it->index >= len) {
-            Py_CLEAR(it->seq);
-            return NULL;
-        }
-        Py_ssize_t idx = it->index--;
-        if (seq->materialized) {
-            PyObject* item = PyList_GET_ITEM(seq, idx);
-            Py_INCREF(item);
-            return item;
-        }
-        if (bbx_init_my_get_keys() < 0) return NULL;
-        return bbx_int_obj(seq->data[idx]);
-    }
-    if (it->index >= len) {
-        Py_CLEAR(it->seq);
-        return NULL;
-    }
-    Py_ssize_t idx = it->index++;
-    if (seq->materialized) {
-        PyObject* item = PyList_GET_ITEM(seq, idx);
-        Py_INCREF(item);
-        return item;
-    }
-    if (bbx_init_my_get_keys() < 0) return NULL;
-    return bbx_int_obj(seq->data[idx]);
-}
-
-static PyObject* bbx_int_list_iter_len_hint(BbxIntListIter* it, PyObject* Py_UNUSED(ignored)) {
-    if (!it->seq) return PyLong_FromLong(0);
-    Py_ssize_t len = bbx_int_list_len(it->seq);
-    Py_ssize_t rem = it->reversed ? (it->index + 1) : (len - it->index);
-    if (rem < 0) rem = 0;
-    if (rem > len) rem = len;
-    return PyLong_FromSsize_t(rem);
-}
-
-static PyMethodDef bbx_int_list_iter_methods[] = {
-    {"__length_hint__", (PyCFunction)bbx_int_list_iter_len_hint, METH_NOARGS, NULL},
-    {NULL, NULL, 0, NULL}
-};
-
-static PyTypeObject BbxIntListIterType = {
-    PyVarObject_HEAD_INIT(NULL, 0)
-    .tp_name = "pufferlib.ocean.drive.binding._BbxIntListIter",
-    .tp_basicsize = sizeof(BbxIntListIter),
-    .tp_dealloc = (destructor)bbx_int_list_iter_dealloc,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_traverse = (traverseproc)bbx_int_list_iter_traverse,
-    .tp_clear = (inquiry)bbx_int_list_iter_clear,
-    .tp_iter = PyObject_SelfIter,
-    .tp_iternext = (iternextfunc)bbx_int_list_iter_next,
-    .tp_methods = bbx_int_list_iter_methods,
-};
-
-static PyObject* bbx_il_append(BbxIntList* self, PyObject* arg) {
-    if (bbx_int_list_materialize(self) < 0) return NULL;
-    if (PyList_Append((PyObject*)self, arg) < 0) return NULL;
-    Py_RETURN_NONE;
-}
-static PyObject* bbx_il_insert(BbxIntList* self, PyObject* args) {
-    Py_ssize_t idx;
-    PyObject* obj;
-    if (!PyArg_ParseTuple(args, "nO:insert", &idx, &obj)) return NULL;
-    if (bbx_int_list_materialize(self) < 0) return NULL;
-    if (PyList_Insert((PyObject*)self, idx, obj) < 0) return NULL;
-    Py_RETURN_NONE;
-}
-static PyObject* bbx_il_extend(BbxIntList* self, PyObject* args) {
-    if (bbx_int_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.extend, (PyObject*)self, args, NULL);
-}
-static PyObject* bbx_il_pop(BbxIntList* self, PyObject* args) {
-    if (bbx_int_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.pop, (PyObject*)self, args, NULL);
-}
-static PyObject* bbx_il_remove(BbxIntList* self, PyObject* args) {
-    if (bbx_int_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.remove, (PyObject*)self, args, NULL);
-}
-static PyObject* bbx_il_clear(BbxIntList* self, PyObject* Py_UNUSED(ignored)) {
-    if (!self->materialized) {
-        bbx_int_list_release_backing(self);
-        self->materialized = 1;
-        Py_RETURN_NONE;
-    }
-    if (PyList_SetSlice((PyObject*)self, 0, PyList_GET_SIZE(self), NULL) < 0) return NULL;
-    Py_RETURN_NONE;
-}
-static PyObject* bbx_il_sort(BbxIntList* self, PyObject* args, PyObject* kwargs) {
-    if (bbx_int_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.sort, (PyObject*)self, args, kwargs);
-}
-static PyObject* bbx_il_reverse(BbxIntList* self, PyObject* Py_UNUSED(ignored)) {
-    if (bbx_int_list_materialize(self) < 0) return NULL;
-    if (PyList_Reverse((PyObject*)self) < 0) return NULL;
-    Py_RETURN_NONE;
-}
-static PyObject* bbx_il_copy(BbxIntList* self, PyObject* Py_UNUSED(ignored)) {
-    return bbx_int_list_to_plain_list(self);
-}
-static PyObject* bbx_il_index(BbxIntList* self, PyObject* args) {
-    if (self->materialized) {
-        if (bbx_init_list_methods() < 0) return NULL;
-        return bbx_call_list_method(g_list_methods.index, (PyObject*)self, args, NULL);
-    }
-    PyObject* val = NULL;
-    Py_ssize_t start = 0, stop = 0;
-    if (bbx_adjust_index_bounds(self->length, args, &val, &start, &stop) < 0) return NULL;
-    if (PyLong_CheckExact(val)) {
-        int ov = 0;
-        long target = PyLong_AsLongAndOverflow(val, &ov);
-        if (ov == 0 && target >= INT_MIN && target <= INT_MAX) {
-            for (Py_ssize_t i = start; i < stop; i++) {
-                if (self->data[i] == (int)target) return PyLong_FromSsize_t(i);
-            }
-        }
-        PyErr_Format(PyExc_ValueError, "%R is not in list", val);
-        return NULL;
-    }
-    if (bbx_init_my_get_keys() < 0) return NULL;
-    for (Py_ssize_t i = start; i < stop; i++) {
-        PyObject* iv = bbx_int_obj(self->data[i]);
-        if (!iv) return NULL;
-        int eq = PyObject_RichCompareBool(iv, val, Py_EQ);
-        Py_DECREF(iv);
-        if (eq < 0) return NULL;
-        if (eq) return PyLong_FromSsize_t(i);
-    }
-    PyErr_Format(PyExc_ValueError, "%R is not in list", val);
-    return NULL;
-}
-static PyObject* bbx_il_count(BbxIntList* self, PyObject* val) {
-    if (self->materialized) {
-        if (bbx_init_list_methods() < 0) return NULL;
-        PyObject* t = PyTuple_Pack(1, val);
-        if (!t) return NULL;
-        PyObject* r = bbx_call_list_method(g_list_methods.count, (PyObject*)self, t, NULL);
-        Py_DECREF(t);
-        return r;
-    }
-    Py_ssize_t cnt = 0;
-    if (PyLong_CheckExact(val)) {
-        int ov = 0;
-        long target = PyLong_AsLongAndOverflow(val, &ov);
-        if (ov == 0 && target >= INT_MIN && target <= INT_MAX) {
-            for (int i = 0; i < self->length; i++) {
-                if (self->data[i] == (int)target) cnt++;
-            }
-        }
-        return PyLong_FromSsize_t(cnt);
-    }
-    if (bbx_init_my_get_keys() < 0) return NULL;
-    for (int i = 0; i < self->length; i++) {
-        PyObject* iv = bbx_int_obj(self->data[i]);
-        if (!iv) return NULL;
-        int eq = PyObject_RichCompareBool(iv, val, Py_EQ);
-        Py_DECREF(iv);
-        if (eq < 0) return NULL;
-        if (eq) cnt++;
-    }
-    return PyLong_FromSsize_t(cnt);
-}
-static PyObject* bbx_il_reversed(BbxIntList* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->materialized) {
-        if (bbx_init_list_methods() < 0) return NULL;
-        return bbx_call_list_method(g_list_methods.reversed, (PyObject*)self, NULL, NULL);
-    }
-    return bbx_int_list_iter_new(self, 1);
-}
-static PyObject* bbx_il_reduce(BbxIntList* self, PyObject* args) {
-    (void)args;
-    PyObject* plain = bbx_int_list_to_plain_list(self);
-    if (!plain) return NULL;
-    return Py_BuildValue("(O(N))", (PyObject*)&PyList_Type, plain);
-}
-static PyObject* bbx_il_deepcopy(BbxIntList* self, PyObject* memo) {
-    (void)memo;
-    return bbx_int_list_to_plain_list(self);
-}
-static PyObject* bbx_il_array(BbxIntList* self, PyObject* args, PyObject* kwargs) {
-    static char* kwlist[] = {"dtype", "copy", NULL};
-    PyObject* dtype_obj = Py_None;
-    PyObject* copy_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|OO:__array__", kwlist, &dtype_obj, &copy_obj)) {
-        return NULL;
-    }
-    if (copy_obj != Py_None) {
-        int copy_flag = PyObject_IsTrue(copy_obj);
-        if (copy_flag < 0) return NULL;
-        if (!copy_flag) {
-            PyErr_SetString(PyExc_ValueError, "Unable to avoid copy while creating an array as requested.");
-            return NULL;
-        }
-    }
-    PyArray_Descr* descr = NULL;
-    if (dtype_obj != Py_None) {
-        if (!PyArray_DescrConverter(dtype_obj, &descr)) return NULL;
-    }
-    if (self->materialized) {
-        PyObject* plain = bbx_int_list_to_plain_list(self);
-        if (!plain) { Py_XDECREF(descr); return NULL; }
-        PyObject* res = PyArray_FromAny(plain, descr, 0, 0, NPY_ARRAY_ENSURECOPY, NULL);
-        Py_DECREF(plain);
-        return res;
-    }
-    npy_intp dim = (npy_intp)self->length;
-    if (descr && descr->type_num == NPY_INT32 && PyArray_ISNBO(descr->byteorder) && sizeof(int) == 4) {
-        Py_DECREF(descr);
-        PyObject* arr = PyArray_SimpleNew(1, &dim, NPY_INT32);
-        if (!arr) return NULL;
-        if (self->length > 0) {
-            memcpy(PyArray_DATA((PyArrayObject*)arr), self->data, (size_t)self->length * sizeof(int));
-        }
-        return arr;
-    }
-    PyObject* arr = PyArray_SimpleNew(1, &dim, NPY_INT64);
-    if (!arr) { Py_XDECREF(descr); return NULL; }
-    int64_t* dst = (int64_t*)PyArray_DATA((PyArrayObject*)arr);
-    const int* src = self->data;
-    for (int i = 0; i < self->length; i++) dst[i] = (int64_t)src[i];
-    if (descr) {
-        if (descr->type_num == NPY_INT64 && PyArray_ISNBO(descr->byteorder)) {
-            Py_DECREF(descr);
-            return arr;
-        }
-        PyObject* cast = PyArray_FromArray((PyArrayObject*)arr, descr, NPY_ARRAY_FORCECAST);
-        Py_DECREF(arr);
-        return cast;
-    }
-    return arr;
-}
-
-static PySequenceMethods bbx_int_list_as_seq = {
-    .sq_length = (lenfunc)bbx_int_list_len,
-    .sq_concat = (binaryfunc)bbx_int_list_concat,
-    .sq_repeat = (ssizeargfunc)bbx_int_list_repeat,
-    .sq_item = (ssizeargfunc)bbx_int_list_item,
-    .sq_ass_item = (ssizeobjargproc)bbx_int_list_ass_item,
-    .sq_contains = (objobjproc)bbx_int_list_contains,
-    .sq_inplace_concat = (binaryfunc)bbx_int_list_inplace_concat,
-    .sq_inplace_repeat = (ssizeargfunc)bbx_int_list_inplace_repeat,
-};
-
-static PyMappingMethods bbx_int_list_as_map = {
-    .mp_length = (lenfunc)bbx_int_list_len,
-    .mp_subscript = (binaryfunc)bbx_int_list_subscript,
-    .mp_ass_subscript = (objobjargproc)bbx_int_list_ass_subscript,
-};
-
-static PyMethodDef bbx_int_list_methods[] = {
-    {"append", (PyCFunction)bbx_il_append, METH_O, NULL},
-    {"insert", (PyCFunction)bbx_il_insert, METH_VARARGS, NULL},
-    {"extend", (PyCFunction)bbx_il_extend, METH_VARARGS, NULL},
-    {"pop", (PyCFunction)bbx_il_pop, METH_VARARGS, NULL},
-    {"remove", (PyCFunction)bbx_il_remove, METH_VARARGS, NULL},
-    {"clear", (PyCFunction)bbx_il_clear, METH_NOARGS, NULL},
-    {"sort", (PyCFunction)(void (*)(void))bbx_il_sort, METH_VARARGS | METH_KEYWORDS, NULL},
-    {"reverse", (PyCFunction)bbx_il_reverse, METH_NOARGS, NULL},
-    {"copy", (PyCFunction)bbx_il_copy, METH_NOARGS, NULL},
-    {"index", (PyCFunction)bbx_il_index, METH_VARARGS, NULL},
-    {"count", (PyCFunction)bbx_il_count, METH_O, NULL},
-    {"__reversed__", (PyCFunction)bbx_il_reversed, METH_NOARGS, NULL},
-    {"__reduce__", (PyCFunction)bbx_il_reduce, METH_VARARGS, NULL},
-    {"__reduce_ex__", (PyCFunction)bbx_il_reduce, METH_VARARGS, NULL},
-    {"__deepcopy__", (PyCFunction)bbx_il_deepcopy, METH_O, NULL},
-    {"__array__", (PyCFunction)(void (*)(void))bbx_il_array, METH_VARARGS | METH_KEYWORDS, NULL},
-    {NULL, NULL, 0, NULL}
-};
-
-static PyTypeObject BbxIntListType = {
-    PyVarObject_HEAD_INIT(NULL, 0)
-    .tp_name = "pufferlib.ocean.drive.binding._BbxIntList",
-    .tp_basicsize = sizeof(BbxIntList),
-    .tp_dealloc = (destructor)bbx_int_list_dealloc,
-    .tp_repr = (reprfunc)bbx_int_list_repr,
-    .tp_as_number = &bbx_lazy_list_as_number,
-    .tp_as_sequence = &bbx_int_list_as_seq,
-    .tp_as_mapping = &bbx_int_list_as_map,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_traverse = (traverseproc)bbx_int_list_traverse,
-    .tp_clear = (inquiry)bbx_int_list_clear,
-    .tp_richcompare = bbx_int_list_richcompare,
-    .tp_iter = (getiterfunc)bbx_int_list_iter,
-    .tp_methods = bbx_int_list_methods,
-    .tp_base = &PyList_Type,
-};
-
 static PyObject* bbx_int_list_new_asset(const int* data, int n, MapAsset* asset) {
     if (!data || n <= 0) Py_RETURN_NONE;
-    BbxIntList* obj = (BbxIntList*)BbxIntListType.tp_alloc(&BbxIntListType, 0);
+    if (bbx_init_lazy_types() < 0) return NULL;
+    BbxLazyList* obj = (BbxLazyList*)BbxIntListType.tp_alloc(&BbxIntListType, 0);
     if (!obj) return NULL;
+    obj->kind = BBX_LAZY_INT;
     obj->materialized = 0;
     obj->length = n;
     obj->data = data;
@@ -1926,7 +1384,6 @@ static PyObject* bbx_int_list_new_asset(const int* data, int n, MapAsset* asset)
     return (PyObject*)obj;
 }
 
-// --- BbxEntitySnap & BbxEntityList ---
 typedef struct BbxEntitySnap {
     int type;
     int array_size;
@@ -1964,27 +1421,6 @@ typedef struct BbxEntitySnap {
     RouteData* route_data;
     float* owned_route_xy;
 } BbxEntitySnap;
-
-#define BBX_ENTITY_INLINE_SLOTS 4
-typedef struct BbxEntityList {
-    PyListObject base;
-    int materialized;
-    int num_entities;
-    int num_objects;
-    int inline_cnt;
-    int inline_idx[BBX_ENTITY_INLINE_SLOTS];
-    PyObject* inline_val[BBX_ENTITY_INLINE_SLOTS];
-    MapAsset* asset;
-    BbxEntitySnap* snaps;   // [num_objects]
-    PyObject** slots;       // lazily allocated [num_entities] only when >4 distinct entities accessed
-} BbxEntityList;
-
-typedef struct BbxEntityListIter {
-    PyObject_HEAD
-    BbxEntityList* seq;
-    Py_ssize_t index;
-    int reversed;
-} BbxEntityListIter;
 
 static PyObject* bbx_build_road_entity_dict_lazy(const Entity* e, MapAsset* asset) {
     const BbxMyGetKeys* K = &g_my_get_keys;
@@ -2069,13 +1505,13 @@ fail:
     return NULL;
 }
 
-static void bbx_entity_list_release_backing(BbxEntityList* self) {
+static void bbx_entity_list_release_lazy(BbxLazyList* self) {
     for (int k = 0; k < self->inline_cnt; k++) {
         Py_CLEAR(self->inline_val[k]);
     }
     self->inline_cnt = 0;
     if (self->slots) {
-        for (int i = 0; i < self->num_entities; i++) {
+        for (int i = 0; i < self->length; i++) {
             Py_CLEAR(self->slots[i]);
         }
         free(self->slots);
@@ -2095,15 +1531,15 @@ static void bbx_entity_list_release_backing(BbxEntityList* self) {
         free(self->snaps);
         self->snaps = NULL;
     }
-    if (self->asset) {
-        map_asset_release(self->asset);
-        self->asset = NULL;
+    if (self->asset_owner) {
+        map_asset_release(self->asset_owner);
+        self->asset_owner = NULL;
     }
-    self->num_entities = 0;
+    self->length = 0;
     self->num_objects = 0;
 }
 
-static inline int bbx_entity_list_has_cached_slot(const BbxEntityList* self, Py_ssize_t i) {
+static inline int bbx_entity_list_has_cached_slot(const BbxLazyList* self, Py_ssize_t i) {
     if (self->slots) return self->slots[i] != NULL;
     for (int k = 0; k < self->inline_cnt; k++) {
         if (self->inline_idx[k] == (int)i && self->inline_val[k] != NULL) return 1;
@@ -2111,7 +1547,7 @@ static inline int bbx_entity_list_has_cached_slot(const BbxEntityList* self, Py_
     return 0;
 }
 
-static PyObject* bbx_entity_list_get_slot(BbxEntityList* self, Py_ssize_t i) {
+static PyObject* bbx_entity_list_get_slot_lazy(BbxLazyList* self, Py_ssize_t i) {
     if (self->materialized) {
         if (i < 0 || i >= PyList_GET_SIZE(self)) {
             PyErr_SetString(PyExc_IndexError, "list index out of range");
@@ -2121,7 +1557,7 @@ static PyObject* bbx_entity_list_get_slot(BbxEntityList* self, Py_ssize_t i) {
         Py_INCREF(item);
         return item;
     }
-    if (i < 0 || i >= self->num_entities) {
+    if (i < 0 || i >= self->length) {
         PyErr_SetString(PyExc_IndexError, "list index out of range");
         return NULL;
     }
@@ -2139,12 +1575,12 @@ static PyObject* bbx_entity_list_get_slot(BbxEntityList* self, Py_ssize_t i) {
         }
     }
     if (bbx_init_my_get_keys() < 0 || bbx_init_my_get_entity_base() < 0) return NULL;
-    const Entity* te = &self->asset->template_entities[i];
+    const Entity* te = &self->asset_owner->template_entities[i];
     PyObject* ent = NULL;
     if (i < self->num_objects) {
-        ent = bbx_build_snap_entity_dict_lazy(&self->snaps[i], te, self->asset);
+        ent = bbx_build_snap_entity_dict_lazy(&self->snaps[i], te, self->asset_owner);
     } else if (te->type >= 4 && !te->traj_vx && !te->route_x) {
-        ent = bbx_build_road_entity_dict_lazy(te, self->asset);
+        ent = bbx_build_road_entity_dict_lazy(te, self->asset_owner);
     } else {
         ent = bbx_build_entity_dict_uncached(te);
     }
@@ -2156,7 +1592,7 @@ static PyObject* bbx_entity_list_get_slot(BbxEntityList* self, Py_ssize_t i) {
         self->inline_idx[k] = (int)i;
         self->inline_val[k] = ent;
     } else {
-        self->slots = (PyObject**)calloc((size_t)self->num_entities, sizeof(PyObject*));
+        self->slots = (PyObject**)calloc((size_t)self->length, sizeof(PyObject*));
         if (!self->slots) { Py_DECREF(ent); return PyErr_NoMemory(); }
         for (int k = 0; k < self->inline_cnt; k++) {
             self->slots[self->inline_idx[k]] = self->inline_val[k];
@@ -2169,594 +1605,21 @@ static PyObject* bbx_entity_list_get_slot(BbxEntityList* self, Py_ssize_t i) {
     return ent;
 }
 
-static int bbx_entity_list_materialize(BbxEntityList* self) {
-    if (self->materialized) return 0;
-    int n = self->num_entities;
-    if (n > 0) {
-        PyObject* tmp = PyList_New(n);
-        if (!tmp) return -1;
-        for (int i = 0; i < n; i++) {
-            PyObject* ent = bbx_entity_list_get_slot(self, i);
-            if (!ent) { Py_DECREF(tmp); return -1; }
-            PyList_SET_ITEM(tmp, i, ent);
-        }
-        int rc = PyList_SetSlice((PyObject*)self, 0, 0, tmp);
-        Py_DECREF(tmp);
-        if (rc < 0) return -1;
-    }
-    bbx_entity_list_release_backing(self);
-    self->materialized = 1;
-    return 0;
-}
-
-static PyObject* bbx_entity_list_to_plain_list(BbxEntityList* self) {
-    if (self->materialized) {
-        return PyList_GetSlice((PyObject*)self, 0, PyList_GET_SIZE(self));
-    }
-    int n = self->num_entities;
-    PyObject* out = PyList_New(n);
-    if (!out) return NULL;
-    for (int i = 0; i < n; i++) {
-        PyObject* ent = bbx_entity_list_get_slot(self, i);
-        if (!ent) { Py_DECREF(out); return NULL; }
-        PyList_SET_ITEM(out, i, ent);
-    }
-    return out;
-}
-
-static void bbx_entity_list_dealloc(BbxEntityList* self) {
-    bbx_entity_list_release_backing(self);
-    PyList_Type.tp_dealloc((PyObject*)self);
-}
-
-static int bbx_entity_list_traverse(BbxEntityList* self, visitproc visit, void* arg) {
-    for (int k = 0; k < self->inline_cnt; k++) {
-        Py_VISIT(self->inline_val[k]);
-    }
-    if (self->slots) {
-        for (int i = 0; i < self->num_entities; i++) {
-            Py_VISIT(self->slots[i]);
-        }
-    }
-    return PyList_Type.tp_traverse((PyObject*)self, visit, arg);
-}
-
-static int bbx_entity_list_clear(BbxEntityList* self) {
-    for (int k = 0; k < self->inline_cnt; k++) {
-        Py_CLEAR(self->inline_val[k]);
-    }
-    self->inline_cnt = 0;
-    if (self->slots) {
-        for (int i = 0; i < self->num_entities; i++) {
-            Py_CLEAR(self->slots[i]);
-        }
-    }
-    return PyList_Type.tp_clear((PyObject*)self);
-}
-
-static Py_ssize_t bbx_entity_list_len(BbxEntityList* self) {
-    return self->materialized ? PyList_GET_SIZE(self) : (Py_ssize_t)self->num_entities;
-}
-
-static PyObject* bbx_entity_list_subscript(BbxEntityList* self, PyObject* item) {
-    if (self->materialized) {
-        return PyList_Type.tp_as_mapping->mp_subscript((PyObject*)self, item);
-    }
-    if (PyIndex_Check(item)) {
-        Py_ssize_t i = PyNumber_AsSsize_t(item, PyExc_IndexError);
-        if (i == -1 && PyErr_Occurred()) return NULL;
-        if (i < 0) i += self->num_entities;
-        return bbx_entity_list_get_slot(self, i);
-    }
-    if (PySlice_Check(item)) {
-        Py_ssize_t start, stop, step;
-        if (PySlice_Unpack(item, &start, &stop, &step) < 0) return NULL;
-        Py_ssize_t slicelen = PySlice_AdjustIndices(self->num_entities, &start, &stop, step);
-        PyObject* out = PyList_New(slicelen);
-        if (!out) return NULL;
-        Py_ssize_t cur = start;
-        for (Py_ssize_t k = 0; k < slicelen; k++, cur += step) {
-            PyObject* ent = bbx_entity_list_get_slot(self, cur);
-            if (!ent) { Py_DECREF(out); return NULL; }
-            PyList_SET_ITEM(out, k, ent);
-        }
-        return out;
-    }
-    PyErr_Format(PyExc_TypeError, "list indices must be integers or slices, not %.200s", Py_TYPE(item)->tp_name);
-    return NULL;
-}
-
-static int bbx_entity_list_ass_item(BbxEntityList* self, Py_ssize_t i, PyObject* v) {
-    if (bbx_entity_list_materialize(self) < 0) return -1;
-    return PyList_Type.tp_as_sequence->sq_ass_item((PyObject*)self, i, v);
-}
-
-static int bbx_entity_list_ass_subscript(BbxEntityList* self, PyObject* item, PyObject* value) {
-    if (bbx_entity_list_materialize(self) < 0) return -1;
-    return PyList_Type.tp_as_mapping->mp_ass_subscript((PyObject*)self, item, value);
-}
-
-static int bbx_entity_list_contains(BbxEntityList* self, PyObject* el) {
-    if (self->materialized) {
-        return PyList_Type.tp_as_sequence->sq_contains((PyObject*)self, el);
-    }
-    for (int i = 0; i < self->num_entities; i++) {
-        PyObject* ent = bbx_entity_list_get_slot(self, i);
-        if (!ent) return -1;
-        int eq = PyObject_RichCompareBool(ent, el, Py_EQ);
-        Py_DECREF(ent);
-        if (eq != 0) return eq;
-    }
-    return 0;
-}
-
-static PyObject* bbx_entity_list_concat(BbxEntityList* self, PyObject* other) {
-    if (!PyList_Check(other)) {
-        PyErr_Format(PyExc_TypeError, "can only concatenate list (not \"%.200s\") to list", Py_TYPE(other)->tp_name);
-        return NULL;
-    }
-    PyObject* out = bbx_entity_list_to_plain_list(self);
-    if (!out) return NULL;
-    if (PyList_CheckExact(other)) {
-        Py_ssize_t n2 = PyList_GET_SIZE(other);
-        for (Py_ssize_t i = 0; i < n2; i++) {
-            if (PyList_Append(out, PyList_GET_ITEM(other, i)) < 0) { Py_DECREF(out); return NULL; }
-        }
-        return out;
-    }
-    PyObject* it = PyObject_GetIter(other);
-    if (!it) { Py_DECREF(out); return NULL; }
-    PyObject* item;
-    while ((item = PyIter_Next(it)) != NULL) {
-        int rc = PyList_Append(out, item);
-        Py_DECREF(item);
-        if (rc < 0) { Py_DECREF(it); Py_DECREF(out); return NULL; }
-    }
-    Py_DECREF(it);
-    if (PyErr_Occurred()) { Py_DECREF(out); return NULL; }
-    return out;
-}
-
-static PyObject* bbx_entity_list_repeat(BbxEntityList* self, Py_ssize_t n) {
-    if (self->materialized) {
-        return PyList_Type.tp_as_sequence->sq_repeat((PyObject*)self, n);
-    }
-    if (n <= 0 || self->num_entities == 0) return PyList_New(0);
-    if (self->num_entities > PY_SSIZE_T_MAX / n) return PyErr_NoMemory();
-    Py_ssize_t total = (Py_ssize_t)self->num_entities * n;
-    PyObject* out = PyList_New(total);
-    if (!out) return NULL;
-    for (int i = 0; i < self->num_entities; i++) {
-        PyObject* ent = bbx_entity_list_get_slot(self, i);
-        if (!ent) { Py_DECREF(out); return NULL; }
-        PyList_SET_ITEM(out, i, ent);
-        for (Py_ssize_t r = 1; r < n; r++) {
-            Py_INCREF(ent);
-            PyList_SET_ITEM(out, r * (Py_ssize_t)self->num_entities + i, ent);
-        }
-    }
-    return out;
-}
-
-static PyObject* bbx_entity_list_inplace_concat(BbxEntityList* self, PyObject* other) {
-    if (bbx_entity_list_materialize(self) < 0) return NULL;
-    return PyList_Type.tp_as_sequence->sq_inplace_concat((PyObject*)self, other);
-}
-
-static PyObject* bbx_entity_list_inplace_repeat(BbxEntityList* self, Py_ssize_t n) {
-    if (bbx_entity_list_materialize(self) < 0) return NULL;
-    return PyList_Type.tp_as_sequence->sq_inplace_repeat((PyObject*)self, n);
-}
-
-static PyObject* bbx_entity_list_repr(BbxEntityList* self) {
-    if (self->materialized) return PyList_Type.tp_repr((PyObject*)self);
-    PyObject* plain = bbx_entity_list_to_plain_list(self);
-    if (!plain) return NULL;
-    PyObject* r = PyObject_Repr(plain);
-    Py_DECREF(plain);
-    return r;
-}
-
-static int bbx_farr_eq(const float* a, const float* b, int n) {
-    if (!a && !b) return 1;
-    if (!a || !b) return 0;
-    for (int i = 0; i < n; i++) {
-        if (!(a[i] == b[i])) return 0; // preserves NaN != NaN and -0.0 == +0.0
-    }
-    return 1;
-}
-
-static int bbx_iarr_eq(const int* a, const int* b, int n) {
-    if (!a && !b) return 1;
-    if (!a || !b) return 0;
-    if (a == b) return 1;
-    return memcmp(a, b, (size_t)n * sizeof(int)) == 0;
-}
-
-static int bbx_snap_eq_fast(const BbxEntitySnap* a, const Entity* ta, const BbxEntitySnap* b, const Entity* tb) {
-    if (a->type != b->type || a->array_size != b->array_size ||
-        a->mark_as_expert != b->mark_as_expert || a->collision_state != b->collision_state ||
-        a->valid != b->valid || a->collided_before_goal != b->collided_before_goal ||
-        a->current_goal_reached != b->current_goal_reached || a->active_agent != b->active_agent ||
-        a->removed != b->removed || a->stopped != b->stopped ||
-        a->movement_mode != b->movement_mode || a->collided_with_index != b->collided_with_index ||
-        a->route_size != b->route_size) {
-        return 0;
-    }
-    if (!(a->width == b->width && a->length == b->length && a->height == b->height &&
-          a->goal_position_x == b->goal_position_x && a->goal_position_y == b->goal_position_y &&
-          a->goal_position_z == b->goal_position_z &&
-          a->x == b->x && a->y == b->y && a->z == b->z &&
-          a->vx == b->vx && a->vy == b->vy && a->vz == b->vz &&
-          a->heading == b->heading && a->heading_x == b->heading_x && a->heading_y == b->heading_y &&
-          a->collision_x == b->collision_x && a->collision_y == b->collision_y &&
-          a->collision_other_x == b->collision_other_x && a->collision_other_y == b->collision_other_y &&
-          a->steering_angle == b->steering_angle)) {
-        return 0;
-    }
-    if (a->array_size > 0) {
-        if (!ta || !tb) return 0;
-        if (!bbx_farr_eq(ta->traj_x, tb->traj_x, a->array_size) ||
-            !bbx_farr_eq(ta->traj_y, tb->traj_y, a->array_size) ||
-            !bbx_farr_eq(ta->traj_z, tb->traj_z, a->array_size) ||
-            !bbx_farr_eq(ta->traj_vx, tb->traj_vx, a->array_size) ||
-            !bbx_farr_eq(ta->traj_vy, tb->traj_vy, a->array_size) ||
-            !bbx_farr_eq(ta->traj_vz, tb->traj_vz, a->array_size) ||
-            !bbx_farr_eq(ta->traj_heading, tb->traj_heading, a->array_size) ||
-            !bbx_iarr_eq(ta->traj_valid, tb->traj_valid, a->array_size)) {
-            return 0;
-        }
-    }
-    if (a->route_size > 0) {
-        const float* arx = a->route_data ? a->route_data->x : a->owned_route_xy;
-        const float* ary = a->route_data ? a->route_data->y : (a->owned_route_xy ? a->owned_route_xy + a->route_size : NULL);
-        const float* brx = b->route_data ? b->route_data->x : b->owned_route_xy;
-        const float* bry = b->route_data ? b->route_data->y : (b->owned_route_xy ? b->owned_route_xy + b->route_size : NULL);
-        if (!bbx_farr_eq(arx, brx, a->route_size) || !bbx_farr_eq(ary, bry, a->route_size)) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static int bbx_road_eq_fast(const Entity* ta, const Entity* tb) {
-    if (ta->type != tb->type || ta->array_size != tb->array_size || ta->mark_as_expert != tb->mark_as_expert) {
-        return 0;
-    }
-    if (!(ta->width == tb->width && ta->length == tb->length && ta->height == tb->height &&
-          ta->goal_position_x == tb->goal_position_x && ta->goal_position_y == tb->goal_position_y &&
-          ta->goal_position_z == tb->goal_position_z)) {
-        return 0;
-    }
-    if (ta->array_size > 0) {
-        if (!bbx_farr_eq(ta->traj_x, tb->traj_x, ta->array_size) ||
-            !bbx_farr_eq(ta->traj_y, tb->traj_y, ta->array_size) ||
-            !bbx_farr_eq(ta->traj_z, tb->traj_z, ta->array_size)) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static PyObject* bbx_entity_list_richcompare(PyObject* v, PyObject* w, int op) {
-    if (!PyList_Check(w)) {
-        Py_RETURN_NOTIMPLEMENTED;
-    }
-    BbxEntityList* a = (BbxEntityList*)v;
-    if (v == w && (op == Py_EQ || op == Py_NE)) {
-        return PyBool_FromLong(op == Py_EQ);
-    }
-    if (a->materialized && PyList_CheckExact(w)) {
-        return PyList_Type.tp_richcompare(v, w, op);
-    }
-    Py_ssize_t na = bbx_entity_list_len(a);
-    Py_ssize_t nb = PySequence_Size(w);
-    if (nb < 0) return NULL;
-    if ((op == Py_EQ || op == Py_NE) && na != nb) {
-        return PyBool_FromLong(op == Py_NE);
-    }
-    int both_lazy = (!a->materialized && Py_IS_TYPE(w, &BbxEntityListType) && !((BbxEntityList*)w)->materialized);
-    BbxEntityList* b = both_lazy ? (BbxEntityList*)w : NULL;
-    int w_exact = PyList_CheckExact(w);
-    Py_ssize_t nmin = (na < nb) ? na : nb;
-    for (Py_ssize_t i = 0; i < nmin; i++) {
-        if (both_lazy &&
-            !bbx_entity_list_has_cached_slot(a, i) &&
-            !bbx_entity_list_has_cached_slot(b, i)) {
-            const Entity* ta = &a->asset->template_entities[i];
-            const Entity* tb = &b->asset->template_entities[i];
-            int eq_fast = 0;
-            if (i < a->num_objects && i < b->num_objects) {
-                eq_fast = bbx_snap_eq_fast(&a->snaps[i], ta, &b->snaps[i], tb);
-            } else if (i >= a->num_objects && i >= b->num_objects &&
-                       ta->type >= 4 && !ta->traj_vx && !ta->route_x &&
-                       tb->type >= 4 && !tb->traj_vx && !tb->route_x) {
-                eq_fast = bbx_road_eq_fast(ta, tb);
-            } else {
-                goto slow_item_cmp;
-            }
-            if (eq_fast) continue;
-            if (op == Py_EQ) Py_RETURN_FALSE;
-            if (op == Py_NE) Py_RETURN_TRUE;
-        }
-    slow_item_cmp:;
-        PyObject* ai = bbx_entity_list_get_slot(a, i);
-        if (!ai) return NULL;
-        PyObject* bi = w_exact ? Py_NewRef(PyList_GET_ITEM(w, i)) : PySequence_GetItem(w, i);
-        if (!bi) { Py_DECREF(ai); return NULL; }
-        int eq = PyObject_RichCompareBool(ai, bi, Py_EQ);
-        if (eq < 0) { Py_DECREF(ai); Py_DECREF(bi); return NULL; }
-        if (!eq) {
-            if (op == Py_EQ) { Py_DECREF(ai); Py_DECREF(bi); Py_RETURN_FALSE; }
-            if (op == Py_NE) { Py_DECREF(ai); Py_DECREF(bi); Py_RETURN_TRUE; }
-            PyObject* r = PyObject_RichCompare(ai, bi, op);
-            Py_DECREF(ai);
-            Py_DECREF(bi);
-            return r;
-        }
-        Py_DECREF(ai);
-        Py_DECREF(bi);
-    }
-    int res = 0;
-    switch (op) {
-        case Py_EQ: res = (na == nb); break;
-        case Py_NE: res = (na != nb); break;
-        case Py_LT: res = (na < nb); break;
-        case Py_LE: res = (na <= nb); break;
-        case Py_GT: res = (na > nb); break;
-        case Py_GE: res = (na >= nb); break;
-        default: break;
-    }
-    return PyBool_FromLong(res);
-}
-
-static PyObject* bbx_entity_list_iter_new(BbxEntityList* seq, int reversed) {
-    BbxEntityListIter* it = PyObject_GC_New(BbxEntityListIter, &BbxEntityListIterType);
-    if (!it) return NULL;
-    Py_INCREF(seq);
-    it->seq = seq;
-    it->reversed = reversed;
-    it->index = reversed ? (bbx_entity_list_len(seq) - 1) : 0;
-    PyObject_GC_Track(it);
-    return (PyObject*)it;
-}
-
-static PyObject* bbx_entity_list_iter(BbxEntityList* self) {
-    if (self->materialized) return PyList_Type.tp_iter((PyObject*)self);
-    return bbx_entity_list_iter_new(self, 0);
-}
-
-static void bbx_entity_list_iter_dealloc(BbxEntityListIter* it) {
-    PyObject_GC_UnTrack(it);
-    Py_XDECREF(it->seq);
-    PyObject_GC_Del(it);
-}
-
-static int bbx_entity_list_iter_traverse(BbxEntityListIter* it, visitproc visit, void* arg) {
-    Py_VISIT(it->seq);
-    return 0;
-}
-
-static int bbx_entity_list_iter_clear(BbxEntityListIter* it) {
-    Py_CLEAR(it->seq);
-    return 0;
-}
-
-static PyObject* bbx_entity_list_iter_next(BbxEntityListIter* it) {
-    BbxEntityList* seq = it->seq;
-    if (!seq) return NULL;
-    Py_ssize_t len = bbx_entity_list_len(seq);
-    if (it->reversed) {
-        if (it->index < 0 || it->index >= len) {
-            Py_CLEAR(it->seq);
-            return NULL;
-        }
-        return bbx_entity_list_get_slot(seq, it->index--);
-    }
-    if (it->index >= len) {
-        Py_CLEAR(it->seq);
-        return NULL;
-    }
-    return bbx_entity_list_get_slot(seq, it->index++);
-}
-
-static PyObject* bbx_entity_list_iter_len_hint(BbxEntityListIter* it, PyObject* Py_UNUSED(ignored)) {
-    if (!it->seq) return PyLong_FromLong(0);
-    Py_ssize_t len = bbx_entity_list_len(it->seq);
-    Py_ssize_t rem = it->reversed ? (it->index + 1) : (len - it->index);
-    if (rem < 0) rem = 0;
-    if (rem > len) rem = len;
-    return PyLong_FromSsize_t(rem);
-}
-
-static PyMethodDef bbx_entity_list_iter_methods[] = {
-    {"__length_hint__", (PyCFunction)bbx_entity_list_iter_len_hint, METH_NOARGS, NULL},
-    {NULL, NULL, 0, NULL}
-};
-
-static PyTypeObject BbxEntityListIterType = {
-    PyVarObject_HEAD_INIT(NULL, 0)
-    .tp_name = "pufferlib.ocean.drive.binding._BbxEntityListIter",
-    .tp_basicsize = sizeof(BbxEntityListIter),
-    .tp_dealloc = (destructor)bbx_entity_list_iter_dealloc,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_traverse = (traverseproc)bbx_entity_list_iter_traverse,
-    .tp_clear = (inquiry)bbx_entity_list_iter_clear,
-    .tp_iter = PyObject_SelfIter,
-    .tp_iternext = (iternextfunc)bbx_entity_list_iter_next,
-    .tp_methods = bbx_entity_list_iter_methods,
-};
-
-static PyObject* bbx_el_append(BbxEntityList* self, PyObject* arg) {
-    if (bbx_entity_list_materialize(self) < 0) return NULL;
-    if (PyList_Append((PyObject*)self, arg) < 0) return NULL;
-    Py_RETURN_NONE;
-}
-static PyObject* bbx_el_insert(BbxEntityList* self, PyObject* args) {
-    Py_ssize_t idx;
-    PyObject* obj;
-    if (!PyArg_ParseTuple(args, "nO:insert", &idx, &obj)) return NULL;
-    if (bbx_entity_list_materialize(self) < 0) return NULL;
-    if (PyList_Insert((PyObject*)self, idx, obj) < 0) return NULL;
-    Py_RETURN_NONE;
-}
-static PyObject* bbx_el_extend(BbxEntityList* self, PyObject* args) {
-    if (bbx_entity_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.extend, (PyObject*)self, args, NULL);
-}
-static PyObject* bbx_el_pop(BbxEntityList* self, PyObject* args) {
-    if (bbx_entity_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.pop, (PyObject*)self, args, NULL);
-}
-static PyObject* bbx_el_remove(BbxEntityList* self, PyObject* args) {
-    if (bbx_entity_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.remove, (PyObject*)self, args, NULL);
-}
-static PyObject* bbx_el_clear(BbxEntityList* self, PyObject* Py_UNUSED(ignored)) {
-    if (!self->materialized) {
-        bbx_entity_list_release_backing(self);
-        self->materialized = 1;
-        Py_RETURN_NONE;
-    }
-    if (PyList_SetSlice((PyObject*)self, 0, PyList_GET_SIZE(self), NULL) < 0) return NULL;
-    Py_RETURN_NONE;
-}
-static PyObject* bbx_el_sort(BbxEntityList* self, PyObject* args, PyObject* kwargs) {
-    if (bbx_entity_list_materialize(self) < 0 || bbx_init_list_methods() < 0) return NULL;
-    return bbx_call_list_method(g_list_methods.sort, (PyObject*)self, args, kwargs);
-}
-static PyObject* bbx_el_reverse(BbxEntityList* self, PyObject* Py_UNUSED(ignored)) {
-    if (bbx_entity_list_materialize(self) < 0) return NULL;
-    if (PyList_Reverse((PyObject*)self) < 0) return NULL;
-    Py_RETURN_NONE;
-}
-static PyObject* bbx_el_copy(BbxEntityList* self, PyObject* Py_UNUSED(ignored)) {
-    return bbx_entity_list_to_plain_list(self);
-}
-static PyObject* bbx_el_index(BbxEntityList* self, PyObject* args) {
-    if (self->materialized) {
-        if (bbx_init_list_methods() < 0) return NULL;
-        return bbx_call_list_method(g_list_methods.index, (PyObject*)self, args, NULL);
-    }
-    PyObject* val = NULL;
-    Py_ssize_t start = 0, stop = 0;
-    if (bbx_adjust_index_bounds(self->num_entities, args, &val, &start, &stop) < 0) return NULL;
-    for (Py_ssize_t i = start; i < stop; i++) {
-        PyObject* ent = bbx_entity_list_get_slot(self, i);
-        if (!ent) return NULL;
-        int eq = PyObject_RichCompareBool(ent, val, Py_EQ);
-        Py_DECREF(ent);
-        if (eq < 0) return NULL;
-        if (eq) return PyLong_FromSsize_t(i);
-    }
-    PyErr_Format(PyExc_ValueError, "%R is not in list", val);
-    return NULL;
-}
-static PyObject* bbx_el_count(BbxEntityList* self, PyObject* val) {
-    if (self->materialized) {
-        if (bbx_init_list_methods() < 0) return NULL;
-        PyObject* t = PyTuple_Pack(1, val);
-        if (!t) return NULL;
-        PyObject* r = bbx_call_list_method(g_list_methods.count, (PyObject*)self, t, NULL);
-        Py_DECREF(t);
-        return r;
-    }
-    Py_ssize_t cnt = 0;
-    for (int i = 0; i < self->num_entities; i++) {
-        PyObject* ent = bbx_entity_list_get_slot(self, i);
-        if (!ent) return NULL;
-        int eq = PyObject_RichCompareBool(ent, val, Py_EQ);
-        Py_DECREF(ent);
-        if (eq < 0) return NULL;
-        if (eq) cnt++;
-    }
-    return PyLong_FromSsize_t(cnt);
-}
-static PyObject* bbx_el_reversed(BbxEntityList* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->materialized) {
-        if (bbx_init_list_methods() < 0) return NULL;
-        return bbx_call_list_method(g_list_methods.reversed, (PyObject*)self, NULL, NULL);
-    }
-    return bbx_entity_list_iter_new(self, 1);
-}
-static PyObject* bbx_el_reduce(BbxEntityList* self, PyObject* args) {
-    (void)args;
-    PyObject* plain = bbx_entity_list_to_plain_list(self);
-    if (!plain) return NULL;
-    return Py_BuildValue("(O(N))", (PyObject*)&PyList_Type, plain);
-}
-static PyObject* bbx_el_deepcopy(BbxEntityList* self, PyObject* memo) {
-    PyObject* copy_mod = PyImport_ImportModule("copy");
-    if (!copy_mod) return NULL;
-    PyObject* dc_fn = PyObject_GetAttrString(copy_mod, "deepcopy");
-    Py_DECREF(copy_mod);
-    if (!dc_fn) return NULL;
-    Py_ssize_t n = bbx_entity_list_len(self);
-    PyObject* out = PyList_New(n);
-    if (!out) { Py_DECREF(dc_fn); return NULL; }
-    for (Py_ssize_t i = 0; i < n; i++) {
-        PyObject* ent = bbx_entity_list_get_slot(self, i);
-        if (!ent) { Py_DECREF(out); Py_DECREF(dc_fn); return NULL; }
-        PyObject* dup = PyObject_CallFunctionObjArgs(dc_fn, ent, memo, NULL);
-        Py_DECREF(ent);
-        if (!dup) { Py_DECREF(out); Py_DECREF(dc_fn); return NULL; }
-        PyList_SET_ITEM(out, i, dup);
-    }
-    Py_DECREF(dc_fn);
-    return out;
-}
-
-static PySequenceMethods bbx_entity_list_as_seq = {
-    .sq_length = (lenfunc)bbx_entity_list_len,
-    .sq_concat = (binaryfunc)bbx_entity_list_concat,
-    .sq_repeat = (ssizeargfunc)bbx_entity_list_repeat,
-    .sq_item = (ssizeargfunc)bbx_entity_list_get_slot,
-    .sq_ass_item = (ssizeobjargproc)bbx_entity_list_ass_item,
-    .sq_contains = (objobjproc)bbx_entity_list_contains,
-    .sq_inplace_concat = (binaryfunc)bbx_entity_list_inplace_concat,
-    .sq_inplace_repeat = (ssizeargfunc)bbx_entity_list_inplace_repeat,
-};
-
-static PyMappingMethods bbx_entity_list_as_map = {
-    .mp_length = (lenfunc)bbx_entity_list_len,
-    .mp_subscript = (binaryfunc)bbx_entity_list_subscript,
-    .mp_ass_subscript = (objobjargproc)bbx_entity_list_ass_subscript,
-};
-
-static PyMethodDef bbx_entity_list_methods[] = {
-    {"append", (PyCFunction)bbx_el_append, METH_O, NULL},
-    {"insert", (PyCFunction)bbx_el_insert, METH_VARARGS, NULL},
-    {"extend", (PyCFunction)bbx_el_extend, METH_VARARGS, NULL},
-    {"pop", (PyCFunction)bbx_el_pop, METH_VARARGS, NULL},
-    {"remove", (PyCFunction)bbx_el_remove, METH_VARARGS, NULL},
-    {"clear", (PyCFunction)bbx_el_clear, METH_NOARGS, NULL},
-    {"sort", (PyCFunction)(void (*)(void))bbx_el_sort, METH_VARARGS | METH_KEYWORDS, NULL},
-    {"reverse", (PyCFunction)bbx_el_reverse, METH_NOARGS, NULL},
-    {"copy", (PyCFunction)bbx_el_copy, METH_NOARGS, NULL},
-    {"index", (PyCFunction)bbx_el_index, METH_VARARGS, NULL},
-    {"count", (PyCFunction)bbx_el_count, METH_O, NULL},
-    {"__reversed__", (PyCFunction)bbx_el_reversed, METH_NOARGS, NULL},
-    {"__reduce__", (PyCFunction)bbx_el_reduce, METH_VARARGS, NULL},
-    {"__reduce_ex__", (PyCFunction)bbx_el_reduce, METH_VARARGS, NULL},
-    {"__deepcopy__", (PyCFunction)bbx_el_deepcopy, METH_O, NULL},
-    {NULL, NULL, 0, NULL}
-};
-
 static PyTypeObject BbxEntityListType = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "pufferlib.ocean.drive.binding._BbxEntityList",
-    .tp_basicsize = sizeof(BbxEntityList),
-    .tp_dealloc = (destructor)bbx_entity_list_dealloc,
-    .tp_repr = (reprfunc)bbx_entity_list_repr,
+    .tp_basicsize = sizeof(BbxLazyList),
+    .tp_dealloc = (destructor)bbx_ll_dealloc,
+    .tp_repr = (reprfunc)bbx_ll_repr,
     .tp_as_number = &bbx_lazy_list_as_number,
-    .tp_as_sequence = &bbx_entity_list_as_seq,
-    .tp_as_mapping = &bbx_entity_list_as_map,
+    .tp_as_sequence = &bbx_ll_as_seq,
+    .tp_as_mapping = &bbx_ll_as_map,
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_traverse = (traverseproc)bbx_entity_list_traverse,
-    .tp_clear = (inquiry)bbx_entity_list_clear,
-    .tp_richcompare = bbx_entity_list_richcompare,
-    .tp_iter = (getiterfunc)bbx_entity_list_iter,
-    .tp_methods = bbx_entity_list_methods,
+    .tp_traverse = (traverseproc)bbx_ll_traverse,
+    .tp_clear = (inquiry)bbx_ll_tp_clear,
+    .tp_richcompare = bbx_ll_richcompare,
+    .tp_iter = (getiterfunc)bbx_ll_iter,
+    .tp_methods = bbx_ll_entity_methods,
     .tp_base = &PyList_Type,
 };
 
@@ -2768,15 +1631,15 @@ static int bbx_append_list_like(PyObject* out, PyObject* src) {
         }
         return 0;
     }
-    if (Py_IS_TYPE(src, &BbxFloatListType)) {
-        BbxFloatList* fl = (BbxFloatList*)src;
-        if (!fl->materialized) {
-            if (bbx_init_my_get_keys() < 0) return -1;
-            for (int i = 0; i < fl->length; i++) {
-                PyObject* fv = bbx_float_obj(fl->data[i]);
-                if (!fv) return -1;
-                int rc = PyList_Append(out, fv);
-                Py_DECREF(fv);
+    if (Py_IS_TYPE(src, &BbxFloatListType) || Py_IS_TYPE(src, &BbxIntListType) || Py_IS_TYPE(src, &BbxEntityListType)) {
+        BbxLazyList* ll = (BbxLazyList*)src;
+        if (!ll->materialized) {
+            if (ll->kind == BBX_LAZY_INT && bbx_init_my_get_keys() < 0) return -1;
+            for (int i = 0; i < ll->length; i++) {
+                PyObject* item = bbx_ll_raw_item(ll, i);
+                if (!item) return -1;
+                int rc = PyList_Append(out, item);
+                Py_DECREF(item);
                 if (rc < 0) return -1;
             }
             return 0;
@@ -2784,37 +1647,6 @@ static int bbx_append_list_like(PyObject* out, PyObject* src) {
         Py_ssize_t n = PyList_GET_SIZE(src);
         for (Py_ssize_t i = 0; i < n; i++) {
             if (PyList_Append(out, PyList_GET_ITEM(src, i)) < 0) return -1;
-        }
-        return 0;
-    }
-    if (Py_IS_TYPE(src, &BbxIntListType)) {
-        BbxIntList* il = (BbxIntList*)src;
-        if (!il->materialized) {
-            if (bbx_init_my_get_keys() < 0) return -1;
-            for (int i = 0; i < il->length; i++) {
-                PyObject* iv = bbx_int_obj(il->data[i]);
-                if (!iv) return -1;
-                int rc = PyList_Append(out, iv);
-                Py_DECREF(iv);
-                if (rc < 0) return -1;
-            }
-            return 0;
-        }
-        Py_ssize_t n = PyList_GET_SIZE(src);
-        for (Py_ssize_t i = 0; i < n; i++) {
-            if (PyList_Append(out, PyList_GET_ITEM(src, i)) < 0) return -1;
-        }
-        return 0;
-    }
-    if (Py_IS_TYPE(src, &BbxEntityListType)) {
-        BbxEntityList* el = (BbxEntityList*)src;
-        Py_ssize_t n = bbx_entity_list_len(el);
-        for (Py_ssize_t i = 0; i < n; i++) {
-            PyObject* ent = bbx_entity_list_get_slot(el, i);
-            if (!ent) return -1;
-            int rc = PyList_Append(out, ent);
-            Py_DECREF(ent);
-            if (rc < 0) return -1;
         }
         return 0;
     }
@@ -2844,23 +1676,17 @@ static PyObject* bbx_lazy_list_nb_add(PyObject* v, PyObject* w) {
 }
 
 static PyObject* bbx_sequence_fast(PyObject* obj, const char* err) {
-    if (Py_IS_TYPE(obj, &BbxFloatListType)) {
-        if (bbx_float_list_materialize((BbxFloatList*)obj) < 0) return NULL;
-    } else if (Py_IS_TYPE(obj, &BbxIntListType)) {
-        if (bbx_int_list_materialize((BbxIntList*)obj) < 0) return NULL;
-    } else if (Py_IS_TYPE(obj, &BbxEntityListType)) {
-        if (bbx_entity_list_materialize((BbxEntityList*)obj) < 0) return NULL;
+    if (Py_IS_TYPE(obj, &BbxFloatListType) || Py_IS_TYPE(obj, &BbxIntListType) || Py_IS_TYPE(obj, &BbxEntityListType)) {
+        if (bbx_ll_materialize((BbxLazyList*)obj) < 0) return NULL;
     }
     return PySequence_Fast(obj, err);
 }
 
 static int bbx_init_lazy_types(void) {
     if (g_bbx_lazy_types_ready) return 0;
-    if (PyType_Ready(&BbxFloatListIterType) < 0) return -1;
+    if (PyType_Ready(&BbxLazyListIterType) < 0) return -1;
     if (PyType_Ready(&BbxFloatListType) < 0) return -1;
-    if (PyType_Ready(&BbxIntListIterType) < 0) return -1;
     if (PyType_Ready(&BbxIntListType) < 0) return -1;
-    if (PyType_Ready(&BbxEntityListIterType) < 0) return -1;
     if (PyType_Ready(&BbxEntityListType) < 0) return -1;
     g_bbx_lazy_types_ready = 1;
     return 0;
@@ -2868,14 +1694,15 @@ static int bbx_init_lazy_types(void) {
 
 static PyObject* bbx_entity_list_new_from_env(const Env* env) {
     if (bbx_init_lazy_types() < 0) return NULL;
-    BbxEntityList* obj = (BbxEntityList*)BbxEntityListType.tp_alloc(&BbxEntityListType, 0);
+    BbxLazyList* obj = (BbxLazyList*)BbxEntityListType.tp_alloc(&BbxEntityListType, 0);
     if (!obj) return NULL;
     int n_ent = env->num_entities;
     int n_obj = env->num_objects;
+    obj->kind = BBX_LAZY_ENTITY;
     obj->materialized = 0;
-    obj->num_entities = n_ent;
+    obj->length = n_ent;
     obj->num_objects = n_obj;
-    obj->asset = map_asset_retain(env->map_asset);
+    obj->asset_owner = map_asset_retain(env->map_asset);
     if (n_obj > 0) {
         obj->snaps = (BbxEntitySnap*)malloc((size_t)n_obj * sizeof(BbxEntitySnap));
         if (!obj->snaps) { Py_DECREF(obj); return PyErr_NoMemory(); }
@@ -3930,6 +2757,38 @@ static void bbx_vec_init_env_cb(int idx, void *ctx) {
 // Args: (observations, actions, rewards, terminals, truncations,
 //        reward_components, reward_components_raw,
 //        agent_offsets, map_ids, preloaded_assets, seed, num_workers, **common_kwargs)
+static int bbx_check_np_arr(
+        PyObject* obj, const char* name, int min_ndim, int max_ndim,
+        int req_t1, int req_t2, int req_write, PyArrayObject** out_arr) {
+    if (!PyArray_Check(obj)) {
+        PyErr_Format(PyExc_TypeError, "%s must be a NumPy array", name);
+        return -1;
+    }
+    PyArrayObject* arr = (PyArrayObject*)obj;
+    if (!PyArray_ISCONTIGUOUS(arr)) {
+        PyErr_Format(PyExc_ValueError, "%s must be C-contiguous", name);
+        return -1;
+    }
+    if (req_write && !PyArray_ISWRITEABLE(arr)) {
+        PyErr_Format(PyExc_ValueError, "%s must be writeable", name);
+        return -1;
+    }
+    int nd = PyArray_NDIM(arr);
+    if (nd < min_ndim || (max_ndim > 0 && nd > max_ndim)) {
+        PyErr_Format(PyExc_ValueError, "%s has invalid ndim %d", name, nd);
+        return -1;
+    }
+    if (req_t1 >= 0) {
+        int tp = PyArray_TYPE(arr);
+        if (tp != req_t1 && (req_t2 < 0 || tp != req_t2)) {
+            PyErr_Format(PyExc_ValueError, "%s has unsupported dtype", name);
+            return -1;
+        }
+    }
+    *out_arr = arr;
+    return 0;
+}
+
 static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* kwargs) {
     (void)self;
     if (PyTuple_Size(args) != 12) {
@@ -3966,42 +2825,14 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
         if (PyErr_Occurred()) return NULL;
     }
 
-    int obs_is_none = (obs_o == Py_None);
-    if (obs_is_none && !init_skip_obs) {
+    PyArrayObject *obs_arr = NULL, *act_arr = NULL, *rew_arr = NULL, *term_arr = NULL, *trunc_arr = NULL;
+    if (obs_o != Py_None) {
+        if (bbx_check_np_arr(obs_o, "observations", 1, -1, NPY_FLOAT32, -1, 1, &obs_arr) < 0) return NULL;
+    } else if (!init_skip_obs) {
         PyErr_SetString(PyExc_TypeError, "observations may be None only when skip_observations=1");
         return NULL;
     }
-    if ((!obs_is_none && !PyArray_Check(obs_o)) || !PyArray_Check(act_o) || !PyArray_Check(rew_o) ||
-        !PyArray_Check(term_o) || !PyArray_Check(trunc_o)) {
-        PyErr_SetString(PyExc_TypeError, "obs/act/rew/term/trunc must be NumPy arrays");
-        return NULL;
-    }
-    PyArrayObject *obs_arr = obs_is_none ? NULL : (PyArrayObject *)obs_o;
-    PyArrayObject *act_arr = (PyArrayObject *)act_o;
-    PyArrayObject *rew_arr = (PyArrayObject *)rew_o;
-    PyArrayObject *term_arr = (PyArrayObject *)term_o;
-    PyArrayObject *trunc_arr = (PyArrayObject *)trunc_o;
-    if ((obs_arr && !PyArray_ISCONTIGUOUS(obs_arr)) || !PyArray_ISCONTIGUOUS(act_arr) ||
-        !PyArray_ISCONTIGUOUS(rew_arr) || !PyArray_ISCONTIGUOUS(term_arr) ||
-        !PyArray_ISCONTIGUOUS(trunc_arr)) {
-        PyErr_SetString(PyExc_ValueError, "obs/act/rew/term/trunc must be C-contiguous");
-        return NULL;
-    }
-    if ((obs_arr && !PyArray_ISWRITEABLE(obs_arr)) || !PyArray_ISWRITEABLE(act_arr) ||
-        !PyArray_ISWRITEABLE(rew_arr) || !PyArray_ISWRITEABLE(term_arr) ||
-        !PyArray_ISWRITEABLE(trunc_arr)) {
-        PyErr_SetString(PyExc_ValueError, "obs/act/rew/term/trunc must be writeable");
-        return NULL;
-    }
-    if ((obs_arr && PyArray_NDIM(obs_arr) < 1) || PyArray_NDIM(act_arr) < 1 ||
-        PyArray_NDIM(rew_arr) != 1 || PyArray_NDIM(term_arr) != 1 || PyArray_NDIM(trunc_arr) != 1) {
-        PyErr_SetString(PyExc_ValueError, "Invalid array ndim for vec_init_from_assets");
-        return NULL;
-    }
-    if (obs_arr && PyArray_TYPE(obs_arr) != NPY_FLOAT32) {
-        PyErr_SetString(PyExc_ValueError, "observations must have dtype float32");
-        return NULL;
-    }
+    if (bbx_check_np_arr(act_o, "actions", 1, -1, -1, -1, 1, &act_arr) < 0) return NULL;
     if (PyArray_ITEMSIZE(act_arr) == sizeof(double)) {
         PyErr_SetString(PyExc_ValueError, "Action tensor passed as float64 (pass np.float32 buffer)");
         return NULL;
@@ -4010,35 +2841,25 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
         PyErr_SetString(PyExc_ValueError, "actions must have dtype float32 or int32");
         return NULL;
     }
-    if (PyArray_TYPE(rew_arr) != NPY_FLOAT32) {
-        PyErr_SetString(PyExc_ValueError, "rewards must have dtype float32");
-        return NULL;
-    }
-    if ((PyArray_TYPE(term_arr) != NPY_BOOL && PyArray_TYPE(term_arr) != NPY_UINT8) ||
-        (PyArray_TYPE(trunc_arr) != NPY_BOOL && PyArray_TYPE(trunc_arr) != NPY_UINT8)) {
-        PyErr_SetString(PyExc_ValueError, "terminals/truncations must have dtype bool or uint8");
+    if (bbx_check_np_arr(rew_o, "rewards", 1, 1, NPY_FLOAT32, -1, 1, &rew_arr) < 0 ||
+        bbx_check_np_arr(term_o, "terminals", 1, 1, NPY_BOOL, NPY_UINT8, 1, &term_arr) < 0 ||
+        bbx_check_np_arr(trunc_o, "truncations", 1, 1, NPY_BOOL, NPY_UINT8, 1, &trunc_arr) < 0) {
         return NULL;
     }
 
     PyArrayObject *rc_arr = NULL;
     PyArrayObject *rc_raw_arr = NULL;
     if (rc_o != Py_None) {
-        if (!PyArray_Check(rc_o)) { PyErr_SetString(PyExc_TypeError, "reward_components must be a NumPy array"); return NULL; }
-        rc_arr = (PyArrayObject *)rc_o;
-        if (!PyArray_ISCONTIGUOUS(rc_arr) || !PyArray_ISWRITEABLE(rc_arr) ||
-            PyArray_TYPE(rc_arr) != NPY_FLOAT32 || PyArray_NDIM(rc_arr) != 2 ||
-            PyArray_DIM(rc_arr, 1) != REWARD_COMPONENT_COUNT) {
-            PyErr_SetString(PyExc_ValueError, "reward_components must be contiguous writeable 2D float32 (N, REWARD_COMPONENT_COUNT)");
+        if (bbx_check_np_arr(rc_o, "reward_components", 2, 2, NPY_FLOAT32, -1, 1, &rc_arr) < 0) return NULL;
+        if (PyArray_DIM(rc_arr, 1) != REWARD_COMPONENT_COUNT) {
+            PyErr_SetString(PyExc_ValueError, "reward_components must have REWARD_COMPONENT_COUNT columns");
             return NULL;
         }
     }
     if (rc_raw_o != Py_None) {
-        if (!PyArray_Check(rc_raw_o)) { PyErr_SetString(PyExc_TypeError, "reward_components_raw must be a NumPy array"); return NULL; }
-        rc_raw_arr = (PyArrayObject *)rc_raw_o;
-        if (!PyArray_ISCONTIGUOUS(rc_raw_arr) || !PyArray_ISWRITEABLE(rc_raw_arr) ||
-            PyArray_TYPE(rc_raw_arr) != NPY_FLOAT32 || PyArray_NDIM(rc_raw_arr) != 2 ||
-            PyArray_DIM(rc_raw_arr, 1) != REWARD_COMPONENT_COUNT) {
-            PyErr_SetString(PyExc_ValueError, "reward_components_raw must be contiguous writeable 2D float32 (N, REWARD_COMPONENT_COUNT)");
+        if (bbx_check_np_arr(rc_raw_o, "reward_components_raw", 2, 2, NPY_FLOAT32, -1, 1, &rc_raw_arr) < 0) return NULL;
+        if (PyArray_DIM(rc_raw_arr, 1) != REWARD_COMPONENT_COUNT) {
+            PyErr_SetString(PyExc_ValueError, "reward_components_raw must have REWARD_COMPONENT_COUNT columns");
             return NULL;
         }
     }
@@ -4844,156 +3665,25 @@ static PyObject* vec_clone_from_env(PyObject* self, PyObject* args) {
     }
     bbx_ensure_idm_routes(src_vec->envs[0]);
 
-    PyObject* obs_obj = PyTuple_GetItem(args, 1);
-    if (!PyObject_TypeCheck(obs_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Observations must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* observations = (PyArrayObject*)obs_obj;
-    if (!PyArray_ISCONTIGUOUS(observations)) {
-        PyErr_SetString(PyExc_ValueError, "Observations must be contiguous");
-        return NULL;
-    }
-    if (PyArray_NDIM(observations) < 2) {
-        PyErr_SetString(PyExc_ValueError, "Observations must be at least 2D");
-        return NULL;
-    }
-
-    PyObject* act_obj = PyTuple_GetItem(args, 2);
-    if (!PyObject_TypeCheck(act_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Actions must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* actions = (PyArrayObject*)act_obj;
-    if (!PyArray_ISCONTIGUOUS(actions)) {
-        PyErr_SetString(PyExc_ValueError, "Actions must be contiguous");
-        return NULL;
-    }
+    PyArrayObject *observations = NULL, *actions = NULL, *rewards = NULL, *terminals = NULL, *truncations = NULL;
+    PyArrayObject *collision_rewards = NULL, *offroad_rewards = NULL, *goal_rewards = NULL, *goal_distances = NULL;
+    PyArrayObject *jerk_rewards = NULL, *lane_distances = NULL, *lane_alignments = NULL;
+    if (bbx_check_np_arr(PyTuple_GetItem(args, 1), "observations", 2, -1, -1, -1, 0, &observations) < 0 ||
+        bbx_check_np_arr(PyTuple_GetItem(args, 2), "actions", 1, -1, -1, -1, 0, &actions) < 0) return NULL;
     if (PyArray_ITEMSIZE(actions) == sizeof(double)) {
         PyErr_SetString(PyExc_ValueError, "Action tensor passed as float64 (pass np.float32 buffer)");
         return NULL;
     }
-
-    PyObject* rew_obj = PyTuple_GetItem(args, 3);
-    if (!PyObject_TypeCheck(rew_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Rewards must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* rewards = (PyArrayObject*)rew_obj;
-    if (!PyArray_ISCONTIGUOUS(rewards)) {
-        PyErr_SetString(PyExc_ValueError, "Rewards must be contiguous");
-        return NULL;
-    }
-    if (PyArray_NDIM(rewards) != 1) {
-        PyErr_SetString(PyExc_ValueError, "Rewards must be 1D");
-        return NULL;
-    }
-
-    PyObject* term_obj = PyTuple_GetItem(args, 4);
-    if (!PyObject_TypeCheck(term_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Terminals must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* terminals = (PyArrayObject*)term_obj;
-    if (!PyArray_ISCONTIGUOUS(terminals)) {
-        PyErr_SetString(PyExc_ValueError, "Terminals must be contiguous");
-        return NULL;
-    }
-    if (PyArray_NDIM(terminals) != 1) {
-        PyErr_SetString(PyExc_ValueError, "Terminals must be 1D");
-        return NULL;
-    }
-
-    PyObject* trunc_obj = PyTuple_GetItem(args, 5);
-    if (!PyObject_TypeCheck(trunc_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Truncations must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* truncations = (PyArrayObject*)trunc_obj;
-    if (!PyArray_ISCONTIGUOUS(truncations)) {
-        PyErr_SetString(PyExc_ValueError, "Truncations must be contiguous");
-        return NULL;
-    }
-    if (PyArray_NDIM(truncations) != 1) {
-        PyErr_SetString(PyExc_ValueError, "Truncations must be 1D");
-        return NULL;
-    }
-
-    // Decomposed rewards arrays
-    PyObject* coll_rew_obj = PyTuple_GetItem(args, 6);
-    if (!PyObject_TypeCheck(coll_rew_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "collision_rewards must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* collision_rewards = (PyArrayObject*)coll_rew_obj;
-    if (!PyArray_ISCONTIGUOUS(collision_rewards) || PyArray_NDIM(collision_rewards) != 1) {
-        PyErr_SetString(PyExc_ValueError, "collision_rewards must be contiguous 1D");
-        return NULL;
-    }
-
-    PyObject* offr_rew_obj = PyTuple_GetItem(args, 7);
-    if (!PyObject_TypeCheck(offr_rew_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "offroad_rewards must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* offroad_rewards = (PyArrayObject*)offr_rew_obj;
-    if (!PyArray_ISCONTIGUOUS(offroad_rewards) || PyArray_NDIM(offroad_rewards) != 1) {
-        PyErr_SetString(PyExc_ValueError, "offroad_rewards must be contiguous 1D");
-        return NULL;
-    }
-
-    PyObject* goal_rew_obj = PyTuple_GetItem(args, 8);
-    if (!PyObject_TypeCheck(goal_rew_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "goal_rewards must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* goal_rewards = (PyArrayObject*)goal_rew_obj;
-    if (!PyArray_ISCONTIGUOUS(goal_rewards) || PyArray_NDIM(goal_rewards) != 1) {
-        PyErr_SetString(PyExc_ValueError, "goal_rewards must be contiguous 1D");
-        return NULL;
-    }
-
-    PyObject* goal_dist_obj = PyTuple_GetItem(args, 9);
-    if (!PyObject_TypeCheck(goal_dist_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "goal_distances must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* goal_distances = (PyArrayObject*)goal_dist_obj;
-    if (!PyArray_ISCONTIGUOUS(goal_distances) || PyArray_NDIM(goal_distances) != 1) {
-        PyErr_SetString(PyExc_ValueError, "goal_distances must be contiguous 1D");
-        return NULL;
-    }
-
-    PyObject* jerk_rew_obj = PyTuple_GetItem(args, 10);
-    if (!PyObject_TypeCheck(jerk_rew_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "jerk_rewards must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* jerk_rewards = (PyArrayObject*)jerk_rew_obj;
-    if (!PyArray_ISCONTIGUOUS(jerk_rewards) || PyArray_NDIM(jerk_rewards) != 1) {
-        PyErr_SetString(PyExc_ValueError, "jerk_rewards must be contiguous 1D");
-        return NULL;
-    }
-
-    PyObject* lane_dist_obj = PyTuple_GetItem(args, 11);
-    if (!PyObject_TypeCheck(lane_dist_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "lane_distances must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* lane_distances = (PyArrayObject*)lane_dist_obj;
-    if (!PyArray_ISCONTIGUOUS(lane_distances) || PyArray_NDIM(lane_distances) != 1) {
-        PyErr_SetString(PyExc_ValueError, "lane_distances must be contiguous 1D");
-        return NULL;
-    }
-
-    PyObject* lane_align_obj = PyTuple_GetItem(args, 12);
-    if (!PyObject_TypeCheck(lane_align_obj, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "lane_alignments must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject* lane_alignments = (PyArrayObject*)lane_align_obj;
-    if (!PyArray_ISCONTIGUOUS(lane_alignments) || PyArray_NDIM(lane_alignments) != 1) {
-        PyErr_SetString(PyExc_ValueError, "lane_alignments must be contiguous 1D");
+    if (bbx_check_np_arr(PyTuple_GetItem(args, 3), "rewards", 1, 1, -1, -1, 0, &rewards) < 0 ||
+        bbx_check_np_arr(PyTuple_GetItem(args, 4), "terminals", 1, 1, -1, -1, 0, &terminals) < 0 ||
+        bbx_check_np_arr(PyTuple_GetItem(args, 5), "truncations", 1, 1, -1, -1, 0, &truncations) < 0 ||
+        bbx_check_np_arr(PyTuple_GetItem(args, 6), "collision_rewards", 1, 1, -1, -1, 0, &collision_rewards) < 0 ||
+        bbx_check_np_arr(PyTuple_GetItem(args, 7), "offroad_rewards", 1, 1, -1, -1, 0, &offroad_rewards) < 0 ||
+        bbx_check_np_arr(PyTuple_GetItem(args, 8), "goal_rewards", 1, 1, -1, -1, 0, &goal_rewards) < 0 ||
+        bbx_check_np_arr(PyTuple_GetItem(args, 9), "goal_distances", 1, 1, -1, -1, 0, &goal_distances) < 0 ||
+        bbx_check_np_arr(PyTuple_GetItem(args, 10), "jerk_rewards", 1, 1, -1, -1, 0, &jerk_rewards) < 0 ||
+        bbx_check_np_arr(PyTuple_GetItem(args, 11), "lane_distances", 1, 1, -1, -1, 0, &lane_distances) < 0 ||
+        bbx_check_np_arr(PyTuple_GetItem(args, 12), "lane_alignments", 1, 1, -1, -1, 0, &lane_alignments) < 0) {
         return NULL;
     }
 
@@ -5585,39 +4275,6 @@ static PyObject* vec_set_positions(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
-// Get ego agent (action_idx=0) speed and heading for all envs
-// Args: vec_handle, speeds_out (numpy float32), headings_out (numpy float32)
-static PyObject* vec_get_ego_state(PyObject* self, PyObject* args) {
-    if (PyTuple_Size(args) != 3) {
-        PyErr_SetString(PyExc_TypeError, "vec_get_ego_state requires 3 arguments: vec_handle, speeds_out, headings_out");
-        return NULL;
-    }
-
-    VecEnv* vec = unpack_vecenv(args);
-    if (!vec) return NULL;
-
-    PyArrayObject* speeds_arr = (PyArrayObject*)PyTuple_GetItem(args, 1);
-    PyArrayObject* headings_arr = (PyArrayObject*)PyTuple_GetItem(args, 2);
-    float* speeds = (float*)PyArray_DATA(speeds_arr);
-    float* headings = (float*)PyArray_DATA(headings_arr);
-
-    for (int i = 0; i < vec->num_envs; i++) {
-        Drive* env = vec->envs[i];
-        if (!env) continue;
-        if (env->active_agent_count <= 0) {
-            speeds[i] = 0.0f;
-            headings[i] = 0.0f;
-            continue;
-        }
-        int agent_idx = env->active_agent_indices[0];
-        Entity* e = &env->entities[agent_idx];
-        speeds[i] = sqrtf(e->vx * e->vx + e->vy * e->vy);
-        headings[i] = e->heading;
-    }
-
-    Py_RETURN_NONE;
-}
-
 // ============================================================================
 // BehaviorBenchX Fast-Path Bindings (algo_exact)
 // ============================================================================
@@ -5632,6 +4289,62 @@ static PyObject* vec_get_ego_state(PyObject* self, PyObject* args) {
 //   9: out_coll (f32[N]), 10: out_offr (f32[N]), 11: out_jerk (f32[N]),
 //   12: out_speed (f32[N]), 13: out_lane_dist (f32[N]), 14: out_init_gd (f32[N]),
 //   15: out_final_gd (f32[N]), 16: out_trajs (f32[N, H+1, 2] or None)
+static inline void bbx_apply_ro_route(Entity* ego, RouteData* ro_route, int ro_route_progress) {
+    if (ego->route_data != ro_route) {
+        free_entity_routes(ego);
+        ego->route_data = route_data_retain(ro_route);
+        ego->route_x = ro_route->x;
+        ego->route_y = ro_route->y;
+        ego->route_heading = ro_route->heading;
+        ego->route_size = ro_route->size;
+        ego->route_cap = ro_route->size;
+    }
+    ego->route_progress = ro_route_progress;
+}
+
+static inline void bbx_pdm_record_traj_step(
+        float* out_trajs, int idx, int traj_H1, int t, int done_flag, float ex, float ey) {
+    if (!out_trajs) return;
+    float* tr = out_trajs + (size_t)idx * traj_H1 * 2;
+    if (done_flag) {
+        tr[(t + 1) * 2] = tr[t * 2];
+        tr[(t + 1) * 2 + 1] = tr[t * 2 + 1];
+    } else {
+        tr[(t + 1) * 2] = ex;
+        tr[(t + 1) * 2 + 1] = ey;
+    }
+}
+
+static inline void bbx_pdm_fill_traj_tail(float* out_trajs, int idx, int traj_H1, int t, int effective_H) {
+    if (!out_trajs) return;
+    float* tr = out_trajs + (size_t)idx * traj_H1 * 2;
+    float fx = tr[(t + 1) * 2];
+    float fy = tr[(t + 1) * 2 + 1];
+    for (int rem = t + 1; rem < effective_H; rem++) {
+        tr[(rem + 1) * 2] = fx;
+        tr[(rem + 1) * 2 + 1] = fy;
+    }
+}
+
+static inline void bbx_pdm_accum_metrics(
+        const Entity* ego, int prev_done, float target_speed_norm,
+        float c_rew, float o_rew, float j_rew, float l_dist, float g_dist,
+        float* tot_coll, float* tot_offr, float* tot_jerk,
+        float* tot_lane_dist, float* tot_speed, float* final_gd) {
+    *tot_coll += c_rew;
+    *tot_offr += o_rew;
+    if (!prev_done) {
+        *tot_jerk += j_rew;
+        *tot_lane_dist += l_dist;
+        *final_gd = g_dist;
+        float speed_mag = sqrtf(ego->vx * ego->vx + ego->vy * ego->vy);
+        float v_dot = ego->vx * ego->heading_x + ego->vy * ego->heading_y;
+        if (copysignf(speed_mag, v_dot) / MAX_SPEED > target_speed_norm) {
+            *tot_speed += -1.0f;
+        }
+    }
+}
+
 static void bbx_rollout_pdm_core(
     Drive** envs,
     int n_clones,
@@ -6236,16 +4949,7 @@ static void bbx_rollout_pdm_core(
             ego->idm_target_velocity = velocities[idx];
             ego->idm_lateral_offset = offsets[idx];
             if (ro_route != NULL) {
-                if (ego->route_data != ro_route) {
-                    free_entity_routes(ego);
-                    ego->route_data = route_data_retain(ro_route);
-                    ego->route_x = ro_route->x;
-                    ego->route_y = ro_route->y;
-                    ego->route_heading = ro_route->heading;
-                    ego->route_size = ro_route->size;
-                    ego->route_cap = ro_route->size;
-                }
-                ego->route_progress = ro_route_progress;
+                bbx_apply_ro_route(ego, ro_route, ro_route_progress);
             } else if (ego_route_rebuilt) {
                 free_entity_routes(ego);
                 ego->route_progress = 0;
@@ -6314,16 +5018,7 @@ static void bbx_rollout_pdm_core(
                             tot_speed += -1.0f;
                         }
                     }
-                    if (out_trajs) {
-                        float* tr = out_trajs + (size_t)idx * traj_H1 * 2;
-                        if (done_flag) {
-                            tr[(t + 1) * 2] = tr[t * 2];
-                            tr[(t + 1) * 2 + 1] = tr[t * 2 + 1];
-                        } else {
-                            tr[(t + 1) * 2] = ego->x;
-                            tr[(t + 1) * 2 + 1] = ego->y;
-                        }
-                    }
+                    bbx_pdm_record_traj_step(out_trajs, idx, traj_H1, t, done_flag, ego->x, ego->y);
                     continue;
                 }
 
@@ -6453,43 +5148,17 @@ static void bbx_rollout_pdm_core(
                 if (term_ego || trunc_ego) {
                     done_flag = 1;
                 }
-                tot_coll += c_rew;
-                tot_offr += o_rew;
-                if (!prev_done) {
-                    tot_jerk += j_rew;
-                    tot_lane_dist += l_dist;
-                    final_gd = g_dist;
-                    float speed_mag = sqrtf(ego->vx * ego->vx + ego->vy * ego->vy);
-                    float v_dot = ego->vx * ego->heading_x + ego->vy * ego->heading_y;
-                    if (copysignf(speed_mag, v_dot) / MAX_SPEED > target_speed_norm) {
-                        tot_speed += -1.0f;
-                    }
-                }
-                if (out_trajs) {
-                    float* tr = out_trajs + (size_t)idx * traj_H1 * 2;
-                    if (done_flag) {
-                        tr[(t + 1) * 2] = tr[t * 2];
-                        tr[(t + 1) * 2 + 1] = tr[t * 2 + 1];
-                    } else {
-                        tr[(t + 1) * 2] = ego->x;
-                        tr[(t + 1) * 2 + 1] = ego->y;
-                    }
-                }
+                bbx_pdm_accum_metrics(
+                    ego, prev_done, target_speed_norm, c_rew, o_rew, j_rew, l_dist, g_dist,
+                    &tot_coll, &tot_offr, &tot_jerk, &tot_lane_dist, &tot_speed, &final_gd);
+                bbx_pdm_record_traj_step(out_trajs, idx, traj_H1, t, done_flag, ego->x, ego->y);
                 if (env->goal_distances) env->goal_distances[ego_action_idx] = g_dist;
                 if (done_flag && !any_bg_reset &&
                     (ego->removed == 1 || (ego->stopped == 1 && env->termination_mode == 0))) {
                     if (env->goal_distances && t + 1 < effective_H) {
                         env->goal_distances[ego_action_idx] = 0.0f;
                     }
-                    if (out_trajs) {
-                        float* tr = out_trajs + (size_t)idx * traj_H1 * 2;
-                        float fx = tr[(t + 1) * 2];
-                        float fy = tr[(t + 1) * 2 + 1];
-                        for (int rem = t + 1; rem < effective_H; rem++) {
-                            tr[(rem + 1) * 2] = fx;
-                            tr[(rem + 1) * 2 + 1] = fy;
-                        }
-                    }
+                    bbx_pdm_fill_traj_tail(out_trajs, idx, traj_H1, t, effective_H);
                     break;
                 }
             }
@@ -6516,16 +5185,7 @@ static void bbx_rollout_pdm_core(
                 ego->idm_target_velocity = velocities[idx];
                 ego->idm_lateral_offset = offsets[idx];
                 if (ro_route != NULL) {
-                    if (ego->route_data != ro_route) {
-                        free_entity_routes(ego);
-                        ego->route_data = route_data_retain(ro_route);
-                        ego->route_x = ro_route->x;
-                        ego->route_y = ro_route->y;
-                        ego->route_heading = ro_route->heading;
-                        ego->route_size = ro_route->size;
-                        ego->route_cap = ro_route->size;
-                    }
-                    ego->route_progress = ro_route_progress;
+                    bbx_apply_ro_route(ego, ro_route, ro_route_progress);
                 } else if (ego_route_rebuilt) {
                     free_entity_routes(ego);
                     ego->route_progress = 0;
@@ -6584,34 +5244,13 @@ static void bbx_rollout_pdm_core(
                 float j_rew = env->jerk_rewards ? env->jerk_rewards[ego_action_idx] : 0.0f;
                 float l_dist = env->lane_distances ? env->lane_distances[ego_action_idx] : 0.0f;
 
-                tot_coll += c_rew;
-                tot_offr += o_rew;
-
-                if (!prev_done) {
-                    tot_jerk += j_rew;
-                    tot_lane_dist += l_dist;
-                    final_gd = g_dist;
-
-                    // Bit-exact signed_speed / MAX_SPEED matching compute_observations obs[2]
-                    Entity* ego = &env->entities[ego_ent_idx];
-                    float speed_mag = sqrtf(ego->vx * ego->vx + ego->vy * ego->vy);
-                    float v_dot = ego->vx * ego->heading_x + ego->vy * ego->heading_y;
-                    float signed_spd_norm = copysignf(speed_mag, v_dot) / MAX_SPEED;
-                    if (signed_spd_norm > target_speed_norm) {
-                        tot_speed += -1.0f;
-                    }
-                }
-
-                if (out_trajs) {
-                    float* tr = out_trajs + (size_t)idx * traj_H1 * 2;
-                    if (done_flag) {
-                        tr[(t + 1) * 2]     = tr[t * 2];
-                        tr[(t + 1) * 2 + 1] = tr[t * 2 + 1];
-                    } else {
-                        tr[(t + 1) * 2]     = env->entities[ego_ent_idx].x;
-                        tr[(t + 1) * 2 + 1] = env->entities[ego_ent_idx].y;
-                    }
-                }
+                bbx_pdm_accum_metrics(
+                    &env->entities[ego_ent_idx], prev_done, target_speed_norm,
+                    c_rew, o_rew, j_rew, l_dist, g_dist,
+                    &tot_coll, &tot_offr, &tot_jerk, &tot_lane_dist, &tot_speed, &final_gd);
+                bbx_pdm_record_traj_step(
+                    out_trajs, idx, traj_H1, t, done_flag,
+                    env->entities[ego_ent_idx].x, env->entities[ego_ent_idx].y);
 
                 if (done_flag && env->termination_mode == 0 &&
                     (env->timestep + (effective_H - 1 - t) < env->episode_length) &&
@@ -6619,15 +5258,7 @@ static void bbx_rollout_pdm_core(
                     if (env->goal_distances && t + 1 < effective_H) {
                         env->goal_distances[ego_action_idx] = 0.0f;
                     }
-                    if (out_trajs) {
-                        float* tr = out_trajs + (size_t)idx * traj_H1 * 2;
-                        float fx = tr[(t + 1) * 2];
-                        float fy = tr[(t + 1) * 2 + 1];
-                        for (int rem = t + 1; rem < effective_H; rem++) {
-                            tr[(rem + 1) * 2]     = fx;
-                            tr[(rem + 1) * 2 + 1] = fy;
-                        }
-                    }
+                    bbx_pdm_fill_traj_tail(out_trajs, idx, traj_H1, t, effective_H);
                     break;
                 }
             }
@@ -7608,15 +6239,7 @@ static int bbx_run_eval_episode_pdm_core(
             ego->idm_lateral_offset = offsets[best_idx];
             if (prev_m != MOVEMENT_IDM || ego->route_size == 0) {
                 if (step_ro_route != NULL) {
-                    if (ego->route_data != step_ro_route) {
-                        free_entity_routes(ego);
-                        ego->route_data = route_data_retain(step_ro_route);
-                        ego->route_x = step_ro_route->x;
-                        ego->route_y = step_ro_route->y;
-                        ego->route_heading = step_ro_route->heading;
-                        ego->route_size = step_ro_route->size;
-                        ego->route_cap = step_ro_route->size;
-                    }
+                    bbx_apply_ro_route(ego, step_ro_route, ego->route_progress);
                 } else {
                     build_route_for_agent(env, ego_ent_idx);
                 }
@@ -7967,44 +6590,38 @@ static void bbx_eval_batch_map_cb(int task_i, int worker_id, void* ctx_v) {
 
     // Extract ego_info matching Evaluator._finalize_c_episode_result bit-for-bit
     int vec_log_nonempty = (out->ep.has_vec_log && env.log.n >= (float)env.num_agents);
-    if (vec_log_nonempty) {
-        if (ego_action_idx == 0) {
-            Log agg = env.log;
-            int nkeys = (int)(sizeof(Log) / sizeof(float));
-            float inv_n = agg.n;
-            for (int k = 0; k < nkeys; k++) {
-                ((float*)&agg)[k] /= inv_n;
-            }
-            out->has_ego_info = 1;
-            out->log_completion_rate = agg.completion_rate;
-            out->log_collision_rate = agg.collision_rate;
-            out->log_offroad_rate = agg.offroad_rate;
-            out->log_episode_return = agg.episode_return;
-            out->log_score = agg.score;
-            out->log_lane_alignment_rate = agg.lane_alignment_rate;
-            out->log_lane_distance_count = agg.lane_distance_count;
-            out->log_comfort_violations = agg.comfort_violations;
-            out->log_lane_aligned_steps = agg.lane_aligned_steps;
-            out->log_lane_distance_avg = (agg.lane_distance_count > 0.0f) ? (agg.lane_distance_avg / agg.lane_distance_count) : 0.0f;
-        } else {
-            // Exact parity with evaluator.py:487: len(infos)==1 <= ego_agent_idx -> ego_info=infos (list, not dict)
-            out->has_ego_info = 0;
-        }
+    if (vec_log_nonempty && ego_action_idx != 0) {
+        // Exact parity with evaluator.py:487: len(infos)==1 <= ego_agent_idx -> ego_info=infos (list, not dict)
+        out->has_ego_info = 0;
     } else {
-        const Log* alog = &env.logs[ego_action_idx];
-        const Entity* ego = &env.entities[env.active_agent_indices[ego_action_idx]];
+        Log src_log;
+        const Log* lp = NULL;
+        float comp_rate = 0.0f, score_val = -1.0f;
+        if (vec_log_nonempty) {
+            src_log = env.log;
+            int nkeys = (int)(sizeof(Log) / sizeof(float));
+            float inv_n = src_log.n;
+            for (int k = 0; k < nkeys; k++) ((float*)&src_log)[k] /= inv_n;
+            lp = &src_log;
+            comp_rate = src_log.completion_rate;
+            score_val = src_log.score;
+        } else {
+            lp = &env.logs[ego_action_idx];
+            const Entity* ego = &env.entities[env.active_agent_indices[ego_action_idx]];
+            comp_rate = (ego->goals_sampled_this_episode > 0.0f)
+                ? (ego->goals_reached_this_episode / ego->goals_sampled_this_episode) : 0.0f;
+        }
         out->has_ego_info = 1;
-        out->log_completion_rate = (ego->goals_sampled_this_episode > 0.0f)
-            ? (ego->goals_reached_this_episode / ego->goals_sampled_this_episode) : 0.0f;
-        out->log_collision_rate = alog->collision_rate;
-        out->log_offroad_rate = alog->offroad_rate;
-        out->log_episode_return = alog->episode_return;
-        out->log_score = -1.0f;  // vec_get_agent_log does not populate "score"
-        out->log_lane_alignment_rate = alog->lane_alignment_rate;
-        out->log_lane_distance_count = alog->lane_distance_count;
-        out->log_comfort_violations = alog->comfort_violations;
-        out->log_lane_aligned_steps = alog->lane_aligned_steps;
-        out->log_lane_distance_avg = (alog->lane_distance_count > 0.0f) ? (alog->lane_distance_avg / alog->lane_distance_count) : 0.0f;
+        out->log_completion_rate = comp_rate;
+        out->log_collision_rate = lp->collision_rate;
+        out->log_offroad_rate = lp->offroad_rate;
+        out->log_episode_return = lp->episode_return;
+        out->log_score = score_val;
+        out->log_lane_alignment_rate = lp->lane_alignment_rate;
+        out->log_lane_distance_count = lp->lane_distance_count;
+        out->log_comfort_violations = lp->comfort_violations;
+        out->log_lane_aligned_steps = lp->lane_aligned_steps;
+        out->log_lane_distance_avg = (lp->lane_distance_count > 0.0f) ? (lp->lane_distance_avg / lp->lane_distance_count) : 0.0f;
     }
 
     if (out->ep.had_collision && out->ep.col_valid_rows && env.map_asset) {
@@ -8460,31 +7077,28 @@ static inline void bbx_fill_valid_row(const float *xs, uint8_t *vs, int sim_step
     }
 }
 
-static void bbx_rollout_det_prep_cb(int e, void *ctx_v) {
-    BbxRolloutDetCtx *c = (BbxRolloutDetCtx *)ctx_v;
-    Drive *env = (Drive *)c->vec->envs[e];
-    if (!env) return;
-
+static void bbx_rollout_reset_env(
+        Drive *env, int movement_mode, float idm_tv, float idm_min_gap,
+        float idm_headway, float idm_accel, float idm_decel) {
     c_reset(env);
-    if (c->movement_mode == MOVEMENT_IDM) {
-        env->idm_min_gap = c->idm_min_gap;
-        env->idm_headway_time = c->idm_headway;
-        env->idm_accel_max = c->idm_accel;
-        env->idm_decel_max = c->idm_decel;
+    if (movement_mode == MOVEMENT_IDM) {
+        env->idm_min_gap = idm_min_gap;
+        env->idm_headway_time = idm_headway;
+        env->idm_accel_max = idm_accel;
+        env->idm_decel_max = idm_decel;
         for (int a = 0; a < env->active_agent_count; a++) {
             int agent_idx = env->active_agent_indices[a];
             Entity *ent = &env->entities[agent_idx];
             int prev_mode = ent->movement_mode;
             ent->movement_mode = MOVEMENT_IDM;
-            ent->idm_target_velocity = c->idm_tv;
+            ent->idm_target_velocity = idm_tv;
             if (prev_mode != MOVEMENT_IDM || ent->route_size == 0) {
                 build_route_for_agent(env, agent_idx);
             }
         }
-    } else if (c->movement_mode == 0) {
+    } else if (movement_mode == 0) {
         for (int a = 0; a < env->active_agent_count; a++) {
-            int agent_idx = env->active_agent_indices[a];
-            env->entities[agent_idx].movement_mode = MOVEMENT_DYNAMICS;
+            env->entities[env->active_agent_indices[a]].movement_mode = MOVEMENT_DYNAMICS;
         }
     }
     if (env->actions && env->active_agent_count > 0) {
@@ -8493,6 +7107,34 @@ static void bbx_rollout_det_prep_cb(int e, void *ctx_v) {
             : (size_t)env->active_agent_count * sizeof(int);
         memset(env->actions, 0, act_bytes);
     }
+}
+
+static void bbx_rollout_record_env_r(
+        Drive *env, int r, int base, int limit, int out_R, int out_S, int sim_steps,
+        float *x_out, float *y_out, float *z_out, float *h_out, int *id_out) {
+    for (int s = 0; s < sim_steps; s++) {
+        float wmx = env->world_mean_x;
+        float wmy = env->world_mean_y;
+        for (int a = 0; a < limit; a++) {
+            int agent_idx = env->active_agent_indices[a];
+            const Entity *ag = &env->entities[agent_idx];
+            size_t dst = ((size_t)(base + a) * (size_t)out_R + (size_t)r) * (size_t)out_S + (size_t)s;
+            x_out[dst] = ag->removed ? -10000.0f : (ag->x + wmx);
+            y_out[dst] = ag->removed ? -10000.0f : (ag->y + wmy);
+            z_out[dst] = ag->removed ? 0.0f : ag->z;
+            h_out[dst] = ag->removed ? 0.0f : ag->heading;
+            id_out[dst] = get_track_id_or_placeholder(env, agent_idx);
+        }
+        c_step(env);
+    }
+}
+
+static void bbx_rollout_det_prep_cb(int e, void *ctx_v) {
+    BbxRolloutDetCtx *c = (BbxRolloutDetCtx *)ctx_v;
+    Drive *env = (Drive *)c->vec->envs[e];
+    if (!env) return;
+    bbx_rollout_reset_env(
+        env, c->movement_mode, c->idm_tv, c->idm_min_gap, c->idm_headway, c->idm_accel, c->idm_decel);
 }
 
 static void bbx_rollout_det_sim_cb(int e, void *ctx_v) {
@@ -8505,41 +7147,13 @@ static void bbx_rollout_det_sim_cb(int e, void *ctx_v) {
     int limit = (base + na <= c->max_agents_out) ? na : (c->max_agents_out - base);
     if (limit < 0) limit = 0;
 
-    int out_R = c->out_R;
-    int out_S = c->out_S;
-    int sim_steps = c->sim_steps;
-    int num_rollouts = c->num_rollouts;
-    float *x_out = c->x_out;
-    float *y_out = c->y_out;
-    float *z_out = c->z_out;
-    float *h_out = c->h_out;
+    int out_R = c->out_R, out_S = c->out_S, sim_steps = c->sim_steps, num_rollouts = c->num_rollouts;
+    float *x_out = c->x_out, *y_out = c->y_out, *z_out = c->z_out, *h_out = c->h_out;
     int *id_out = c->id_out;
     uint8_t *valid_out = c->valid_out;
     int valid_R = c->valid_R;
 
-    for (int s = 0; s < sim_steps; s++) {
-        float wmx = env->world_mean_x;
-        float wmy = env->world_mean_y;
-        for (int a = 0; a < limit; a++) {
-            int agent_idx = env->active_agent_indices[a];
-            const Entity *ag = &env->entities[agent_idx];
-            size_t dst = ((size_t)(base + a) * (size_t)out_R) * (size_t)out_S + (size_t)s;
-            if (ag->removed) {
-                x_out[dst] = -10000.0f;
-                y_out[dst] = -10000.0f;
-                z_out[dst] = 0.0f;
-                h_out[dst] = 0.0f;
-                id_out[dst] = get_track_id_or_placeholder(env, agent_idx);
-            } else {
-                x_out[dst] = ag->x + wmx;
-                y_out[dst] = ag->y + wmy;
-                z_out[dst] = ag->z;
-                h_out[dst] = ag->heading;
-                id_out[dst] = get_track_id_or_placeholder(env, agent_idx);
-            }
-        }
-        c_step(env);
-    }
+    bbx_rollout_record_env_r(env, 0, base, limit, out_R, out_S, sim_steps, x_out, y_out, z_out, h_out, id_out);
 
     size_t s_fbytes = (size_t)sim_steps * sizeof(float);
     size_t s_ibytes = (size_t)sim_steps * sizeof(int);
@@ -8823,34 +7437,7 @@ static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args) {
                 Drive* env = (Drive*)vec->envs[e];
                 if (!env) continue;
                 srand(e + seed * N);
-                c_reset(env);
-                if (movement_mode == MOVEMENT_IDM) {
-                    env->idm_min_gap = idm_min_gap;
-                    env->idm_headway_time = idm_headway;
-                    env->idm_accel_max = idm_accel;
-                    env->idm_decel_max = idm_decel;
-                    for (int a = 0; a < env->active_agent_count; a++) {
-                        int agent_idx = env->active_agent_indices[a];
-                        Entity* ent = &env->entities[agent_idx];
-                        int prev_mode = ent->movement_mode;
-                        ent->movement_mode = MOVEMENT_IDM;
-                        ent->idm_target_velocity = idm_tv;
-                        if (prev_mode != MOVEMENT_IDM || ent->route_size == 0) {
-                            build_route_for_agent(env, agent_idx);
-                        }
-                    }
-                } else if (movement_mode == 0) {
-                    for (int a = 0; a < env->active_agent_count; a++) {
-                        int agent_idx = env->active_agent_indices[a];
-                        env->entities[agent_idx].movement_mode = MOVEMENT_DYNAMICS;
-                    }
-                }
-                if (env->actions && env->active_agent_count > 0) {
-                    size_t act_bytes = (env->action_type == 1)
-                        ? (size_t)env->active_agent_count * 2 * sizeof(float)
-                        : (size_t)env->active_agent_count * sizeof(int);
-                    memset(env->actions, 0, act_bytes);
-                }
+                bbx_rollout_reset_env(env, movement_mode, idm_tv, idm_min_gap, idm_headway, idm_accel, idm_decel);
             }
             for (int e = 0; e < N; e++) {
                 Drive* env = (Drive*)vec->envs[e];
@@ -8859,29 +7446,7 @@ static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args) {
                 int na = env->active_agent_count;
                 int limit = (base + na <= max_agents_out) ? na : (max_agents_out - base);
                 if (limit < 0) limit = 0;
-                for (int s = 0; s < sim_steps; s++) {
-                    float wmx = env->world_mean_x;
-                    float wmy = env->world_mean_y;
-                    for (int a = 0; a < limit; a++) {
-                        int agent_idx = env->active_agent_indices[a];
-                        const Entity* ag = &env->entities[agent_idx];
-                        size_t dst = ((size_t)(base + a) * (size_t)out_R + (size_t)r) * (size_t)out_S + (size_t)s;
-                        if (ag->removed) {
-                            x_out[dst] = -10000.0f;
-                            y_out[dst] = -10000.0f;
-                            z_out[dst] = 0.0f;
-                            h_out[dst] = 0.0f;
-                            id_out[dst] = get_track_id_or_placeholder(env, agent_idx);
-                        } else {
-                            x_out[dst] = ag->x + wmx;
-                            y_out[dst] = ag->y + wmy;
-                            z_out[dst] = ag->z;
-                            h_out[dst] = ag->heading;
-                            id_out[dst] = get_track_id_or_placeholder(env, agent_idx);
-                        }
-                    }
-                    c_step(env);
-                }
+                bbx_rollout_record_env_r(env, r, base, limit, out_R, out_S, sim_steps, x_out, y_out, z_out, h_out, id_out);
                 if (valid_out) {
                     for (int a = 0; a < limit; a++) {
                         size_t row = ((size_t)(base + a) * (size_t)out_R + (size_t)r) * (size_t)out_S;
@@ -10004,22 +8569,10 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
             if (!rows[r]) ok = 0;
         }
         Py_DECREF(floats_2d);
-
-        PyObject *p_sid = NULL, *p_typ = NULL, *p_oid = NULL, *p_w = NULL, *p_l = NULL, *p_h = NULL, *p_mae = NULL;
         if (ok) {
-            p_sid = PyLong_FromLong((long)scenario_id);
-            p_typ = PyLong_FromLong((long)obj_type);
-            p_oid = PyLong_FromLong((long)obj_id);
-            p_w = PyFloat_FromDouble((double)f6[0]);
-            p_l = PyFloat_FromDouble((double)f6[1]);
-            p_h = PyFloat_FromDouble((double)f6[2]);
-            p_mae = PyLong_FromLong((long)mark_as_expert);
-            ok = (p_sid && p_typ && p_oid && p_w && p_l && p_h && p_mae);
-        }
-        if (ok) {
-            ok = (PyDict_SetItem(od, K.scenario_id, p_sid) == 0 &&
-                  PyDict_SetItem(od, K.type, p_typ) == 0 &&
-                  PyDict_SetItem(od, K.id, p_oid) == 0 &&
+            ok = (bbx_dict_set_new(od, K.scenario_id, PyLong_FromLong((long)scenario_id)) == 0 &&
+                  bbx_dict_set_new(od, K.type, PyLong_FromLong((long)obj_type)) == 0 &&
+                  bbx_dict_set_new(od, K.id, PyLong_FromLong((long)obj_id)) == 0 &&
                   PyDict_SetItem(od, K.traj_x, rows[0]) == 0 &&
                   PyDict_SetItem(od, K.traj_y, rows[1]) == 0 &&
                   PyDict_SetItem(od, K.traj_z, rows[2]) == 0 &&
@@ -10028,17 +8581,15 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
                   PyDict_SetItem(od, K.traj_vz, rows[5]) == 0 &&
                   PyDict_SetItem(od, K.traj_heading, rows[6]) == 0 &&
                   PyDict_SetItem(od, K.traj_valid, traj_valid) == 0 &&
-                  PyDict_SetItem(od, K.width, p_w) == 0 &&
-                  PyDict_SetItem(od, K.length, p_l) == 0 &&
-                  PyDict_SetItem(od, K.height, p_h) == 0 &&
+                  bbx_dict_set_new(od, K.width, PyFloat_FromDouble((double)f6[0])) == 0 &&
+                  bbx_dict_set_new(od, K.length, PyFloat_FromDouble((double)f6[1])) == 0 &&
+                  bbx_dict_set_new(od, K.height, PyFloat_FromDouble((double)f6[2])) == 0 &&
                   PyDict_SetItem(od, K.goal_position, goal_pos) == 0 &&
-                  PyDict_SetItem(od, K.mark_as_expert, p_mae) == 0);
+                  bbx_dict_set_new(od, K.mark_as_expert, PyLong_FromLong((long)mark_as_expert)) == 0);
         }
         for (int r = 0; r < 7; r++) Py_XDECREF(rows[r]);
         Py_DECREF(traj_valid);
         Py_DECREF(goal_pos);
-        Py_XDECREF(p_sid); Py_XDECREF(p_typ); Py_XDECREF(p_oid);
-        Py_XDECREF(p_w); Py_XDECREF(p_l); Py_XDECREF(p_h); Py_XDECREF(p_mae);
         if (!ok) { Py_XDECREF(od); goto fail; }
         PyList_SET_ITEM(py_objects, i, od);
     }
@@ -10104,19 +8655,15 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
         p += (size_t)num_exit_lanes * 4u;
 
         PyObject* rd = PyDict_New();
-        PyObject* p_sid = PyLong_FromLong((long)scenario_id);
-        PyObject* p_typ = PyLong_FromLong((long)road_type);
-        PyObject* p_rid = PyLong_FromLong((long)road_id);
-        int ok = (rd && p_sid && p_typ && p_rid &&
-                  PyDict_SetItem(rd, K.scenario_id, p_sid) == 0 &&
-                  PyDict_SetItem(rd, K.type, p_typ) == 0 &&
-                  PyDict_SetItem(rd, K.id, p_rid) == 0 &&
+        int ok = (rd != NULL &&
+                  bbx_dict_set_new(rd, K.scenario_id, PyLong_FromLong((long)scenario_id)) == 0 &&
+                  bbx_dict_set_new(rd, K.type, PyLong_FromLong((long)road_type)) == 0 &&
+                  bbx_dict_set_new(rd, K.id, PyLong_FromLong((long)road_id)) == 0 &&
                   PyDict_SetItem(rd, K.polyline_x, px) == 0 &&
                   PyDict_SetItem(rd, K.polyline_y, py) == 0 &&
                   PyDict_SetItem(rd, K.polyline_z, pz) == 0 &&
                   PyDict_SetItem(rd, K.exit_lanes, exit_list) == 0);
         Py_DECREF(px); Py_DECREF(py); Py_DECREF(pz); Py_DECREF(exit_list);
-        Py_XDECREF(p_sid); Py_XDECREF(p_typ); Py_XDECREF(p_rid);
         if (!ok) { Py_XDECREF(rd); goto fail; }
         PyList_SET_ITEM(py_roads, i, rd);
     }
@@ -10124,18 +8671,12 @@ static PyObject* read_binary_scenario_c(PyObject* self, PyObject* args) {
     #undef BBX_BIN_CHECK
 
     ret = PyDict_New();
-    if (!ret) goto fail;
-    {
-        PyObject* p_sdc = PyLong_FromLong((long)sdc_track_index);
-        if (!p_sdc ||
-            PyDict_SetItem(ret, K.sdc_track_index, p_sdc) < 0 ||
-            PyDict_SetItem(ret, K.tracks_to_predict, py_tracks) < 0 ||
-            PyDict_SetItem(ret, K.objects, py_objects) < 0 ||
-            PyDict_SetItem(ret, K.roads, py_roads) < 0) {
-            Py_XDECREF(p_sdc);
-            goto fail;
-        }
-        Py_DECREF(p_sdc);
+    if (!ret ||
+        bbx_dict_set_new(ret, K.sdc_track_index, PyLong_FromLong((long)sdc_track_index)) < 0 ||
+        PyDict_SetItem(ret, K.tracks_to_predict, py_tracks) < 0 ||
+        PyDict_SetItem(ret, K.objects, py_objects) < 0 ||
+        PyDict_SetItem(ret, K.roads, py_roads) < 0) {
+        goto fail;
     }
     Py_DECREF(py_tracks);
     Py_DECREF(py_objects);

@@ -1246,11 +1246,14 @@ def warmup_cache(args):
         print(f"  Done: {len(results)} in {elapsed/60:.1f}min ({errs} errors)")
 
 
-def pretrain(args):
-    """Phase 1: Supervised pretraining on Waymo .bin files (Accelerate-unified)."""
+def _run_prediction_phase(args, *, mode: str):
+    """Unified pretrain / finetune training loop (Accelerate + opt-in PEFT)."""
+    is_finetune = mode == 'finetune'
     config = load_config(args.config)
     model_cfg = config.get('model', {})
     train_cfg = config.setdefault('train', {})
+    finetune_cfg = config.get('finetune', {}) if is_finetune else {}
+    phase_cfg = finetune_cfg if is_finetune else train_cfg
 
     if getattr(args, 'mixed_precision', None) is not None:
         train_cfg['mixed_precision'] = args.mixed_precision
@@ -1259,6 +1262,8 @@ def pretrain(args):
     if getattr(args, 'ce_backend', None) is not None:
         model_cfg['ce_backend'] = args.ce_backend
 
+    peft_settings = _resolve_finetune_peft_settings(finetune_cfg, args=args) if is_finetune else None
+
     accelerator = build_prediction_accelerator(
         config,
         device=train_cfg.get('device', 'cuda'),
@@ -1266,10 +1271,9 @@ def pretrain(args):
     wandb_run = None
     prev_trackio_state = None
     try:
-        max_epochs = int(train_cfg.get('max_epochs', 100))
+        max_epochs = int(phase_cfg.get('max_epochs', 50 if is_finetune else 100))
         traj_eval_interval = int(train_cfg.get('traj_eval_interval', 5))
 
-        # Header-only checkpoint metadata peek for Trackio resume
         resume_ckpt_meta = None
         if args.resume is not None:
             from pufferlib.checkpoints import peek_checkpoint_metadata
@@ -1287,231 +1291,69 @@ def pretrain(args):
                 or resume_ckpt_meta.get('wandb_run_id')
             )
 
-        ckpt_dir = train_cfg.get('checkpoint_dir', 'experiments/prediction')
-        wandb_run, prev_trackio_state = _init_rank0_trackio(
-            accelerator=accelerator,
-            project='puffer-prediction',
-            name=resume_run_id or f'pretrain_{time.strftime("%Y%m%d_%H%M%S")}',
-            config={
-                **model_cfg,
-                **train_cfg,
-                'world_size': accelerator.num_processes,
-                'mixed_precision': str(accelerator.mixed_precision),
-                'gradient_accumulation_steps': accelerator.gradient_accumulation_steps,
-            },
-            trackio_dir=getattr(args, 'trackio_dir', None),
-            fallback_dir=os.path.join(ckpt_dir, 'trackio'),
-        )
-
-        if accelerator.is_main_process:
-            print(
-                f"Creating dataloaders (pretrain mode, world_size={accelerator.num_processes}, "
-                f"mixed_precision={accelerator.mixed_precision}, "
-                f"grad_accum={accelerator.gradient_accumulation_steps})..."
-            )
-
-        # Let Accelerator handle distributed sharding cleanly (distributed=False avoids double DistributedSampler)
-        train_loader, val_loader = create_dataloaders(
-            config, mode='pretrain', distributed=False)
-
-        # Fixed eval subset (2000 scenarios, deterministic) for trajectory metrics
-        eval_size = int(train_cfg.get('eval_size', 2000))
-        eval_size = min(eval_size, len(val_loader.dataset))
-        eval_gen = torch.Generator().manual_seed(42)
-        eval_indices = torch.randperm(
-            len(val_loader.dataset), generator=eval_gen)[:eval_size].tolist()
-        eval_subset = torch.utils.data.Subset(val_loader.dataset, eval_indices)
-        eval_loader = DataLoader(
-            eval_subset,
-            batch_size=int(config.get('data', {}).get('batch_size', 4)),
-            shuffle=False,
-            num_workers=int(config.get('data', {}).get('num_workers', 8)),
-            pin_memory=torch.cuda.is_available(),
-            collate_fn=val_loader.collate_fn,
-        )
-
-        if accelerator.is_main_process:
-            print(f"Train: {len(train_loader.dataset)} scenarios, "
-                  f"Val: {len(val_loader.dataset)} scenarios, "
-                  f"Eval subset: {len(eval_subset)} scenarios")
-
-        model = _create_model(model_cfg)
-        if accelerator.is_main_process:
-            num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-            print(f"Model parameters: {num_params:,}")
-
-        trainer = PufferPrediction(
-            config,
-            model,
-            train_loader,
-            val_loader,
-            device=accelerator.device,
-            wandb_run=wandb_run,
-            local_rank=accelerator.local_process_index,
-            accelerator=accelerator,
-        )
-
-        # Resume from checkpoint if specified
-        start_epoch = 0
-        if args.resume is not None:
-            if accelerator.is_main_process:
-                print(f"Resuming from checkpoint: {args.resume}")
-            trainer.load_checkpoint(args.resume)
-            start_epoch = trainer.epoch
-            if accelerator.is_main_process:
-                print(f"  Resumed at epoch {start_epoch}, "
-                      f"global_step {trainer.global_step}")
-
-        for epoch in range(start_epoch, max_epochs):
-            t0 = time.time()
-            train_metrics = trainer.train_epoch()
-            trainer.scheduler.step()
-            val_metrics = trainer.validate()
-
-            # Compute trajectory metrics on fixed eval subset (rank 0 only)
-            train_traj = None
-            val_traj = None
-            traj_fig = None
-            train_traj_fig = None
-            is_fast_inference = model_cfg.get('model_type', 'smart') == 'simpl'
-            train_max_batches = None if is_fast_inference else 3
-            val_max_batches = None if is_fast_inference else 50
-            if accelerator.is_main_process and (epoch + 1) % traj_eval_interval == 0:
-                train_traj = trainer.compute_trajectory_metrics(
-                    train_loader, max_batches=train_max_batches, ks=(1, 5))
-                val_traj = trainer.compute_trajectory_metrics(
-                    eval_loader, max_batches=val_max_batches, ks=(1, 5))
-                traj_fig = trainer.plot_trajectories(eval_loader, num_scenes=10)
-                train_traj_fig = trainer.plot_trajectories(
-                    train_loader, num_scenes=10)
-
-            elapsed = time.time() - t0
-
-            if accelerator.is_main_process:
-                trainer.print_dashboard(train_metrics, val_metrics,
-                                        train_traj, val_traj)
-                print(f"  ({elapsed:.1f}s)")
-
-                if wandb_run:
-                    import matplotlib.pyplot as plt
-
-                    log_dict = {
-                        'epoch': epoch + 1,
-                        'train/lr': trainer.scheduler.get_last_lr()[0],
-                        **{f'train/{k}': v for k, v in train_metrics.items()},
-                        **{f'val/{k}': v for k, v in val_metrics.items()},
-                        'epoch_time_s': elapsed,
-                    }
-                    if train_traj:
-                        log_dict.update({
-                            f'train/{k}': v for k, v in train_traj.items()})
-                    if val_traj:
-                        log_dict.update({
-                            f'val/{k}': v for k, v in val_traj.items()})
-                    if traj_fig is not None:
-                        log_dict['val/trajectories'] = _fig_to_trackio_image(traj_fig)
-                        plt.close(traj_fig)
-                    if train_traj_fig is not None:
-                        log_dict['train/trajectories'] = _fig_to_trackio_image(train_traj_fig)
-                        plt.close(train_traj_fig)
-                    wandb_run.log(log_dict)
-
-            # Collective checkpoint save (all ranks participate in Accelerator save_state)
-            if (epoch + 1) % int(train_cfg.get('checkpoint_interval', 5)) == 0:
-                path = trainer.save_checkpoint()
-                if accelerator.is_main_process:
-                    print(f"  Saved checkpoint: {path}")
-
-            accelerator.wait_for_everyone()
-    finally:
-        _finish_rank0_trackio(accelerator, wandb_run, prev_trackio_state)
-        end_accelerator_training(accelerator)
-
-
-def finetune(args):
-    """Phase 2: Fine-tuning on policy-collected transitions (Accelerate + opt-in [peft])."""
-    config = load_config(args.config)
-    model_cfg = config.get('model', {})
-    train_cfg = config.setdefault('train', {})
-    finetune_cfg = config.get('finetune', {})
-
-    if getattr(args, 'mixed_precision', None) is not None:
-        train_cfg['mixed_precision'] = args.mixed_precision
-    if getattr(args, 'gradient_accumulation_steps', None) is not None:
-        train_cfg['gradient_accumulation_steps'] = str(args.gradient_accumulation_steps)
-    if getattr(args, 'ce_backend', None) is not None:
-        model_cfg['ce_backend'] = args.ce_backend
-
-    # Validate PEFT options up-front (unconditionally rejects use_dora=True before DDP/data init)
-    peft_settings = _resolve_finetune_peft_settings(finetune_cfg, args=args)
-
-    accelerator = build_prediction_accelerator(
-        config,
-        device=train_cfg.get('device', 'cuda'),
-    )
-    wandb_run = None
-    prev_trackio_state = None
-    try:
-        max_epochs = int(finetune_cfg.get('max_epochs', 50))
-        pretrain_ckpt = finetune_cfg.get('pretrain_ckpt', '')
-        traj_eval_interval = int(train_cfg.get('traj_eval_interval', 5))
-
-        # Header-only checkpoint metadata peek for Trackio resume
-        resume_ckpt_meta = None
-        if args.resume is not None:
-            from pufferlib.checkpoints import peek_checkpoint_metadata
-
-            resume_path = Path(args.resume)
-            if resume_path.is_dir() and (resume_path / 'trainer_meta.json').is_file():
-                resume_ckpt_meta = json.loads((resume_path / 'trainer_meta.json').read_text(encoding='utf-8'))
-            elif resume_path.is_file():
-                resume_ckpt_meta = peek_checkpoint_metadata(resume_path)
-
-        resume_run_id = getattr(args, 'trackio_run_id', None) or args.wandb_run_id
-        if resume_run_id is None and resume_ckpt_meta is not None:
-            resume_run_id = (
-                resume_ckpt_meta.get('trackio_run_id')
-                or resume_ckpt_meta.get('wandb_run_id')
-            )
-
-        ckpt_dir = train_cfg.get('checkpoint_dir', 'experiments/prediction')
-        wandb_run, prev_trackio_state = _init_rank0_trackio(
-            accelerator=accelerator,
-            project='puffer-prediction',
-            name=resume_run_id or f'finetune_{time.strftime("%Y%m%d_%H%M%S")}',
-            config={
-                **model_cfg,
-                **finetune_cfg,
-                'world_size': accelerator.num_processes,
-                'mixed_precision': str(accelerator.mixed_precision),
-                'gradient_accumulation_steps': accelerator.gradient_accumulation_steps,
+        trackio_cfg = {
+            **model_cfg,
+            **phase_cfg,
+            'world_size': accelerator.num_processes,
+            'mixed_precision': str(accelerator.mixed_precision),
+            'gradient_accumulation_steps': accelerator.gradient_accumulation_steps,
+        }
+        if peft_settings is not None:
+            trackio_cfg.update({
                 'peft_enabled': peft_settings['enabled'],
                 'peft_method': peft_settings['peft_method'],
                 'lora_r': peft_settings['r'],
                 'lora_alpha': peft_settings['lora_alpha'],
                 'use_rslora': peft_settings['use_rslora'],
-            },
+            })
+
+        ckpt_dir = train_cfg.get('checkpoint_dir', 'experiments/prediction')
+        wandb_run, prev_trackio_state = _init_rank0_trackio(
+            accelerator=accelerator,
+            project='puffer-prediction',
+            name=resume_run_id or f'{mode}_{time.strftime("%Y%m%d_%H%M%S")}',
+            config=trackio_cfg,
             trackio_dir=getattr(args, 'trackio_dir', None),
             fallback_dir=os.path.join(ckpt_dir, 'trackio'),
         )
 
         if accelerator.is_main_process:
-            print(
-                f"Creating dataloaders (finetune mode, world_size={accelerator.num_processes}, "
-                f"peft={peft_settings['peft_method']})..."
+            extra = (
+                f"peft={peft_settings['peft_method']}"
+                if peft_settings is not None
+                else f"mixed_precision={accelerator.mixed_precision}, "
+                     f"grad_accum={accelerator.gradient_accumulation_steps}"
             )
+            print(f"Creating dataloaders ({mode} mode, world_size={accelerator.num_processes}, {extra})...")
 
-        train_loader, val_loader = create_dataloaders(
-            config, mode='finetune', distributed=False)
+        train_loader, val_loader = create_dataloaders(config, mode=mode, distributed=False)
 
-        if accelerator.is_main_process:
-            print(f"Train: {len(train_loader.dataset)} scenarios, "
-                  f"Val: {len(val_loader.dataset)} scenarios")
+        if not is_finetune:
+            eval_size = min(int(train_cfg.get('eval_size', 2000)), len(val_loader.dataset))
+            eval_indices = torch.randperm(
+                len(val_loader.dataset), generator=torch.Generator().manual_seed(42)
+            )[:eval_size].tolist()
+            eval_subset = torch.utils.data.Subset(val_loader.dataset, eval_indices)
+            eval_loader = DataLoader(
+                eval_subset,
+                batch_size=int(config.get('data', {}).get('batch_size', 4)),
+                shuffle=False,
+                num_workers=int(config.get('data', {}).get('num_workers', 8)),
+                pin_memory=torch.cuda.is_available(),
+                collate_fn=val_loader.collate_fn,
+            )
+            if accelerator.is_main_process:
+                print(f"Train: {len(train_loader.dataset)} scenarios, "
+                      f"Val: {len(val_loader.dataset)} scenarios, "
+                      f"Eval subset: {len(eval_subset)} scenarios")
+        else:
+            eval_loader = val_loader
+            if accelerator.is_main_process:
+                print(f"Train: {len(train_loader.dataset)} scenarios, Val: {len(val_loader.dataset)} scenarios")
 
         model = _create_model(model_cfg)
-
-        # Skip pretrain_ckpt when resuming (resume includes model weights)
-        if args.resume is None and pretrain_ckpt and os.path.exists(pretrain_ckpt):
+        pretrain_ckpt = finetune_cfg.get('pretrain_ckpt', '') if is_finetune else ''
+        if is_finetune and args.resume is None and pretrain_ckpt and os.path.exists(pretrain_ckpt):
             from pufferlib.checkpoints import load_smart_checkpoint
 
             if accelerator.is_main_process:
@@ -1519,8 +1361,7 @@ def finetune(args):
             sd, _ = load_smart_checkpoint(pretrain_ckpt, device='cpu')
             model.load_state_dict(sd)
 
-        # Opt-in [peft] LoRA / rsLoRA wrapping BEFORE Accelerator.prepare()
-        if peft_settings['enabled']:
+        if peft_settings is not None and peft_settings['enabled']:
             model = apply_smart_lora(
                 model,
                 r=peft_settings['r'],
@@ -1537,9 +1378,12 @@ def finetune(args):
                     f"PEFT {peft_settings['peft_method']} enabled: "
                     f"{train_p:,} / {total_p:,} trainable params ({100.0 * train_p / max(total_p, 1):.2f}%)"
                 )
+        elif not is_finetune and accelerator.is_main_process:
+            num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            print(f"Model parameters: {num_params:,}")
 
-        # Override learning rate for fine-tuning
-        train_cfg['learning_rate'] = finetune_cfg.get('learning_rate', '1e-4')
+        if is_finetune:
+            train_cfg['learning_rate'] = finetune_cfg.get('learning_rate', '1e-4')
 
         trainer = PufferPrediction(
             config,
@@ -1552,7 +1396,6 @@ def finetune(args):
             accelerator=accelerator,
         )
 
-        # Resume from checkpoint if specified
         start_epoch = 0
         if args.resume is not None:
             if accelerator.is_main_process:
@@ -1560,8 +1403,13 @@ def finetune(args):
             trainer.load_checkpoint(args.resume)
             start_epoch = trainer.epoch
             if accelerator.is_main_process:
-                print(f"  Resumed at epoch {start_epoch}, "
-                      f"global_step {trainer.global_step}")
+                print(f"  Resumed at epoch {start_epoch}, global_step {trainer.global_step}")
+
+        ckpt_interval = int(phase_cfg.get('checkpoint_interval', 5))
+        is_fast_inference = (not is_finetune) and model_cfg.get('model_type', 'smart') == 'simpl'
+        train_max_batches = 3 if (is_finetune or not is_fast_inference) else None
+        val_max_batches = 3 if is_finetune else (None if is_fast_inference else 50)
+        num_scenes = 5 if is_finetune else 10
 
         for epoch in range(start_epoch, max_epochs):
             t0 = time.time()
@@ -1569,26 +1417,19 @@ def finetune(args):
             trainer.scheduler.step()
             val_metrics = trainer.validate()
 
-            train_traj = None
-            val_traj = None
-            traj_fig = None
-            train_traj_fig = None
+            train_traj = val_traj = traj_fig = train_traj_fig = None
             if accelerator.is_main_process and (epoch + 1) % traj_eval_interval == 0:
                 train_traj = trainer.compute_trajectory_metrics(
-                    train_loader, max_batches=3, ks=(1, 5))
+                    train_loader, max_batches=train_max_batches, ks=(1, 5))
                 val_traj = trainer.compute_trajectory_metrics(
-                    val_loader, max_batches=3, ks=(1, 5))
-                traj_fig = trainer.plot_trajectories(val_loader, num_scenes=5)
-                train_traj_fig = trainer.plot_trajectories(
-                    train_loader, num_scenes=5)
+                    eval_loader, max_batches=val_max_batches, ks=(1, 5))
+                traj_fig = trainer.plot_trajectories(eval_loader, num_scenes=num_scenes)
+                train_traj_fig = trainer.plot_trajectories(train_loader, num_scenes=num_scenes)
 
             elapsed = time.time() - t0
-
             if accelerator.is_main_process:
-                trainer.print_dashboard(train_metrics, val_metrics,
-                                        train_traj, val_traj)
+                trainer.print_dashboard(train_metrics, val_metrics, train_traj, val_traj)
                 print(f"  ({elapsed:.1f}s)")
-
                 if wandb_run:
                     import matplotlib.pyplot as plt
 
@@ -1600,11 +1441,9 @@ def finetune(args):
                         'epoch_time_s': elapsed,
                     }
                     if train_traj:
-                        log_dict.update({
-                            f'train/{k}': v for k, v in train_traj.items()})
+                        log_dict.update({f'train/{k}': v for k, v in train_traj.items()})
                     if val_traj:
-                        log_dict.update({
-                            f'val/{k}': v for k, v in val_traj.items()})
+                        log_dict.update({f'val/{k}': v for k, v in val_traj.items()})
                     if traj_fig is not None:
                         log_dict['val/trajectories'] = _fig_to_trackio_image(traj_fig)
                         plt.close(traj_fig)
@@ -1613,7 +1452,7 @@ def finetune(args):
                         plt.close(train_traj_fig)
                     wandb_run.log(log_dict)
 
-            if (epoch + 1) % int(finetune_cfg.get('checkpoint_interval', 5)) == 0:
+            if (epoch + 1) % ckpt_interval == 0:
                 path = trainer.save_checkpoint()
                 if accelerator.is_main_process:
                     print(f"  Saved checkpoint: {path}")
@@ -1622,6 +1461,16 @@ def finetune(args):
     finally:
         _finish_rank0_trackio(accelerator, wandb_run, prev_trackio_state)
         end_accelerator_training(accelerator)
+
+
+def pretrain(args):
+    """Phase 1: Supervised pretraining on Waymo .bin files (Accelerate-unified)."""
+    return _run_prediction_phase(args, mode='pretrain')
+
+
+def finetune(args):
+    """Phase 2: Fine-tuning on policy-collected transitions (Accelerate + opt-in [peft])."""
+    return _run_prediction_phase(args, mode='finetune')
 
 
 def main():

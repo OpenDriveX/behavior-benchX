@@ -31,7 +31,6 @@ from datetime import datetime
 from typing import Dict, Any
 
 import numpy as np
-import pandas as pd
 import torch
 
 log = logging.getLogger("realism")
@@ -217,7 +216,6 @@ def _create_all_agent_planner(planner_type, type_cfg, env, num_agents, action_co
 
     Returns a callable: step(current_step, obs) -> actions (num_agents, 2)
     """
-    from pufferlib.evaluation.config import ActionConfig
     ac_lb, ac_ub = action_config.bounds
 
     if planner_type == "idm":
@@ -533,6 +531,31 @@ def _record_state_step(env, state_bufs, map_sim, rollout_idx: int, step_idx: int
     map_sim["id"][:, rollout_idx, step_idx] = st["id"][:total_agents]
 
 
+def _alloc_sim_dicts(total_agents: int, num_rollouts: int, sim_steps: int, with_id: bool = True) -> dict:
+    return {
+        "x": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+        "y": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+        "z": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+        "heading": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
+        "id": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.int32) if with_id else None,
+    }
+
+
+def _alloc_stage_arrays(sim_steps: int, total_agents: int) -> tuple:
+    return (
+        np.empty((sim_steps, total_agents), dtype=np.float32),
+        np.empty((sim_steps, total_agents), dtype=np.float32),
+        np.empty((sim_steps, total_agents), dtype=np.float32),
+        np.empty((sim_steps, total_agents), dtype=np.float32),
+    )
+
+
+def _step_env_tick(env, env_rf: int) -> None:
+    env.tick += 1
+    if env_rf > 0 and env.tick % env_rf == 0:
+        env.truncations[:] = 1.0
+
+
 def _wosac_skip_metrics_safe(env) -> bool:
     """Return True when skip_metrics=2 (physics-only fast path, no reward/lane math) is bit-exact for WOSAC."""
     return (
@@ -557,6 +580,34 @@ def _alloc_and_fill_sim_id(id_1d: np.ndarray, num_rollouts: int, sim_steps: int,
         else:
             out[:] = src[:, np.newaxis, np.newaxis]
     return out
+
+
+def _run_stepped_rollouts(
+    env, num_rollouts, sim_steps, total_agents, map_sim, map_sim_valid,
+    reset_fn, step_fn, *, viz=False, viz_maps=0, output_dir=None, viz_planners=None, log_progress=False,
+):
+    state_bufs = _alloc_state_bufs(env.num_agents)
+    for rollout_idx in range(num_rollouts):
+        obs, _ = env.reset()
+        reset_fn()
+        t_rollout = time.perf_counter()
+
+        for step_idx in range(sim_steps):
+            _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
+            actions = step_fn(step_idx, obs)
+            obs, *_ = env.step(actions[:total_agents])
+
+            if viz and viz_maps > 0:
+                _render_viz_step(env, step_idx, rollout_idx, sim_steps, viz_maps, output_dir, planners=viz_planners)
+            if log_progress:
+                elapsed = time.perf_counter() - t_rollout
+                eta = (elapsed / (step_idx + 1)) * (sim_steps - step_idx - 1)
+                log.info("  Rollout %d/%d  Step %d/%d  (%.1fs elapsed, ETA %.0fs)",
+                         rollout_idx + 1, num_rollouts, step_idx + 1, sim_steps, elapsed, eta)
+
+        map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
+        if viz and viz_maps > 0:
+            _save_rollout_gifs(output_dir, rollout_idx, viz_maps, env.num_envs)
 
 
 _CONDITIONED_PLANNERS = (
@@ -676,10 +727,7 @@ def _run_ppo_family_rollouts(
         and (env_rf <= 0 or env_rf >= sim_steps)
     )
     if use_staged:
-        stage_x = np.empty((sim_steps, total_agents), dtype=np.float32)
-        stage_y = np.empty((sim_steps, total_agents), dtype=np.float32)
-        stage_z = np.empty((sim_steps, total_agents), dtype=np.float32)
-        stage_h = np.empty((sim_steps, total_agents), dtype=np.float32)
+        stage_x, stage_y, stage_z, stage_h = _alloc_stage_arrays(sim_steps, total_agents)
         commit_nw = int(getattr(env, "num_workers", 1))
         cont_actions_buf = np.empty((total_agents, 2), dtype=np.float32)
 
@@ -745,9 +793,7 @@ def _run_ppo_family_rollouts(
                     stage_h,
                     id_buf,
                 )
-                env.tick += 1
-                if env_rf > 0 and env.tick % env_rf == 0:
-                    env.truncations[:] = 1.0
+                _step_env_tick(env, env_rf)
                 obs = env.observations
                 if id_buf is not None:
                     map_sim["id"][:] = id_buf[:total_agents, None, None]
@@ -894,13 +940,7 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
             map_sim = map_sim_buf
             map_sim_valid = valid_buf
     else:
-        map_sim = {
-            "x": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "y": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "z": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "heading": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "id": np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.int32),
-        }
+        map_sim = _alloc_sim_dicts(total_agents, num_rollouts, sim_steps, with_id=True)
         map_sim_valid = np.ones((total_agents, num_rollouts, sim_steps), dtype=bool)
 
         saved_report_interval = getattr(env, "report_interval", 1)
@@ -964,36 +1004,12 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
                     inference_chunk_size=smart_chunk,
                 )
 
-                import time as _time
-                state_bufs = _alloc_state_bufs(env.num_agents)
-                for rollout_idx in range(num_rollouts):
-                    obs, _ = env.reset()
-                    batch_ctrl.reset()
-                    _t_rollout = _time.perf_counter()
-
-                    for step_idx in range(sim_steps):
-                        _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
-
-                        actions = batch_ctrl.step(step_idx, env, obs)
-                        obs, rewards, dones, truncs, infos = env.step(actions[:total_agents])
-
-                        if viz and viz_maps > 0:
-                            _render_viz_step(env, step_idx, rollout_idx, sim_steps, viz_maps, output_dir,
-                                             planners=planners)
-
-                        elapsed = _time.perf_counter() - _t_rollout
-                        avg_step = elapsed / (step_idx + 1)
-                        eta = avg_step * (sim_steps - step_idx - 1)
-                        log.info("  Rollout %d/%d  Step %d/%d  (%.1fs elapsed, ETA %.0fs)",
-                                 rollout_idx + 1, num_rollouts, step_idx + 1, sim_steps,
-                                 elapsed, eta)
-
-                    # Detect removed agents (x=-10000 means removed/invalid)
-                    map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
-
-                    # Create GIFs for this rollout
-                    if viz and viz_maps > 0:
-                        _save_rollout_gifs(output_dir, rollout_idx, viz_maps, env.num_envs)
+                _run_stepped_rollouts(
+                    env, num_rollouts, sim_steps, total_agents, map_sim, map_sim_valid,
+                    batch_ctrl.reset, lambda step_idx, obs: batch_ctrl.step(step_idx, env, obs),
+                    viz=viz, viz_maps=viz_maps, output_dir=output_dir,
+                    viz_planners=planners, log_progress=True,
+                )
 
                 del batch_ctrl, planners
 
@@ -1016,47 +1032,31 @@ def _evaluate_batch(env, planner_type, type_cfg, action_config,
                 # Sequential path for other planners (pdm, viz-enabled idm/cv, etc.)
                 step_fns = []
                 for i in range(env.num_envs):
-                    cur = env.agent_offsets[i]
-                    nxt = env.agent_offsets[i + 1]
-                    n_agents = nxt - cur
-                    fn = _create_all_agent_planner(
+                    n_agents = env.agent_offsets[i + 1] - env.agent_offsets[i]
+                    step_fns.append(_create_all_agent_planner(
                         planner_type, type_cfg, env, n_agents, action_config, episode_length,
                         smart_model=smart_model, smart_codebooks=smart_codebooks,
                         map_env_index=i,
-                    )
-                    step_fns.append(fn)
+                    ))
 
-                state_bufs = _alloc_state_bufs(env.num_agents)
-                for rollout_idx in range(num_rollouts):
-                    obs, _ = env.reset()
+                def _seq_reset():
                     for fn in step_fns:
                         fn.reset()
 
-                    for step_idx in range(sim_steps):
-                        _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
+                def _seq_step(step_idx, obs):
+                    actions = np.zeros((total_agents, 2), dtype=np.float32)
+                    for i, fn in enumerate(step_fns):
+                        cur, nxt = env.agent_offsets[i], env.agent_offsets[i + 1]
+                        n_agents = nxt - cur
+                        map_obs = np.atleast_2d(obs[cur:nxt] if hasattr(obs, "__getitem__") else obs)
+                        map_actions = np.atleast_2d(fn(step_idx, map_obs))
+                        actions[cur:cur + min(map_actions.shape[0], n_agents)] = map_actions[:n_agents]
+                    return actions
 
-                        # Compute actions per map, then step all at once
-                        actions = np.zeros((total_agents, 2), dtype=np.float32)
-                        for i, fn in enumerate(step_fns):
-                            cur = env.agent_offsets[i]
-                            nxt = env.agent_offsets[i + 1]
-                            n_agents = nxt - cur
-                            map_obs = np.atleast_2d(obs[cur:nxt] if hasattr(obs, '__getitem__') else obs)
-                            map_actions = fn(step_idx, map_obs)
-                            map_actions = np.atleast_2d(map_actions)
-                            actions[cur:cur + min(map_actions.shape[0], n_agents)] = map_actions[:n_agents]
-
-                        obs, rewards, dones, truncs, infos = env.step(actions[:total_agents])
-
-                        if viz and viz_maps > 0:
-                            _render_viz_step(env, step_idx, rollout_idx, sim_steps, viz_maps, output_dir)
-
-                    # Detect removed agents (x=-10000 means removed/invalid)
-                    map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
-
-                    # Create GIFs for this rollout
-                    if viz and viz_maps > 0:
-                        _save_rollout_gifs(output_dir, rollout_idx, viz_maps, env.num_envs)
+                _run_stepped_rollouts(
+                    env, num_rollouts, sim_steps, total_agents, map_sim, map_sim_valid,
+                    _seq_reset, _seq_step, viz=viz, viz_maps=viz_maps, output_dir=output_dir,
+                )
 
                 for fn in step_fns:
                     del fn
@@ -1146,17 +1146,7 @@ def collect_custom_policy_rollouts(
             and (env_rf <= 0 or env_rf >= sim_steps)
         )
 
-        map_sim = {
-            "x": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "y": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "z": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "heading": np.empty((total_agents, num_rollouts, sim_steps), dtype=np.float32),
-            "id": (
-                np.empty((total_agents, num_rollouts, sim_steps), dtype=np.int32)
-                if not can_stage
-                else None
-            ),
-        }
+        map_sim = _alloc_sim_dicts(total_agents, num_rollouts, sim_steps, with_id=not can_stage)
         map_sim_valid = (
             np.empty((total_agents, num_rollouts, sim_steps), dtype=bool)
             if can_stage
@@ -1165,10 +1155,7 @@ def collect_custom_policy_rollouts(
         reset_cb = getattr(policy_fn, "reset", None)
 
         if can_stage:
-            stage_x = np.empty((sim_steps, total_agents), dtype=np.float32)
-            stage_y = np.empty((sim_steps, total_agents), dtype=np.float32)
-            stage_z = np.empty((sim_steps, total_agents), dtype=np.float32)
-            stage_h = np.empty((sim_steps, total_agents), dtype=np.float32)
+            stage_x, stage_y, stage_z, stage_h = _alloc_stage_arrays(sim_steps, total_agents)
             id_1d = np.empty(total_agents, dtype=np.int32)
             commit_nw = int(getattr(env, "num_workers", 1))
             is_cont = bool(getattr(env, "_action_type_flag", 1) == 1)
@@ -1212,9 +1199,7 @@ def collect_custom_policy_rollouts(
                             stage_h,
                             id_buf,
                         )
-                        env.tick += 1
-                        if env_rf > 0 and env.tick % env_rf == 0:
-                            env.truncations[:] = 1.0
+                        _step_env_tick(env, env_rf)
                         obs = env.observations
                     else:
                         binding.vec_wosac_record_stage_step(
@@ -1427,27 +1412,16 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
             objects = scenario["objects"]
             sdc_track = scenario["sdc_track_index"]
             veh_orig_indices = [i for i, o in enumerate(objects) if o["type"] == 1]
-            if veh_orig_indices:
-                sdc_veh_idx = veh_orig_indices.index(sdc_track) if sdc_track in veh_orig_indices else 0
-                sdc_obj = objects[veh_orig_indices[sdc_veh_idx]]
-                if len(sdc_obj["traj_x"]) > 0:
-                    ref_idx = min(num_hist - 1, len(sdc_obj["traj_x"]) - 1)
-                    center_pos = np.array(
-                        [sdc_obj["traj_x"][ref_idx], sdc_obj["traj_y"][ref_idx]], dtype=np.float32
-                    )
-                else:
-                    center_pos = np.zeros(2, dtype=np.float32)
-            elif objects:
-                sdc_obj = objects[0]
-                if len(sdc_obj["traj_x"]) > 0:
-                    ref_idx = min(num_hist - 1, len(sdc_obj["traj_x"]) - 1)
-                    center_pos = np.array(
-                        [sdc_obj["traj_x"][ref_idx], sdc_obj["traj_y"][ref_idx]], dtype=np.float32
-                    )
-                else:
-                    center_pos = np.zeros(2, dtype=np.float32)
-            else:
-                center_pos = np.zeros(2, dtype=np.float32)
+            target_idx = (
+                (sdc_track if sdc_track in veh_orig_indices else veh_orig_indices[0])
+                if veh_orig_indices
+                else (0 if objects else -1)
+            )
+            center_pos = np.zeros(2, dtype=np.float32)
+            if target_idx >= 0 and len(objects[target_idx]["traj_x"]) > 0:
+                sdc_obj = objects[target_idx]
+                ref_idx = min(num_hist - 1, len(sdc_obj["traj_x"]) - 1)
+                center_pos = np.array([sdc_obj["traj_x"][ref_idx], sdc_obj["traj_y"][ref_idx]], dtype=np.float32)
 
         if n_env > 0:
             env_ref_t = min(num_hist - 1, gt["x"].shape[2] - 1) if gt["x"].shape[2] > 0 else 0
@@ -1621,117 +1595,67 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
         use_greedy = bool(greedy or rollout_idx == 0)
         is_last_rollout = (rollout_idx == num_rollouts - 1)
 
+        def _infer_chunk_cpu(cpu_batch, *, clone_cpu: bool):
+            batch_data = cpu_batch
+            if is_cuda:
+                if hasattr(cpu_batch, "copy_to"):
+                    batch_data = cpu_batch.copy_to(model_device)
+                elif callable(getattr(cpu_batch, "clone", None)):
+                    batch_data = cpu_batch.clone().to(model_device)
+                else:
+                    batch_data = cpu_batch.to(model_device)
+            elif clone_cpu and callable(getattr(cpu_batch, "clone", None)):
+                batch_data = cpu_batch.clone()
+            with torch.no_grad():
+                result = smart_model.inference(batch_data, greedy=use_greedy, temperature=temperature)
+            return result["pred_traj"].detach().cpu(), result["pred_head"].detach().cpu()
+
+        def _next_oom_chunk(actual_chunk: int, exc: BaseException) -> int:
+            if is_cuda and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
+            if not is_cuda or actual_chunk <= 1:
+                raise exc
+            nxt = max(1, actual_chunk // 2)
+            nxt = (nxt // 8) * 8 if nxt >= 8 else nxt
+            log.warning(
+                "SMART open-loop CUDA OOM at chunk_size=%d (actual_chunk=%d); retrying with chunk_size=%d",
+                CHUNK_SIZE, actual_chunk, nxt,
+            )
+            return nxt
+
         if stream_single_rollout:
             c0 = 0
             while c0 < n_scenarios:
                 c1 = min(c0 + CHUNK_SIZE, n_scenarios)
-                actual_chunk = c1 - c0
                 chunk = data_list[c0:c1]
                 cpu_batch = chunk[0] if len(chunk) == 1 else Batch.from_data_list(chunk)
-                batch_data = None
-                result = None
                 try:
-                    if is_cuda:
-                        if hasattr(cpu_batch, "copy_to"):
-                            batch_data = cpu_batch.copy_to(model_device)
-                        elif callable(getattr(cpu_batch, "clone", None)):
-                            batch_data = cpu_batch.clone().to(model_device)
-                        else:
-                            batch_data = cpu_batch.to(model_device)
-                    else:
-                        batch_data = cpu_batch
-                    with torch.no_grad():
-                        result = smart_model.inference(
-                            batch_data,
-                            greedy=use_greedy,
-                            temperature=temperature,
-                        )
-                    pt_cpu = result["pred_traj"].detach().cpu()
-                    ph_cpu = result["pred_head"].detach().cpu()
-                except torch.OutOfMemoryError:
-                    batch_data = None
-                    result = None
+                    pt_cpu, ph_cpu = _infer_chunk_cpu(cpu_batch, clone_cpu=False)
+                except torch.OutOfMemoryError as exc:
                     cpu_batch = None
-                    if is_cuda and torch.cuda.is_initialized():
-                        torch.cuda.empty_cache()
-                    if not is_cuda or actual_chunk <= 1:
-                        raise
-                    next_chunk = max(1, actual_chunk // 2)
-                    if next_chunk >= 8:
-                        next_chunk = (next_chunk // 8) * 8
-                    log.warning(
-                        "SMART open-loop CUDA OOM at chunk_size=%d (actual_chunk=%d); retrying with chunk_size=%d",
-                        CHUNK_SIZE,
-                        actual_chunk,
-                        next_chunk,
-                    )
-                    CHUNK_SIZE = next_chunk
+                    CHUNK_SIZE = _next_oom_chunk(c1 - c0, exc)
                     continue
                 _scatter_chunk(c0, c1, pt_cpu, ph_cpu, rollout_idx)
-                batch_data = None
-                result = None
-                cpu_batch = None
-                pt_cpu = None
-                ph_cpu = None
+                cpu_batch = pt_cpu = ph_cpu = None
                 c0 = c1
         else:
             ci = 0
             while ci < len(precollated_chunks):
                 c0, c1, cpu_batch = precollated_chunks[ci]
-                actual_chunk = c1 - c0
-                batch_data = None
-                result = None
                 try:
-                    if is_cuda:
-                        if hasattr(cpu_batch, "copy_to"):
-                            batch_data = cpu_batch.copy_to(model_device)
-                        elif callable(getattr(cpu_batch, "clone", None)):
-                            batch_data = cpu_batch.clone().to(model_device)
-                        else:
-                            batch_data = cpu_batch.to(model_device)
-                    elif clone_cpu_batch and not is_last_rollout and callable(getattr(cpu_batch, "clone", None)):
-                        batch_data = cpu_batch.clone()
-                    else:
-                        batch_data = cpu_batch
-                    with torch.no_grad():
-                        result = smart_model.inference(
-                            batch_data,
-                            greedy=use_greedy,
-                            temperature=temperature,
-                        )
-                    pt_cpu = result["pred_traj"].detach().cpu()
-                    ph_cpu = result["pred_head"].detach().cpu()
-                except torch.OutOfMemoryError:
-                    batch_data = None
-                    result = None
-                    if is_cuda and torch.cuda.is_initialized():
-                        torch.cuda.empty_cache()
-                    if not is_cuda or actual_chunk <= 1:
-                        raise
-                    next_chunk = max(1, actual_chunk // 2)
-                    if next_chunk >= 8:
-                        next_chunk = (next_chunk // 8) * 8
-                    log.warning(
-                        "SMART open-loop CUDA OOM at chunk_size=%d (actual_chunk=%d); retrying with chunk_size=%d",
-                        CHUNK_SIZE,
-                        actual_chunk,
-                        next_chunk,
-                    )
-                    CHUNK_SIZE = next_chunk
-                    # Rebuild only remaining chunks from c0 onward
-                    tail = []
-                    for tc0 in range(c0, len(data_list), CHUNK_SIZE):
-                        tc1 = min(tc0 + CHUNK_SIZE, len(data_list))
-                        tchunk = data_list[tc0:tc1]
-                        tail.append((tc0, tc1, tchunk[0] if len(tchunk) == 1 else Batch.from_data_list(tchunk)))
-                    precollated_chunks = precollated_chunks[:ci] + tail
-                    cached_chunk_size = -1  # rebuild cleanly on next rollout
+                    pt_cpu, ph_cpu = _infer_chunk_cpu(cpu_batch, clone_cpu=(clone_cpu_batch and not is_last_rollout))
+                except torch.OutOfMemoryError as exc:
+                    CHUNK_SIZE = _next_oom_chunk(c1 - c0, exc)
+                    precollated_chunks = precollated_chunks[:ci] + [
+                        (tc0, min(tc0 + CHUNK_SIZE, len(data_list)),
+                         data_list[tc0] if min(tc0 + CHUNK_SIZE, len(data_list)) - tc0 == 1
+                         else Batch.from_data_list(data_list[tc0:min(tc0 + CHUNK_SIZE, len(data_list))]))
+                        for tc0 in range(c0, len(data_list), CHUNK_SIZE)
+                    ]
+                    cached_chunk_size = -1
                     continue
                 _scatter_chunk(c0, c1, pt_cpu, ph_cpu, rollout_idx)
-                batch_data = None
-                result = None
-                pt_cpu = None
-                ph_cpu = None
+                pt_cpu = ph_cpu = None
                 ci += 1
 
         elapsed = _time.perf_counter() - _t_rollout
@@ -1853,6 +1777,19 @@ def _compute_and_collect(evaluator, gt, sim, sim_valid, agent_state, road_edges,
 # Visualization
 # ---------------------------------------------------------------------------
 
+def _extract_scenario_road_segments(road_edges: dict, scenario_id: int) -> list[tuple]:
+    re_lengths = road_edges["lengths"]
+    re_sids = road_edges["scenario_id"]
+    re_x, re_y = road_edges["x"], road_edges["y"]
+    segs = []
+    pt_idx = 0
+    for i, length in enumerate(re_lengths):
+        if re_sids[i] == scenario_id:
+            segs.append((re_x[pt_idx:pt_idx + length], re_y[pt_idx:pt_idx + length]))
+        pt_idx += length
+    return segs
+
+
 def _visualize_scenarios(gt, sim, agent_state, road_edges, results_df,
                          output_dir, num_maps=5, num_rollouts_to_show=5):
     """Plot GT vs. simulated trajectories with road edges per scenario."""
@@ -1864,40 +1801,20 @@ def _visualize_scenarios(gt, sim, agent_state, road_edges, results_df,
     viz_dir = os.path.join(output_dir, "viz")
     os.makedirs(viz_dir, exist_ok=True)
 
-    scenario_ids = gt["scenario_id"][:, 0]  # (num_agents,)
+    scenario_ids = gt["scenario_id"][:, 0]
     unique_scenarios = np.unique(scenario_ids)
-    unique_scenarios = unique_scenarios[unique_scenarios >= 0]
+    unique_scenarios = unique_scenarios[unique_scenarios >= 0][:num_maps]
 
-    if len(unique_scenarios) > num_maps:
-        unique_scenarios = unique_scenarios[:num_maps]
-
-    num_rollouts = sim["x"].shape[1]
-    n_show = min(num_rollouts_to_show, num_rollouts)
+    n_show = min(num_rollouts_to_show, sim["x"].shape[1])
 
     for scenario_id in unique_scenarios:
         agent_mask = scenario_ids == scenario_id
         n_agents = int(agent_mask.sum())
-
-        # Get ADE from results if available
-        ade_str = ""
-        if results_df is not None and scenario_id in results_df.index:
-            ade_val = results_df.loc[scenario_id, "ade"]
-            ade_str = f" | ADE={ade_val:.1f}"
+        ade_str = f" | ADE={results_df.loc[scenario_id, 'ade']:.1f}" if (results_df is not None and scenario_id in results_df.index) else ""
 
         fig, ax = plt.subplots(figsize=(14, 14))
-
-        # 1) Road edges
-        re_lengths = road_edges["lengths"]
-        re_sids = road_edges["scenario_id"]
-        re_x = road_edges["x"]
-        re_y = road_edges["y"]
-        pt_idx = 0
-        for i in range(len(re_lengths)):
-            length = re_lengths[i]
-            if re_sids[i] == scenario_id:
-                ax.plot(re_x[pt_idx:pt_idx + length], re_y[pt_idx:pt_idx + length],
-                        "k-", linewidth=1, alpha=0.5)
-            pt_idx += length
+        for rx, ry in _extract_scenario_road_segments(road_edges, scenario_id):
+            ax.plot(rx, ry, "k-", linewidth=1, alpha=0.5)
 
         # 2) GT trajectories (green) and 3) Sim trajectories (blue)
         agent_indices = np.where(agent_mask)[0]
@@ -1971,7 +1888,7 @@ def _visualize_scenarios_gif(gt, sim, agent_state, road_edges, results_df,
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Polygon as MplPolygon, Patch, FancyArrowPatch
+    from matplotlib.patches import Polygon as MplPolygon, Patch
     from PIL import Image
     import tempfile
 
@@ -1980,10 +1897,7 @@ def _visualize_scenarios_gif(gt, sim, agent_state, road_edges, results_df,
 
     scenario_ids = gt["scenario_id"][:, 0]
     unique_scenarios = np.unique(scenario_ids)
-    unique_scenarios = unique_scenarios[unique_scenarios >= 0]
-
-    if len(unique_scenarios) > num_maps:
-        unique_scenarios = unique_scenarios[:num_maps]
+    unique_scenarios = unique_scenarios[unique_scenarios >= 0][:num_maps]
 
     sim_steps = gt["x"].shape[2] if gt["x"].ndim == 3 else gt["x"].shape[1]
     r = min(rollout_idx, sim["x"].shape[1] - 1)
@@ -1992,24 +1906,8 @@ def _visualize_scenarios_gif(gt, sim, agent_state, road_edges, results_df,
         agent_mask = scenario_ids == scenario_id
         agent_indices = np.where(agent_mask)[0]
         n_agents = len(agent_indices)
-
-        # Get ADE
-        ade_str = ""
-        if results_df is not None and scenario_id in results_df.index:
-            ade_val = results_df.loc[scenario_id, "ade"]
-            ade_str = f" | ADE={ade_val:.1f}"
-
-        # Precompute road edges for this scenario
-        re_segments = []
-        pt_idx = 0
-        for i in range(len(road_edges["lengths"])):
-            length = road_edges["lengths"][i]
-            if road_edges["scenario_id"][i] == scenario_id:
-                re_segments.append((
-                    road_edges["x"][pt_idx:pt_idx + length],
-                    road_edges["y"][pt_idx:pt_idx + length],
-                ))
-            pt_idx += length
+        ade_str = f" | ADE={results_df.loc[scenario_id, 'ade']:.1f}" if (results_df is not None and scenario_id in results_df.index) else ""
+        re_segments = _extract_scenario_road_segments(road_edges, scenario_id)
 
         # Compute axis limits from GT + road edges
         all_x, all_y = [], []
@@ -2410,23 +2308,22 @@ def main():
         "distance_to_road_edge": 0.10, "offroad_indication": 0.25,
     }
     log.info("-" * 60)
+    bucket_scores = {}
     for bucket_name, bucket_metrics in _BUCKETS.items():
         w_sum = sum(_WEIGHTS[m] for m in bucket_metrics)
-        score_waymo = sum(_WEIGHTS[m] * results[f"likelihood_{m}"].mean() for m in bucket_metrics) / w_sum
-        score_puffer = np.mean([results[f"likelihood_{m}"].mean() for m in bucket_metrics])
+        score_waymo = float(sum(_WEIGHTS[m] * results[f"likelihood_{m}"].mean() for m in bucket_metrics) / w_sum)
+        score_puffer = float(np.mean([results[f"likelihood_{m}"].mean() for m in bucket_metrics]))
+        bucket_scores[bucket_name] = (score_waymo, score_puffer)
         log.info("  %-25s waymo=%.4f  puffer=%.4f", bucket_name, score_waymo, score_puffer)
 
     log.info("=" * 60)
-
     total_time = time.perf_counter() - total_start
     log.info("Total time: %.1fs", total_time)
 
-    # Save results
     results_path = os.path.join(output_dir, "wosac_results.csv")
     results.to_csv(results_path)
     log.info("Per-scenario results: %s", results_path)
 
-    # Save aggregate
     agg = {
         "planner_type": planner_type,
         "realism_meta_score": float(meta_score),
@@ -2440,15 +2337,10 @@ def main():
         col = f"likelihood_{name}"
         if col in results.columns:
             agg[col] = float(results[col].mean())
-    for bucket_name, bucket_metrics in _BUCKETS.items():
+    for bucket_name, (score_waymo, score_puffer) in bucket_scores.items():
         key = bucket_name.lower().replace('-', '_')
-        w_sum = sum(_WEIGHTS[m] for m in bucket_metrics)
-        agg[f"bucket_{key}_waymo"] = float(
-            sum(_WEIGHTS[m] * results[f"likelihood_{m}"].mean() for m in bucket_metrics) / w_sum
-        )
-        agg[f"bucket_{key}_puffer"] = float(
-            np.mean([results[f"likelihood_{m}"].mean() for m in bucket_metrics])
-        )
+        agg[f"bucket_{key}_waymo"] = score_waymo
+        agg[f"bucket_{key}_puffer"] = score_puffer
 
     agg_path = os.path.join(output_dir, "wosac_summary.json")
     with open(agg_path, "w") as f:
