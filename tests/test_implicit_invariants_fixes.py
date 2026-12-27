@@ -622,3 +622,222 @@ def test_hardware_uuid_and_comma_gpu_name_and_sweep_runner_flags():
         text=True,
     )
     assert p.returncode != 0
+
+
+def test_policy_jerk_lut_asymmetric_decoding_exact():
+    """PPOPlanner and WorldModelPlanner normalize JERK longitudinal actions asymmetrically matching drive.h."""
+    from types import SimpleNamespace
+    from pufferlib.planning.policy import PPOConfig, PPOPlanner, WorldModelConfig, WorldModelPlanner
+
+    env_proxy = SimpleNamespace(
+        dynamics_model="jerk",
+        emit_jerk_ego_obs=0,
+        include_global_state=0,
+        max_partner_objects=32,
+        max_road_objects=200,
+    )
+    lb = np.array([-1.0, -1.0], dtype=np.float32)
+    ub = np.array([1.0, 1.0], dtype=np.float32)
+
+    ppo = PPOPlanner(env_proxy, 0, lb, ub, PPOConfig(device="cpu", policy_action_type="discrete"))
+    wm = WorldModelPlanner(env_proxy, 0, lb, ub, WorldModelConfig(device="cpu", policy_action_type="discrete"))
+
+    expected_long = np.array([-15.0, -4.0, 0.0, 4.0], dtype=np.float32)
+    expected_lat = np.array([-4.0, 0.0, 4.0], dtype=np.float32)
+    for planner in (ppo, wm):
+        accel_lut = planner._accel_lut.cpu().numpy()
+        steer_lut = planner._steer_lut.cpu().numpy()
+        # Simulate drive.h continuous JERK decoding: <0 -> * 15.0, >=0 -> * 4.0
+        decoded_long = np.where(accel_lut < 0.0, accel_lut * 15.0, accel_lut * 4.0)
+        decoded_lat = steer_lut * 4.0
+        assert np.allclose(decoded_long, expected_long, atol=1e-6), f"Got {decoded_long}"
+        assert np.allclose(decoded_lat, expected_lat, atol=1e-6), f"Got {decoded_lat}"
+
+
+def test_smart_history_buffer_preserves_metadata_for_absent_agents():
+    """HistoryBuffer.append preserves width/length/agent_type of agents absent in later frames."""
+    from pufferlib.planning.smart import HistoryBuffer
+
+    hb = HistoryBuffer(max_agents=2, max_steps=4, dt=0.1)
+    hb.append(
+        x=np.array([0.0, 5.0], dtype=np.float32),
+        y=np.array([0.0, 1.0], dtype=np.float32),
+        heading=np.array([0.0, 0.5], dtype=np.float32),
+        width=np.array([2.0, 0.8], dtype=np.float32),
+        length=np.array([4.5, 0.8], dtype=np.float32),
+        num_agents=2,
+        agent_type=np.array([0, 2], dtype=np.int64),
+    )
+    # Step 1: pedestrian slot 1 temporarily occluded (x=-10000 / zero placeholder metadata)
+    hb.append(
+        x=np.array([1.0, -10000.0], dtype=np.float32),
+        y=np.array([0.0, -10000.0], dtype=np.float32),
+        heading=np.array([0.0, 0.0], dtype=np.float32),
+        width=np.array([2.0, 0.0], dtype=np.float32),
+        length=np.array([4.5, 0.0], dtype=np.float32),
+        num_agents=2,
+        agent_type=np.array([0, 0], dtype=np.int64),
+    )
+    assert math.isclose(float(hb.width[1]), 0.8, abs_tol=1e-6)
+    assert math.isclose(float(hb.length[1]), 0.8, abs_tol=1e-6)
+    assert int(hb.agent_type[1]) == 2
+
+
+def test_vec_wosac_commit_rollout_nonfinite_valid_parity():
+    """C vec_wosac_commit_rollout marks NaN/Inf positions invalid identically to _detect_sim_valid."""
+    from pufferlib.ocean.benchmark.eval_realism import _detect_sim_valid
+    from pufferlib.ocean.drive import binding
+
+    for sx_vals in (
+        [[1.0], [float("nan")]],
+        [[float("nan")], [1.0]],
+        [[float("inf")], [1.0]],
+        [[1.0], [float("-inf")]],
+    ):
+        sx = np.array(sx_vals, dtype=np.float32)
+        sy = np.zeros_like(sx)
+        sz = np.zeros_like(sx)
+        sh = np.zeros_like(sx)
+        ox = np.zeros((1, 1, 2), dtype=np.float32)
+        oy = np.zeros((1, 1, 2), dtype=np.float32)
+        oz = np.zeros((1, 1, 2), dtype=np.float32)
+        oh = np.zeros((1, 1, 2), dtype=np.float32)
+        ov = np.ones((1, 1, 2), dtype=bool)
+        binding.vec_wosac_commit_rollout(sx, sy, sz, sh, 0, ox, oy, oz, oh, ov, 1)
+        expected = _detect_sim_valid(ox)
+        assert np.array_equal(ov, expected), f"Mismatch for {sx_vals}: C={ov} vs Py={expected}"
+
+
+def test_pdm_ppo_uncertainty_none_lstm_normal_and_hybrid_thread_local():
+    """PDMPPONuPlanPlanner handles _lstm_h=None and Normal distributions; hybrid_controller is thread-isolated."""
+    import threading
+    from types import SimpleNamespace
+    from pufferlib.nuplan_integration import hybrid_controller
+    from pufferlib.nuplan_integration.pdm_ppo_planner import PDMPPONuPlanPlanner
+
+    class _DummyEnsemblePolicy:
+        def __init__(self, mean_val: float, value_val: float):
+            self._m = mean_val
+            self._v = value_val
+
+        def forward_eval(self, obs_tensor, state):
+            dist = torch.distributions.Normal(
+                torch.full((1, 2), self._m, dtype=torch.float32),
+                torch.ones((1, 2), dtype=torch.float32),
+            )
+            return dist, torch.tensor([[self._v]], dtype=torch.float32)
+
+    planner = PDMPPONuPlanPlanner.__new__(PDMPPONuPlanPlanner)
+    planner._device = torch.device("cpu")
+    planner._ppo_planner = SimpleNamespace(_obs_buf=np.zeros(8, dtype=np.float32), _lstm_h=None, _lstm_c=None)
+    planner._ensemble_policies = [_DummyEnsemblePolicy(0.0, 1.0), _DummyEnsemblePolicy(2.0, 3.0)]
+    planner._ensemble_lstm_h = [torch.zeros(1, 4), torch.zeros(1, 4)]
+    planner._ensemble_lstm_c = [torch.zeros(1, 4), torch.zeros(1, 4)]
+
+    epistemic, val_var = planner._compute_uncertainty(None)
+    assert math.isfinite(epistemic) and math.isclose(epistemic, 2.0, abs_tol=1e-5)
+    assert math.isclose(val_var, 1.0, abs_tol=1e-5)
+
+    # Thread isolation for hybrid_controller.set_use_pdm / get_use_pdm
+    results = {}
+    barrier = threading.Barrier(2)
+
+    def _worker(name: str, flag: bool):
+        hybrid_controller.set_use_pdm(flag)
+        barrier.wait()
+        results[name] = hybrid_controller.get_use_pdm()
+
+    t1 = threading.Thread(target=_worker, args=("t1", True))
+    t2 = threading.Thread(target=_worker, args=("t2", False))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert results == {"t1": True, "t2": False}
+
+
+def test_estimators_histogram_zero_smoothing_no_runtime_warning():
+    """histogram_estimate and broadcast_det emit zero RuntimeWarnings on additive_smoothing=0 all-NaN."""
+    import warnings
+    from pufferlib.ocean.benchmark import estimators
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ll1 = estimators.histogram_estimate(
+            np.array([1.0], dtype=np.float64),
+            np.full((1, 4), np.nan, dtype=np.float64),
+            min_val=0.0,
+            max_val=5.0,
+            num_bins=5,
+            additive_smoothing=0.0,
+        )
+        sim_bcast = np.broadcast_to(np.full((1, 1, 3), np.nan, dtype=np.float64), (1, 4, 3))
+        log_ts = np.ones((1, 1, 3), dtype=np.float64)
+        ll2 = estimators.log_likelihood_estimate_timeseries(
+            log_ts, sim_bcast, 0.0, 5.0, 5, 0.0, treat_timesteps_independently=True
+        )
+        ll3 = estimators.log_likelihood_estimate_timeseries(
+            log_ts, sim_bcast, 0.0, 5.0, 5, 0.0, treat_timesteps_independently=False
+        )
+    runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warns == [], f"Unexpected RuntimeWarnings: {[str(w.message) for w in runtime_warns]}"
+    assert np.isnan(ll1).all() and np.isnan(ll2).all() and np.isnan(ll3).all()
+
+
+def test_drive_compute_obs_external_validation(tmp_path: Path):
+    """compute_obs_external normalizes float64/non-contiguous arrays, filters NaN rows, and rejects bad shapes cleanly."""
+    from pufferlib.ocean.drive import binding
+    from pufferlib.ocean.drive.drive import save_map_binary
+
+    objs = [
+        {
+            "id": 1,
+            "type": "vehicle",
+            "position": [{"x": 0.0, "y": 0.0, "z": 0.0} for _ in range(5)],
+            "velocity": [{"x": 1.0, "y": 0.0, "z": 0.0} for _ in range(5)],
+            "heading": [0.0 for _ in range(5)],
+            "valid": [1 for _ in range(5)],
+            "width": 2.0,
+            "length": 4.5,
+            "height": 1.5,
+            "goalPosition": {"x": 20.0, "y": 0.0, "z": 0.0},
+            "mark_as_expert": 0,
+        }
+    ]
+    roads = [
+        {
+            "id": 100,
+            "type": "road_edge",
+            "geometry": [{"x": -10.0, "y": -5.0, "z": 0.0}, {"x": 50.0, "y": -5.0, "z": 0.0}],
+            "map_element_id": 15,
+        }
+    ]
+    map_file = tmp_path / "map_000000.bin"
+    save_map_binary(
+        {"objects": objs, "roads": roads, "sdc_track_index": 0, "tracks_to_predict": []},
+        str(map_file),
+        unique_map_id=0,
+        trajectory_length=5,
+    )
+    obs_buf = np.zeros((1, 2750), dtype=np.float32)
+    handle = binding.init_obs_env(str(map_file), obs_buf)
+    try:
+        # Float64 + non-contiguous + NaN agent row must succeed and ignore NaN partner
+        raw_f64 = np.array(
+            [
+                [float("nan"), 0.0, 0.0, 0.0, 0.0, 2.0, 4.5, 1.0],
+                [5.0, 0.0, 0.0, 1.0, 0.0, 2.0, 4.5, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        noncontig = np.asfortranarray(raw_f64)
+        binding.compute_obs_external(handle, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 4.5, 20.0, 0.0, noncontig)
+        assert np.all(np.isfinite(obs_buf))
+
+        # 1D or <7 cols rejected cleanly with ValueError
+        with pytest.raises(ValueError):
+            binding.compute_obs_external(handle, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 4.5, 20.0, 0.0, np.zeros((8,), dtype=np.float32))
+        with pytest.raises(ValueError):
+            binding.compute_obs_external(handle, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 4.5, 20.0, 0.0, np.zeros((2, 5), dtype=np.float32))
+    finally:
+        binding.free_obs_env(handle)

@@ -246,7 +246,7 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
 
         # Signal to HybridEgoController which tracking mode to use
         from pufferlib.nuplan_integration import hybrid_controller
-        hybrid_controller.USE_PDM = use_pdm
+        hybrid_controller.set_use_pdm(use_pdm)
 
         if use_pdm:
             self._using_pdm = True
@@ -326,23 +326,9 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
         if getattr(self._ppo_planner, "_obs_buf", None) is None:
             return 0.0, 0.0
 
-        from pufferlib.ocean.drive import binding
-
         # Get the observation that was computed during PPO forward pass
         obs_tensor = torch.from_numpy(self._ppo_planner._obs_buf).float().unsqueeze(0).to(self._device)
 
-        # Get PPO's logits and value
-        ppo_logits = self._ppo_planner._policy  # need last logits
-        # Re-forward PPO to get logits (LSTM state already updated, but we need logits)
-        # Actually, PPO already ran — we need to extract its last logits
-        # The PPO planner doesn't expose logits directly, so we re-forward with current LSTM
-        # This is a no-op for LSTM state since we save/restore
-
-        saved_h = self._ppo_planner._lstm_h.clone()
-        saved_c = self._ppo_planner._lstm_c.clone()
-
-        # Rewind LSTM to before PPO ran (we can't, it already advanced)
-        # Instead, just forward ensemble members with current obs
         all_logits = []
         all_values = []
 
@@ -370,6 +356,11 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
 
     def _compute_epistemic_mi(self, all_logits) -> float:
         """Compute epistemic uncertainty as mutual information across ensemble members."""
+        if not all_logits:
+            return 0.0
+        if isinstance(all_logits[0], torch.distributions.Normal):
+            means = torch.stack([dist.mean for dist in all_logits], dim=0)
+            return float(means.var(dim=0, unbiased=False).sum(dim=-1).mean().item())
         # Collect softmax probabilities from each member
         all_probs = []
         for logits in all_logits:

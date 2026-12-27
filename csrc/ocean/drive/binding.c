@@ -4411,8 +4411,33 @@ static PyObject* compute_obs_external(PyObject* self, PyObject* args) {
 
     Drive* env = (Drive*)PyLong_AsVoidPtr(handle_obj);
     if (!env) {
-        PyErr_SetString(PyExc_ValueError, "Invalid env handle");
+        if (!PyErr_Occurred()) {
+            PyErr_SetString(PyExc_ValueError, "Invalid env handle");
+        }
         return NULL;
+    }
+
+    // Validate/normalize agent entities (tracked objects from nuPlan) before mutating env
+    PyArrayObject* agents_array = NULL;
+    int num_agents = 0;
+    if (agents_obj != Py_None) {
+        agents_array = (PyArrayObject*)PyArray_FROM_OTF(
+            agents_obj,
+            NPY_FLOAT32,
+            NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_ALIGNED | NPY_ARRAY_FORCECAST
+        );
+        if (!agents_array) {
+            return NULL;
+        }
+        if (PyArray_NDIM(agents_array) != 2 || PyArray_DIM(agents_array, 1) < 7) {
+            Py_DECREF(agents_array);
+            PyErr_SetString(
+                PyExc_ValueError,
+                "agents_array must be a 2D array with at least 7 columns"
+            );
+            return NULL;
+        }
+        num_agents = (int)PyArray_DIM(agents_array, 0);
     }
 
     // Subtract world mean (coordinates were centered during init)
@@ -4437,14 +4462,6 @@ static PyObject* compute_obs_external(PyObject* self, PyObject* args) {
         ego->goal_position_x = gx;
         ego->goal_position_y = gy;
         ego->collision_state = 0;
-    }
-
-    // Update agent entities (tracked objects from nuPlan)
-    PyArrayObject* agents_array = NULL;
-    int num_agents = 0;
-    if (agents_obj != Py_None && PyObject_TypeCheck(agents_obj, &PyArray_Type)) {
-        agents_array = (PyArrayObject*)agents_obj;
-        num_agents = (int)PyArray_DIM(agents_array, 0);
     }
 
     // Only reset and re-populate agents when an agents array is provided.
@@ -4478,7 +4495,7 @@ static PyObject* compute_obs_external(PyObject* self, PyObject* args) {
     compute_observations(env);
 
     // Now write partner features directly from the agents array
-    if (agents_array && num_agents > 0) {
+    if (agents_array && num_agents > 0 && env->active_agent_count > 0) {
         float* agent_data = (float*)PyArray_DATA(agents_array);
         int cols = (int)PyArray_DIM(agents_array, 1);
 
@@ -4499,7 +4516,7 @@ static PyObject* compute_obs_external(PyObject* self, PyObject* args) {
             float dx = ax - ego->x;
             float dy = ay - ego->y;
             float dist_sq = dx * dx + dy * dy;
-            if (dist_sq > 2500.0f) continue;  // > 50m away
+            if (!(dist_sq <= 2500.0f)) continue;  // > 50m away or non-finite
             candidates[num_candidates].idx = j;
             candidates[num_candidates].dist_sq = dist_sq;
             num_candidates++;
@@ -4561,6 +4578,7 @@ static PyObject* compute_obs_external(PyObject* self, PyObject* args) {
         }
     }
 
+    Py_XDECREF(agents_array);
     Py_RETURN_NONE;
 }
 
@@ -8431,12 +8449,12 @@ typedef struct BbxRolloutDetCtx {
 static inline void bbx_fill_valid_row(const float *xs, uint8_t *vs, int sim_steps) {
     if (sim_steps <= 0) return;
     float x0 = xs[0];
-    uint8_t ok = (x0 < -9000.0f) ? 0u : 1u;
+    uint8_t ok = (!isfinite(x0) || x0 < -9000.0f) ? 0u : 1u;
     vs[0] = ok;
     for (int s = 1; s < sim_steps; s++) {
         if (ok) {
             float v = xs[s];
-            if (v < -9000.0f || fabsf(v - x0) > 5000.0f) ok = 0u;
+            if (!isfinite(v) || v < -9000.0f || fabsf(v - x0) > 5000.0f) ok = 0u;
         }
         vs[s] = ok;
     }
@@ -11202,7 +11220,7 @@ static void bbx_wosac_commit_cb(int blk_idx, void* ctx_v) {
             for (int a = 0; a < gn; a++) {
                 float x0 = c->sx[gb + a];
                 x0_blk[a] = x0;
-                alive_blk[a] = (x0 < -9000.0f) ? 0u : 1u;
+                alive_blk[a] = (!isfinite(x0) || x0 < -9000.0f) ? 0u : 1u;
             }
         }
         for (int t0 = 0; t0 < T; t0 += BBX_COMMIT_T_TILE) {
@@ -11236,7 +11254,7 @@ static void bbx_wosac_commit_cb(int blk_idx, void* ctx_v) {
                             dv[0] = alive;
                         } else {
                             float xt = tile_x[a][dt];
-                            if (alive && (xt < -9000.0f || fabsf(xt - x0) > 5000.0f)) {
+                            if (alive && (!isfinite(xt) || xt < -9000.0f || fabsf(xt - x0) > 5000.0f)) {
                                 alive = 0u;
                             }
                             dv[dt] = alive;

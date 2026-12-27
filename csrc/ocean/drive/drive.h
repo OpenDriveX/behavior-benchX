@@ -6133,6 +6133,7 @@ struct EntitySnapshot {
 typedef struct DriveSnapshot DriveSnapshot;
 struct DriveSnapshot {
     int timestep;
+    int routes_dirty;
     int num_entities;
     int active_agent_count;
     EntitySnapshot* entity_snapshots;
@@ -6149,6 +6150,7 @@ static DriveSnapshot* create_snapshot_ex(Drive* env, int save_obs) {
     if (!snapshot) return NULL;
 
     snapshot->timestep = env->timestep;
+    snapshot->routes_dirty = env->routes_dirty;
     // Only snapshot mutable object entities (0..num_objects-1); road entities are immutable.
     int n_snap = env->num_objects;
     if (n_snap > env->num_entities) n_snap = env->num_entities;
@@ -6269,6 +6271,7 @@ static inline int bbx_drive_is_rand_free(const Drive *env) {
 static void snapshot_refresh_no_obs(DriveSnapshot* snapshot, Drive* env) {
     if (!snapshot || !env) return;
     snapshot->timestep = env->timestep;
+    snapshot->routes_dirty = env->routes_dirty;
     int n_snap = snapshot->num_entities;
     if (n_snap > env->num_objects) n_snap = env->num_objects;
     if (n_snap > env->num_entities) n_snap = env->num_entities;
@@ -6355,6 +6358,7 @@ static void restore_snapshot_ex(Drive* env, DriveSnapshot* snapshot, int restore
     if (!snapshot) return;
 
     env->timestep = snapshot->timestep;
+    env->routes_dirty = snapshot->routes_dirty;
 
     int n_restore = snapshot->num_entities;
     if (n_restore > env->num_objects) n_restore = env->num_objects;
@@ -8863,7 +8867,8 @@ void c_step(Drive *env) {
     // Compute rewards and only rewards!! Do not replace agents here, to not break the correct reward calculation for the following agents in the iteration.
     int pdm_ego = env->pdm_ego_only_idx;
     int pdm_fast_non_ego = (pdm_ego >= 0 &&
-                            env->goal_behavior != GOAL_SAMPLE_LANE_AHEAD);
+                            env->goal_behavior != GOAL_SAMPLE_LANE_AHEAD &&
+                            env->goal_behavior != GOAL_GENERATE_NEW);
     for (int i = 0; i < env->active_agent_count; i++) {
         int agent_idx = env->active_agent_indices[i];
         env->entities[agent_idx].collision_state = 0;

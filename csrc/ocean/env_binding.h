@@ -302,11 +302,6 @@ static PyObject *vec_init(PyObject *self, PyObject *args, PyObject *kwargs) {
         return NULL;
     }
 
-    VecEnv *vec = (VecEnv *)calloc(1, sizeof(VecEnv));
-    if (!vec) {
-        PyErr_SetString(PyExc_MemoryError, "Failed to allocate vec env");
-        return NULL;
-    }
     PyObject *num_envs_arg = PyTuple_GetItem(args, 5);
     if (!PyObject_TypeCheck(num_envs_arg, &PyLong_Type)) {
         PyErr_SetString(PyExc_TypeError, "num_envs must be an integer");
@@ -315,12 +310,6 @@ static PyObject *vec_init(PyObject *self, PyObject *args, PyObject *kwargs) {
     int num_envs = PyLong_AsLong(num_envs_arg);
     if (num_envs <= 0) {
         PyErr_SetString(PyExc_TypeError, "num_envs must be greater than 0");
-        return NULL;
-    }
-    vec->num_envs = num_envs;
-    vec->envs = (Env **)calloc(num_envs, sizeof(Env *));
-    if (!vec->envs) {
-        PyErr_SetString(PyExc_MemoryError, "Failed to allocate vec env");
         return NULL;
     }
 
@@ -406,19 +395,37 @@ static PyObject *vec_init(PyObject *self, PyObject *args, PyObject *kwargs) {
         return NULL;
     }
 
+    VecEnv *vec = (VecEnv *)calloc(1, sizeof(VecEnv));
+    if (!vec) {
+        PyErr_SetString(PyExc_MemoryError, "Failed to allocate vec env");
+        return NULL;
+    }
+    vec->num_envs = num_envs;
+    vec->envs = (Env **)calloc(num_envs, sizeof(Env *));
+    if (!vec->envs) {
+        free(vec);
+        PyErr_SetString(PyExc_MemoryError, "Failed to allocate vec env");
+        return NULL;
+    }
+
     // If kwargs is NULL, create a new dictionary
     if (kwargs == NULL) {
         kwargs = PyDict_New();
+        if (!kwargs) {
+            free(vec->envs);
+            free(vec);
+            return NULL;
+        }
     } else {
         Py_INCREF(kwargs); // We need to increment the reference since we'll be modifying it
     }
 
+    int initialized = 0;
     for (int i = 0; i < num_envs; i++) {
         Env *env = (Env *)calloc(1, sizeof(Env));
         if (!env) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate environment");
-            Py_DECREF(kwargs);
-            return NULL;
+            goto fail;
         }
         vec->envs[i] = env;
 
@@ -437,25 +444,47 @@ static PyObject *vec_init(PyObject *self, PyObject *args, PyObject *kwargs) {
 
         // Add the seed to kwargs for this environment
         PyObject *py_seed = PyLong_FromLong(env_seed);
-        if (PyDict_SetItemString(kwargs, "seed", py_seed) < 0) {
-            PyErr_SetString(PyExc_RuntimeError, "Failed to set seed in kwargs");
-            Py_DECREF(py_seed);
-            Py_DECREF(kwargs);
-            return NULL;
+        if (!py_seed || PyDict_SetItemString(kwargs, "seed", py_seed) < 0) {
+            Py_XDECREF(py_seed);
+            if (!PyErr_Occurred()) {
+                PyErr_SetString(PyExc_RuntimeError, "Failed to set seed in kwargs");
+            }
+            free(env);
+            vec->envs[i] = NULL;
+            goto fail;
         }
         Py_DECREF(py_seed);
 
         PyObject *empty_args = PyTuple_New(0);
+        if (!empty_args) {
+            free(env);
+            vec->envs[i] = NULL;
+            goto fail;
+        }
         my_init(env, empty_args, kwargs);
         Py_DECREF(empty_args);
         if (PyErr_Occurred()) {
-            Py_DECREF(kwargs);
-            return NULL;
+            free(env);
+            vec->envs[i] = NULL;
+            goto fail;
         }
+        initialized = i + 1;
     }
 
     Py_DECREF(kwargs);
     return PyLong_FromVoidPtr(vec);
+
+fail:
+    for (int j = 0; j < initialized; j++) {
+        if (vec->envs[j]) {
+            c_close(vec->envs[j]);
+            free(vec->envs[j]);
+        }
+    }
+    free(vec->envs);
+    free(vec);
+    Py_DECREF(kwargs);
+    return NULL;
 }
 
 // Python function to close the environment

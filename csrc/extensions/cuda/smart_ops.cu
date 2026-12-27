@@ -4981,6 +4981,11 @@ torch::Tensor smart_decoder_step_eval(
                 "smart_decoder_step_eval requires kv_t_caches.size() >= num_layers");
     TORCH_CHECK(static_cast<int64_t>(all_weights.size()) >= num_layers * 3 * W_PER_LAYER,
                 "smart_decoder_step_eval requires at least num_layers * 3 * 27 weight tensors");
+    for (int64_t i = 0; i < num_pt2a; ++i) {
+        TORCH_CHECK(pt2a_kv_caches[i].is_cuda() && pt2a_kv_caches[i].dim() == 2 &&
+                    pt2a_kv_caches[i].size(1) == hd2 && pt2a_kv_caches[i].stride(1) == 1,
+                    "smart_decoder_step_eval invalid pt2a_kv_caches[", i, "]");
+    }
     for (int64_t i = 0; i < num_layers; ++i) {
         TORCH_CHECK(kv_t_caches[i].is_cuda() && kv_t_caches[i].is_contiguous() && kv_t_caches[i].dim() == 3 &&
                     kv_t_caches[i].size(0) == n_dst && kv_t_caches[i].size(2) == hd2,
@@ -5132,6 +5137,11 @@ torch::Tensor smart_decoder_full_eval(
     int64_t num_pt2a = static_cast<int64_t>(pt2a_kv_caches.size());
     bool save_kv = !kv_t_caches.empty();
     TORCH_CHECK(num_pt2a > 0, "smart_decoder_full_eval requires non-empty pt2a_kv_caches");
+    for (int64_t i = 0; i < num_pt2a; ++i) {
+        TORCH_CHECK(pt2a_kv_caches[i].is_cuda() && pt2a_kv_caches[i].dim() == 2 &&
+                    pt2a_kv_caches[i].size(1) == hd2 && pt2a_kv_caches[i].stride(1) == 1,
+                    "smart_decoder_full_eval invalid pt2a_kv_caches[", i, "]");
+    }
     TORCH_CHECK(static_cast<int64_t>(all_weights.size()) >= num_layers * 3 * W_PER_LAYER,
                 "smart_decoder_full_eval requires at least num_layers * 3 * 27 weight tensors");
     if (save_kv) {
@@ -5675,15 +5685,24 @@ void smart_decoder_rollout_cuda(
     int64_t pl2a_max_neighbors
 ) {
     TORCH_CHECK(h_query_0.is_cuda(), "smart_decoder_rollout_cuda requires CUDA tensors");
+    TORCH_CHECK(h_query_0.dim() == 2, "smart_decoder_rollout_cuda requires 2D h_query_0");
+    TORCH_CHECK(num_recurrent >= 0, "smart_decoder_rollout_cuda requires num_recurrent >= 0");
+    TORCH_CHECK(t_window >= 0, "smart_decoder_rollout_cuda requires t_window >= 0");
     c10::cuda::CUDAGuard device_guard(h_query_0.device());
 
     const int64_t N = h_query_0.size(0);
     const int64_t hidden = h_query_0.size(1);
-    if (N == 0 || num_recurrent <= 0) return;
+    if (N == 0 || num_recurrent == 0) return;
 
     TORCH_CHECK(hidden == 64, "smart_decoder_rollout_cuda requires hidden_dim == 64");
+    TORCH_CHECK(r_t_weights.size() == 11 && r_a2a_weights.size() == 11 &&
+                r_pt2a_weights.size() == 11 && x_a_weights.size() == 11,
+                "Expected 11 Fourier weight tensors for each of r_t, r_a2a, r_pt2a, x_a");
     TORCH_CHECK(fourier_eps.size() == 8, "Expected 8 fourier_eps");
     TORCH_CHECK(head_fusion_weights.size() == 16 && head_fusion_eps.size() == 3, "Expected 16 head_fusion_weights and 3 eps");
+    TORCH_CHECK(pos_a.is_cuda() && head_a.is_cuda() && head_vector_a.is_cuda() &&
+                pred_traj.is_cuda() && pred_head.is_cuda() && next_token_out.is_cuda(),
+                "In-place rollout state/output tensors must be CUDA tensors");
     TORCH_CHECK(pos_a.is_contiguous() && head_a.is_contiguous() && head_vector_a.is_contiguous() &&
                 pred_traj.is_contiguous() && pred_head.is_contiguous() && next_token_out.is_contiguous(),
                 "In-place rollout state/output tensors must be contiguous");
@@ -5715,10 +5734,26 @@ void smart_decoder_rollout_cuda(
     const FourierPackedPtrs fp_p = unpack_fourier_f64_h64(rp_c, fourier_eps[4], fourier_eps[5]);
     const FourierPackedPtrs fp_x = unpack_fourier_f64_h64(xa_c, fourier_eps[6], fourier_eps[7]);
 
+    TORCH_CHECK(tb_c.dim() >= 3 && tb_c.size(0) == 3 && shift >= 1 && tb_c.size(2) >= shift + 1,
+                "smart_decoder_rollout_cuda invalid traj_all_buf or shift");
+    TORCH_CHECK(pos_a.dim() == 3 && pos_a.size(0) == N && pos_a.size(2) == 2,
+                "smart_decoder_rollout_cuda pos_a must be (N, T, 2)");
     const int64_t V = tb_c.size(1);
     const int64_t T = pos_a.size(1);
+    TORCH_CHECK(head_a.dim() == 2 && head_a.size(0) == N && head_a.size(1) == T &&
+                head_vector_a.dim() == 3 && head_vector_a.size(0) == N && head_vector_a.size(1) == T && head_vector_a.size(2) == 2 &&
+                mask_c.dim() == 2 && mask_c.size(0) == N && mask_c.size(1) == T &&
+                at_c.dim() == 1 && at_c.size(0) == N &&
+                pred_traj.dim() == 3 && pred_traj.size(0) == N && pred_traj.size(2) == 2 &&
+                pred_head.dim() == 2 && pred_head.size(0) == N &&
+                next_token_out.dim() == 2 && next_token_out.size(0) == N &&
+                ppl_c.dim() == 2 && ppl_c.size(1) >= 2 &&
+                ptra_c.dim() == 1 && ptra_c.size(0) >= 2 &&
+                ptrp_c.dim() == 1 && ptrp_c.size(0) == ptra_c.size(0),
+                "smart_decoder_rollout_cuda tensor shape mismatch");
     const int64_t M = ppl_c.size(0);
     const int64_t num_future = pred_traj.size(1);
+    TORCH_CHECK(pred_head.size(1) == num_future, "smart_decoder_rollout_cuda pred_head shape mismatch");
     const int num_graphs = static_cast<int>(ptra_c.size(0) - 1);
     const int pos_dim_pl = static_cast<int>(ppl_c.size(1));
     const int64_t hd = num_heads * head_dim;
@@ -5727,6 +5762,11 @@ void smart_decoder_rollout_cuda(
     constexpr int64_t W_PER_LAYER = 27;
     TORCH_CHECK(num_layers > 0 && num_pt2a > 0 && shift >= 1 && H_tok >= 1 && V > 0,
                 "smart_decoder_rollout_cuda invalid layer/token configuration");
+    for (int64_t i = 0; i < num_pt2a; ++i) {
+        TORCH_CHECK(pt2a_kv_caches[i].is_cuda() && pt2a_kv_caches[i].dim() == 2 &&
+                    pt2a_kv_caches[i].size(1) == hd2 && pt2a_kv_caches[i].stride(1) == 1,
+                    "smart_decoder_rollout_cuda invalid pt2a_kv_caches[", i, "]");
+    }
     TORCH_CHECK(static_cast<int64_t>(kv_t_caches.size()) >= num_layers &&
                 static_cast<int64_t>(all_attn_weights.size()) >= num_layers * 3 * W_PER_LAYER,
                 "smart_decoder_rollout_cuda insufficient kv_t_caches or all_attn_weights");

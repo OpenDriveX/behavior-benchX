@@ -12,6 +12,8 @@ reads at each step. This avoids needing a direct reference between planner and
 controller (which nuPlan's architecture doesn't support).
 """
 
+import threading
+
 from nuplan.common.actor_state.ego_state import EgoState
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.simulation.controller.abstract_controller import AbstractEgoController
@@ -20,8 +22,22 @@ from nuplan.planning.simulation.controller.tracker.abstract_tracker import Abstr
 from nuplan.planning.simulation.simulation_time_controller.simulation_iteration import SimulationIteration
 from nuplan.planning.simulation.trajectory.abstract_trajectory import AbstractTrajectory
 
-# Module-level flag set by PDMPPONuPlanPlanner at each step
+# Module-level flag (single-thread fallback) + thread-local flag set by PDMPPONuPlanPlanner
 USE_PDM = False
+_THREAD_STATE = threading.local()
+
+
+def set_use_pdm(use_pdm: bool) -> None:
+    """Set PDM tracking mode for the current thread (and mirror module flag)."""
+    global USE_PDM
+    flag = bool(use_pdm)
+    _THREAD_STATE.use_pdm = flag
+    USE_PDM = flag
+
+
+def get_use_pdm() -> bool:
+    """Read PDM tracking mode for the current thread, falling back to module flag."""
+    return bool(getattr(_THREAD_STATE, "use_pdm", USE_PDM))
 
 
 class HybridEgoController(AbstractEgoController):
@@ -58,7 +74,7 @@ class HybridEgoController(AbstractEgoController):
         ego_state: EgoState,
         trajectory: AbstractTrajectory,
     ) -> None:
-        if USE_PDM:
+        if get_use_pdm():
             # Two-stage: LQR tracker + kinematic bicycle (what PDM expects)
             sampling_time = next_iteration.time_point - current_iteration.time_point
             dynamic_state = self._tracker.track_trajectory(

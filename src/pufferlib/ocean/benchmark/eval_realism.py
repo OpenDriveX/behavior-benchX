@@ -468,8 +468,9 @@ def _detect_sim_valid(x_arr: np.ndarray) -> np.ndarray:
         return np.ones(x_arr.shape, dtype=bool)
     x0 = x_arr[..., :1]
     nonfinite = ~np.isfinite(x_arr)
-    bad = nonfinite | (x_arr < -9000.0) | (np.abs(x_arr - x0) > 5000.0)
-    bad[..., 0] = nonfinite[..., 0] | (x_arr[..., 0] < -9000.0)
+    with np.errstate(invalid="ignore"):
+        bad = nonfinite | (x_arr < -9000.0) | (np.abs(x_arr - x0) > 5000.0)
+        bad[..., 0] = nonfinite[..., 0] | (x_arr[..., 0] < -9000.0)
     return ~np.logical_or.accumulate(bad, axis=-1)
 
 
@@ -1429,16 +1430,22 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
             if veh_orig_indices:
                 sdc_veh_idx = veh_orig_indices.index(sdc_track) if sdc_track in veh_orig_indices else 0
                 sdc_obj = objects[veh_orig_indices[sdc_veh_idx]]
-                ref_idx = min(num_hist - 1, len(sdc_obj["traj_x"]) - 1)
-                center_pos = np.array(
-                    [sdc_obj["traj_x"][ref_idx], sdc_obj["traj_y"][ref_idx]], dtype=np.float32
-                )
+                if len(sdc_obj["traj_x"]) > 0:
+                    ref_idx = min(num_hist - 1, len(sdc_obj["traj_x"]) - 1)
+                    center_pos = np.array(
+                        [sdc_obj["traj_x"][ref_idx], sdc_obj["traj_y"][ref_idx]], dtype=np.float32
+                    )
+                else:
+                    center_pos = np.zeros(2, dtype=np.float32)
             elif objects:
                 sdc_obj = objects[0]
-                ref_idx = min(num_hist - 1, len(sdc_obj["traj_x"]) - 1)
-                center_pos = np.array(
-                    [sdc_obj["traj_x"][ref_idx], sdc_obj["traj_y"][ref_idx]], dtype=np.float32
-                )
+                if len(sdc_obj["traj_x"]) > 0:
+                    ref_idx = min(num_hist - 1, len(sdc_obj["traj_x"]) - 1)
+                    center_pos = np.array(
+                        [sdc_obj["traj_x"][ref_idx], sdc_obj["traj_y"][ref_idx]], dtype=np.float32
+                    )
+                else:
+                    center_pos = np.zeros(2, dtype=np.float32)
             else:
                 center_pos = np.zeros(2, dtype=np.float32)
 
@@ -1447,8 +1454,10 @@ def _evaluate_open_loop(env, planner_type, type_cfg, action_config,
             env_pos = np.stack(
                 [gt["x"][cur:nxt, 0, env_ref_t], gt["y"][cur:nxt, 0, env_ref_t]], axis=-1
             ) if gt["x"].shape[2] > 0 else np.zeros((n_env, 2), dtype=np.float32)
-            if n_ds > 0:
-                ds_pos_world = ds_data["agent"]["position"][:, num_hist - 1, :].numpy() + center_pos
+            ds_pos = ds_data["agent"]["position"]
+            if n_ds > 0 and ds_pos.shape[1] > 0:
+                ds_ref_t = min(num_hist - 1, ds_pos.shape[1] - 1)
+                ds_pos_world = ds_pos[:, ds_ref_t, :].numpy() + center_pos
                 tree = cKDTree(ds_pos_world.astype(np.float64))
                 dists, indices = tree.query(env_pos.astype(np.float64))
                 matched = dists < 0.1

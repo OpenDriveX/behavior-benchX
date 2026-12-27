@@ -531,14 +531,16 @@ class HistoryBuffer:
         self.heading[:n, t] = heading[:n]
         # Only mark agents with valid positions and non-zero dimensions
         # (removed agents have x=-10000, inactive slots have width/length=0)
-        self.valid[:n, t] = (
+        valid_t = (
             (x[:n] > -9000) & (y[:n] > -9000)
             & (width[:n] > 0) & (length[:n] > 0)
         )
-        self.width[:n] = width[:n]
-        self.length[:n] = length[:n]
+        self.valid[:n, t] = valid_t
+        # Only update static metadata for valid slots so occluded/absent agents keep prior width/length/type
+        self.width[:n] = np.where(valid_t, width[:n], self.width[:n])
+        self.length[:n] = np.where(valid_t, length[:n], self.length[:n])
         if agent_type is not None:
-            self.agent_type[:n] = agent_type[:n]
+            self.agent_type[:n] = np.where(valid_t, agent_type[:n], self.agent_type[:n])
 
         # Compute velocity from position differences (only for valid agents)
         if t > 0:
@@ -620,6 +622,7 @@ class SMARTPlanner(BasePlanner):
         self.history = HistoryBuffer(
             max_agents=128,
             max_steps=200,  # enough for full sim (91 steps) with margin
+            dt=config.dt,
         )
         self.map_data = None  # Cached tokenized roads
         self._scenario_objects = None
@@ -1948,11 +1951,12 @@ class BatchSMARTController:
         v_now = (all_x > -9000.0) & (all_y > -9000.0) & (all_wid > 0.0) & (all_len > 0.0)
         self._flat_hvalid[t_slot] = v_now
         if t_slot > 0:
+            dt_vel = float(cfg.dt) if float(cfg.dt) > 0.0 else 0.1
             v_pair = v_now & self._flat_hvalid[t_slot - 1]
             dx = all_x - self._flat_hx[t_slot - 1]
             dy = all_y - self._flat_hy[t_slot - 1]
-            self._flat_hvx[t_slot] = np.where(v_pair, dx / 0.1, 0.0)
-            self._flat_hvy[t_slot] = np.where(v_pair, dy / 0.1, 0.0)
+            self._flat_hvx[t_slot] = np.where(v_pair, dx / dt_vel, 0.0)
+            self._flat_hvy[t_slot] = np.where(v_pair, dy / dt_vel, 0.0)
         self._flat_num_steps = t_slot + 1
 
         should_predict = (
@@ -2671,11 +2675,12 @@ class _WavefrontSMARTAdapter:
                     v_t = (hx > -9000.0) & (hy > -9000.0) & w_ok
                     self._flat_hvalid[t_idx] = v_t
                     if t_idx > 0:
+                        dt_vel = dt if dt > 0.0 else 0.1
                         v_pair = v_t & self._flat_hvalid[t_idx - 1]
                         dx_b = hx - self._flat_hx[t_idx - 1]
                         dy_b = hy - self._flat_hy[t_idx - 1]
-                        self._flat_hvx[t_idx] = np.where(v_pair, dx_b / 0.1, 0.0)
-                        self._flat_hvy[t_idx] = np.where(v_pair, dy_b / 0.1, 0.0)
+                        self._flat_hvx[t_idx] = np.where(v_pair, dx_b / dt_vel, 0.0)
+                        self._flat_hvy[t_idx] = np.where(v_pair, dy_b / dt_vel, 0.0)
                 self._flat_width[:] = self._all_wid
                 self._flat_length[:] = self._all_len
                 self._flat_atype[:] = self._all_type
@@ -2703,11 +2708,12 @@ class _WavefrontSMARTAdapter:
         )
         self._flat_hvalid[t_slot] = v_now
         if t_slot > 0:
+            dt_vel = dt if dt > 0.0 else 0.1
             v_pair = v_now & self._flat_hvalid[t_slot - 1]
             dx_v = self._all_x - self._flat_hx[t_slot - 1]
             dy_v = self._all_y - self._flat_hy[t_slot - 1]
-            self._flat_hvx[t_slot] = np.where(v_pair, dx_v / 0.1, 0.0)
-            self._flat_hvy[t_slot] = np.where(v_pair, dy_v / 0.1, 0.0)
+            self._flat_hvx[t_slot] = np.where(v_pair, dx_v / dt_vel, 0.0)
+            self._flat_hvy[t_slot] = np.where(v_pair, dy_v / dt_vel, 0.0)
         self._num_steps = t_slot + 1
 
         should_predict = (

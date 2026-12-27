@@ -129,7 +129,7 @@ class SMARTNuPlanPlanner(AbstractPlanner):
         os.unlink(tmp_bin)
 
         # Initialize history buffer
-        self._history = HistoryBuffer(max_agents=256, max_steps=200)
+        self._history = HistoryBuffer(max_agents=256, max_steps=200, dt=self._trajectory_dt)
         self._track_id_to_idx = {}
         self._step = 0
         self._initialized = True
@@ -334,7 +334,11 @@ class SMARTNuPlanPlanner(AbstractPlanner):
         center_pos = position[ego_idx, T_hist - 1].copy()
         self._center_pos = center_pos.copy()
 
-        # Motion tokens for historical portion
+        # Map raw types (1=veh, 2=ped, 3=cyc -> SMART 0=veh, 1=ped, 2=cyc) before tokenization
+        raw_types = hist.agent_type[valid_indices]
+        smart_types = np.where(raw_types == 2, 1, np.where(raw_types == 3, 2, 0)).astype(np.int64)
+
+        # Motion tokens for historical portion (use per-type codebooks when ped/cyc present)
         motion_cb = self._motion_codebook_data["token"]["veh"]
         num_total_tokens = (T - 1) // shift
         token_data = compute_token_data(
@@ -343,6 +347,7 @@ class SMARTNuPlanPlanner(AbstractPlanner):
             valid_masks=valid_mask[:, :T_hist],
             shift=shift,
             codebook=motion_cb,
+            agent_types=smart_types,
         )
         num_hist_tokens = token_data["token_idx"].shape[1]
         if num_hist_tokens < num_total_tokens:
@@ -371,9 +376,7 @@ class SMARTNuPlanPlanner(AbstractPlanner):
         category = torch.full((M,), 3, dtype=torch.long)
         category[ego_idx] = 5
 
-        # Build HeteroData (map raw 1=veh, 2=ped, 3=cyc -> SMART 0=veh, 1=ped, 2=cyc)
-        raw_types = hist.agent_type[valid_indices]
-        smart_types = np.where(raw_types == 2, 1, np.where(raw_types == 3, 2, 0)).astype(np.int64)
+        # Build HeteroData
         data = HeteroData()
         data["agent"]["position"] = torch.from_numpy(position).float()
         data["agent"]["heading"] = torch.from_numpy(heading).float()

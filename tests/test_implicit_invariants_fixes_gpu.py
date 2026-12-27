@@ -344,3 +344,167 @@ def test_gpu_smart_t0_edges_unlimited_pl2a_gt300_parity():
     dst_ptr_pl2a = out[6]
     # Every (agent, h) node has all 350 map polygons -> total = N * H * 350 = 1400 > 300*N*H
     assert int(dst_ptr_pl2a[-1].item()) == N * H * M
+
+
+def test_gpu_csr_graph_attn_all_neg_inf_all_four_variants():
+    """All 4 csr_graph_attn_* kernel variants return NaN on all--Inf rows (matching torch.softmax) and finite on deg==0."""
+    dev = torch.device("cuda")
+    variants = [
+        (64, 4, 8, True),   # subwarp8_fused_krvr_k64 (hidden=64, H=4, D=8, has_pos_emb=True)
+        (32, 4, 8, False),  # subwarp8 (D=8)
+        (64, 4, 16, False), # subwarp16 (D=16)
+        (64, 2, 32, False), # warp (D=32)
+    ]
+    for hidden, nh, hd, has_pos in variants:
+        attn = AttentionLayer(hidden, nh, hd, 0.0, bipartite=False, has_pos_emb=has_pos).to(dev).eval()
+        with torch.no_grad():
+            for mod in attn.modules():
+                if isinstance(mod, torch.nn.Linear):
+                    mod.weight.zero_()
+                    if mod.bias is not None:
+                        mod.bias.zero_()
+                elif isinstance(mod, torch.nn.LayerNorm):
+                    mod.weight.fill_(1.0)
+                    mod.bias.zero_()
+            attn.to_q.weight[:, 0] = 1e20
+            attn.to_k.weight[:, 0] = -1e20
+            attn.to_v.weight.fill_(1.0)
+            attn.to_out.weight.fill_(1.0)
+            attn.to_s.weight.fill_(1.0)
+            attn.to_g.weight.fill_(1.0)
+        w = attn.pack_eval_weights(mode="self", zeros_hd=torch.zeros(nh * hd, device=dev))
+        x = torch.zeros((2, hidden), dtype=torch.float32, device=dev)
+        x[0, 0] = 10.0  # row 0 has 1 self-edge with q*k = -inf -> softmax([-inf]) = NaN
+        x[1, 0] = 1.0   # row 1 has degree 0 -> finite
+        ei = torch.tensor([[0], [0]], dtype=torch.int64, device=dev)
+        dp, ss, _ = torch.ops.pufferlib.build_csr_cuda(ei, 2)
+        r_sorted = torch.zeros((1, hidden), dtype=torch.float32, device=dev) if has_pos else None
+        out, _ = torch.ops.pufferlib.smart_attn_layer_eval(
+            x, None, None, r_sorted, dp, ss, w, nh, hd, hd**-0.5, True, has_pos, False
+        )
+        torch.cuda.synchronize()
+        assert torch.isnan(out[0]).all(), f"Variant {(hidden, nh, hd, has_pos)} failed all--Inf -> NaN"
+        assert torch.isfinite(out[1]).all(), f"Variant {(hidden, nh, hd, has_pos)} corrupted deg==0 row"
+
+
+def test_gpu_smart_decoder_rollout_cuda_guards():
+    """smart_decoder_rollout_cuda handles num_recurrent==0 safely and rejects negative num_recurrent / short weight lists."""
+    dev = torch.device("cuda")
+    N, T, V = 2, 4, 8
+    hq0 = torch.zeros((N, 64), dtype=torch.float32, device=dev)
+    tb = torch.zeros((3, V, 6, 4, 2), dtype=torch.float32, device=dev)
+    ate = torch.zeros((3, V, 64), dtype=torch.float32, device=dev)
+    at = torch.zeros((N,), dtype=torch.int64, device=dev)
+    cat = torch.zeros((N, 64), dtype=torch.float32, device=dev)
+    mask = torch.ones((N, T), dtype=torch.bool, device=dev)
+    pos_a = torch.zeros((N, T, 2), dtype=torch.float32, device=dev)
+    head_a = torch.zeros((N, T), dtype=torch.float32, device=dev)
+    hvec_a = torch.ones((N, T, 2), dtype=torch.float32, device=dev)
+    pos_pl = torch.zeros((2, 2), dtype=torch.float32, device=dev)
+    ori_pl = torch.zeros((2,), dtype=torch.float32, device=dev)
+    ptr_a = torch.tensor([0, N], dtype=torch.int64, device=dev)
+    ptr_p = torch.tensor([0, 2], dtype=torch.int64, device=dev)
+    pred_traj = torch.zeros((N, 5, 2), dtype=torch.float32, device=dev)
+    pred_head = torch.zeros((N, 5), dtype=torch.float32, device=dev)
+    next_tok = torch.zeros((N, 1), dtype=torch.int64, device=dev)
+
+    # num_recurrent == 0 is a clean no-op
+    torch.ops.pufferlib.smart_decoder_rollout_cuda(
+        hq0, [], [], tb, ate, at, cat, mask, pos_a, head_a, hvec_a, pos_pl, ori_pl, ptr_a, ptr_p,
+        pred_traj, pred_head, next_tok, [], [], [], [], [], [], [], [],
+        2, 0, 5, 4, 1, 4, 8, 0.35, 50.0, 32, 50.0, 0,
+    )
+    torch.cuda.synchronize()
+
+    # num_recurrent < 0 raises RuntimeError
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.smart_decoder_rollout_cuda(
+            hq0, [], [], tb, ate, at, cat, mask, pos_a, head_a, hvec_a, pos_pl, ori_pl, ptr_a, ptr_p,
+            pred_traj, pred_head, next_tok, [], [], [], [], [], [], [], [],
+            2, -1, 5, 4, 1, 4, 8, 0.35, 50.0, 32, 50.0, 0,
+        )
+
+    # Short r_*_weights list raises RuntimeError cleanly (instead of C++ std::vector OOB segfault!)
+    with pytest.raises(RuntimeError):
+        torch.ops.pufferlib.smart_decoder_rollout_cuda(
+            hq0, [], [], tb, ate, at, cat, mask, pos_a, head_a, hvec_a, pos_pl, ori_pl, ptr_a, ptr_p,
+            pred_traj, pred_head, next_tok, [], [], [], [], [], [1e-5] * 8, [torch.zeros(1, device=dev)] * 16, [1e-5] * 3,
+            2, 1, 5, 4, 1, 4, 8, 0.35, 50.0, 32, 50.0, 0,
+        )
+
+
+def test_gpu_wosac_map_batch_subnormal_dot():
+    """CUDA wosac_map_batch_cuda handles subnormal-dot micro-segment (0,0)->(1e-20,0) without NaN/Inf."""
+    dev = torch.device("cuda")
+    px = torch.tensor([0.0, 1e-20, 0.0, 10.0], dtype=torch.float32)
+    py = torch.tensor([0.0, 0.0, 5.0, 5.0], dtype=torch.float32)
+    pl = torch.tensor([2, 2], dtype=torch.int64)
+    poff = torch.tensor([0, 2], dtype=torch.int64)
+    pord = torch.tensor([0, 1], dtype=torch.int64)
+    packed = torch.ops.pufferlib.wosac_pack_road_segments_cpu(
+        px, py, pl, poff, pord, torch.tensor([0]), torch.tensor([2]), 1e-3
+    )
+    packed_g = [t.to(dev) for t in packed]
+    sim_x = torch.tensor([[[1.0]]], dtype=torch.float32, device=dev)
+    sim_y = torch.tensor([[[1.0]]], dtype=torch.float32, device=dev)
+    sim_h = torch.zeros((1, 1, 1), dtype=torch.float32, device=dev)
+    ref_x = torch.tensor([[1.0]], dtype=torch.float32, device=dev)
+    ref_y = torch.tensor([[1.0]], dtype=torch.float32, device=dev)
+    ref_h = torch.zeros((1, 1), dtype=torch.float32, device=dev)
+    ref_v = torch.ones((1, 1), dtype=torch.bool, device=dev)
+    sim_d, _, ref_d, _ = torch.ops.pufferlib.wosac_map_batch_cuda(
+        sim_x, sim_y, sim_h, ref_x, ref_y, ref_h, ref_v,
+        torch.zeros(1, device=dev), torch.zeros(1, device=dev),
+        torch.tensor([0], dtype=torch.int64, device=dev),
+        torch.tensor([0], dtype=torch.int32, device=dev),
+        *packed_g, 1, 0.0,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(sim_d).all() and torch.isfinite(ref_d).all()
+    assert math.isclose(abs(float(sim_d.item())), math.sqrt(2.0), abs_tol=1e-3)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 visible CUDA GPUs")
+def test_gpu_multigpu_cuda_guard():
+    """CUDA ops execute cleanly on cuda:1 tensors while current device is cuda:0 (CUDAGuard)."""
+    torch.cuda.set_device(0)
+    dev1 = torch.device("cuda:1")
+
+    # 1) compute_puff_advantage
+    vals = torch.tensor([[1.0, 2.0]], device=dev1)
+    rews = torch.tensor([[0.5, 0.5]], device=dev1)
+    terms = torch.zeros((1, 3), device=dev1)
+    truncs = torch.zeros((1, 2), device=dev1)
+    ratio = torch.ones((1, 2), device=dev1)
+    adv = torch.zeros((1, 2), device=dev1)
+    torch.ops.pufferlib.compute_puff_advantage(vals, rews, terms, truncs, ratio, adv, 0.99, 0.95, 1.0, 1.0)
+    torch.cuda.synchronize(dev1)
+    assert torch.isfinite(adv).all()
+    assert torch.cuda.current_device() == 0
+
+    # 2) radius_2d_cuda + build_csr_cuda + smart_t0_edges_cuda on cuda:1
+    pts = torch.tensor([[0.0, 0.0], [1.0, 0.0]], device=dev1)
+    ptr = torch.tensor([0, 2], dtype=torch.int64, device=dev1)
+    edges = torch.ops.pufferlib.radius_2d_cuda(pts, pts, ptr, ptr, 2.0, 8, False, False)
+    dp, ss, _ = torch.ops.pufferlib.build_csr_cuda(edges, 2)
+    torch.cuda.synchronize(dev1)
+    assert int(dp[-1].item()) == edges.shape[1] and ss.device == dev1
+    assert torch.cuda.current_device() == 0
+
+    # 3) wosac_interaction_batch_cuda on cuda:1
+    cx = torch.tensor([[[0.0, 1.0]], [[4.0, 5.0]]], device=dev1)
+    cy = torch.zeros((2, 1, 2), device=dev1)
+    hd = torch.zeros((2, 1, 2), device=dev1)
+    val = torch.ones((2, 1, 2), dtype=torch.bool, device=dev1)
+    sd, coll, ttc = torch.ops.pufferlib.wosac_interaction_batch_cuda(
+        cx, cy, hd, val, torch.full((2,), 4.5, device=dev1), torch.full((2,), 2.0, device=dev1),
+        torch.arange(2, dtype=torch.int64, device=dev1),
+        torch.tensor([0], dtype=torch.int64, device=dev1),
+        torch.tensor([2], dtype=torch.int64, device=dev1),
+        torch.tensor([0, 1], dtype=torch.int64, device=dev1),
+        torch.ones((2, 2), dtype=torch.bool, device=dev1),
+        2, 1, 0.7, 0.1, False,
+    )
+    torch.cuda.synchronize(dev1)
+    assert sd.device == dev1 and bool(coll[0, 0].item()) is True and torch.isfinite(ttc).all()
+    assert torch.cuda.current_device() == 0

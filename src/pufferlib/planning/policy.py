@@ -107,6 +107,40 @@ def _make_drive_space_proxy(env, action_type: str, reward_conditioning: bool = F
     return proxy
 
 
+def _build_action_luts(env, config, device):
+    """Build normalized GPU lookup tables matching drive.h action decoding."""
+    accel_vals = np.asarray(config.accel_values, dtype=np.float32)
+    steer_vals = np.asarray(config.steer_values, dtype=np.float32)
+    if getattr(env, "dynamics_model", "classic") == "jerk":
+        if getattr(config, "_accel_is_default", False):
+            accel_vals = np.array([-15.0, -4.0, 0.0, 4.0], dtype=np.float32)
+        if getattr(config, "_steer_is_default", False):
+            steer_vals = np.array([-4.0, 0.0, 4.0], dtype=np.float32)
+        # Match drive.h asymmetric continuous JERK decoding:
+        # a_long_action < 0 -> * (-JERK_LONG[0] = 15.0), >= 0 -> * (JERK_LONG[3] = 4.0)
+        neg_scale = float(max(-np.min(accel_vals), 15.0)) if accel_vals.size > 0 else 15.0
+        pos_scale = float(max(np.max(accel_vals), 4.0)) if accel_vals.size > 0 else 4.0
+        accel_norm = np.where(
+            accel_vals < 0.0, accel_vals / neg_scale, accel_vals / pos_scale
+        ).astype(np.float32)
+        steer_scale = float(max(np.max(np.abs(steer_vals)), 4.0)) if steer_vals.size > 0 else 4.0
+        steer_norm = (steer_vals / steer_scale).astype(np.float32)
+    else:
+        accel_scale = float(np.max(np.abs(accel_vals))) if accel_vals.size > 0 else 0.0
+        steer_scale = float(np.max(np.abs(steer_vals))) if steer_vals.size > 0 else 0.0
+        accel_norm = (
+            accel_vals / accel_scale if accel_scale > 0.0 else np.zeros_like(accel_vals)
+        ).astype(np.float32)
+        steer_norm = (
+            steer_vals / steer_scale if steer_scale > 0.0 else np.zeros_like(steer_vals)
+        ).astype(np.float32)
+    return (
+        torch.from_numpy(accel_norm).float().to(device),
+        torch.from_numpy(steer_norm).float().to(device),
+        len(steer_vals),
+    )
+
+
 class PPOPlanner(BasePlanner):
     """
     Planner that uses a trained neural network policy with LSTM.
@@ -171,18 +205,9 @@ class PPOPlanner(BasePlanner):
         self._obs_buffer = None
 
         # Pre-computed GPU lookup tables for action decoding (avoids GPU→CPU sync per call)
-        accel_vals = config.accel_values
-        steer_vals = config.steer_values
-        if getattr(env, "dynamics_model", "classic") == "jerk":
-            if getattr(config, "_accel_is_default", False):
-                accel_vals = np.array([-15.0, -4.0, 0.0, 4.0], dtype=np.float32)
-            if getattr(config, "_steer_is_default", False):
-                steer_vals = np.array([-4.0, 0.0, 4.0], dtype=np.float32)
-        accel_norm = accel_vals / np.max(np.abs(accel_vals))
-        steer_norm = steer_vals / np.max(np.abs(steer_vals))
-        self._accel_lut = torch.from_numpy(accel_norm).float().to(self.device)
-        self._steer_lut = torch.from_numpy(steer_norm).float().to(self.device)
-        self._num_steer = len(steer_vals)
+        self._accel_lut, self._steer_lut, self._num_steer = _build_action_luts(
+            env, config, self.device
+        )
 
         # Load weights
         if config.weights_path:
@@ -455,18 +480,9 @@ class WorldModelPlanner(BasePlanner):
 
         self._obs_buffer = None
 
-        accel_vals = config.accel_values
-        steer_vals = config.steer_values
-        if getattr(env, "dynamics_model", "classic") == "jerk":
-            if getattr(config, "_accel_is_default", False):
-                accel_vals = np.array([-15.0, -4.0, 0.0, 4.0], dtype=np.float32)
-            if getattr(config, "_steer_is_default", False):
-                steer_vals = np.array([-4.0, 0.0, 4.0], dtype=np.float32)
-        accel_norm = accel_vals / np.max(np.abs(accel_vals))
-        steer_norm = steer_vals / np.max(np.abs(steer_vals))
-        self._accel_lut = torch.from_numpy(accel_norm).float().to(self.device)
-        self._steer_lut = torch.from_numpy(steer_norm).float().to(self.device)
-        self._num_steer = len(steer_vals)
+        self._accel_lut, self._steer_lut, self._num_steer = _build_action_luts(
+            env, config, self.device
+        )
 
         if config.weights_path:
             self._load_weights(config.weights_path)

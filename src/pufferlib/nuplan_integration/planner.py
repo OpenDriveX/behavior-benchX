@@ -264,6 +264,29 @@ class PufferDrivePlanner(AbstractPlanner):
         vx_body = ego_state.dynamic_car_state.center_velocity_2d.x
         speed = abs(vx_body)
 
+        # Build agents array and refresh observations even after goal is reached so
+        # downstream uncertainty ensembles never read stale _obs_buf states.
+        agents = self._tracked_objects_to_array(tracked_objects)
+        ego_vx, ego_vy = self._body_to_global_velocity(
+            ego_state.dynamic_car_state.center_velocity_2d.x,
+            ego_state.dynamic_car_state.center_velocity_2d.y,
+            ego_state.center.heading,
+        )
+        if getattr(self, "_c_env_handle", None) is not None:
+            binding.compute_obs_external(
+                self._c_env_handle,
+                ego_state.center.x,
+                ego_state.center.y,
+                ego_state.center.heading,
+                ego_vx,
+                ego_vy,
+                ego_state.car_footprint.width,
+                ego_state.car_footprint.length,
+                self._goal_x,
+                self._goal_y,
+                agents,
+            )
+
         if dist_to_goal < 2.0:
             self._goal_reached = True
 
@@ -285,31 +308,6 @@ class PufferDrivePlanner(AbstractPlanner):
                 dt=self._trajectory_dt,
                 brake_to_stop=True,
             )
-
-        # Build agents array from tracked objects [N, 7]: x, y, heading, vx, vy, width, length
-        agents = self._tracked_objects_to_array(tracked_objects)
-
-        # Convert ego velocity from body frame to global frame
-        ego_vx, ego_vy = self._body_to_global_velocity(
-            ego_state.dynamic_car_state.center_velocity_2d.x,
-            ego_state.dynamic_car_state.center_velocity_2d.y,
-            ego_state.center.heading,
-        )
-
-        # Compute observations via C (updates self._obs_buf in-place)
-        binding.compute_obs_external(
-            self._c_env_handle,
-            ego_state.center.x,
-            ego_state.center.y,
-            ego_state.center.heading,
-            ego_vx,
-            ego_vy,
-            ego_state.car_footprint.width,
-            ego_state.car_footprint.length,
-            self._goal_x,
-            self._goal_y,
-            agents,
-        )
 
         obs_tensor = torch.from_numpy(self._obs_buf).float().unsqueeze(0).to(self._device)
 

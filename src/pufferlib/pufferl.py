@@ -1016,7 +1016,8 @@ class PuffeRL:
                     # Feedforward: flatten (S, 1, D) -> (S, D).
                     bootstrap_obs = mb_obs[:, -1:].reshape(-1, *self.vecenv.single_observation_space.shape)
                 with torch.no_grad():
-                    result = self.policy(bootstrap_obs, state, mb_truncations[:, -1:], episode_ended=True)
+                    bootstrap_policy = getattr(self.policy, "module", self.policy)
+                    result = bootstrap_policy(bootstrap_obs, state, mb_truncations[:, -1:], episode_ended=True)
                     last_newvalue = result[1]
                     self.values[idx, -1:] = last_newvalue.detach().float()
 

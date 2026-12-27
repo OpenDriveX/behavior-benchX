@@ -7550,15 +7550,31 @@ BBX_NO_FMA static inline void build_wosac_box_cache(
     const float epx = bc.lx[p1] - bc.lx[s_pos];
     const float epy = bc.ly[p1] - bc.ly[s_pos];
     const float epl = std::sqrt(epx * epx + epy * epy);
-    bc.dpx = (epl > 0.0f) ? (epx / epl) : 1.0f;
-    bc.dpy = (epl > 0.0f) ? (epy / epl) : 0.0f;
+    if (epl > 0.0f) {
+        bc.dpx = epx / epl;
+        bc.dpy = epy / epl;
+    } else if (std::isnan(epl)) {
+        bc.dpx = std::numeric_limits<float>::quiet_NaN();
+        bc.dpy = std::numeric_limits<float>::quiet_NaN();
+    } else {
+        bc.dpx = 1.0f;
+        bc.dpy = 0.0f;
+    }
 
     const int n1 = (s_neg + 1) & 3;
     const float enx = bc.nlx[n1] - bc.nlx[s_neg];
     const float eny = bc.nly[n1] - bc.nly[s_neg];
     const float enl = std::sqrt(enx * enx + eny * eny);
-    bc.dnx = (enl > 0.0f) ? (enx / enl) : 1.0f;
-    bc.dny = (enl > 0.0f) ? (eny / enl) : 0.0f;
+    if (enl > 0.0f) {
+        bc.dnx = enx / enl;
+        bc.dny = eny / enl;
+    } else if (std::isnan(enl)) {
+        bc.dnx = std::numeric_limits<float>::quiet_NaN();
+        bc.dny = std::numeric_limits<float>::quiet_NaN();
+    } else {
+        bc.dnx = 1.0f;
+        bc.dny = 0.0f;
+    }
 
     bc.ready = 1u;
 }
@@ -7566,6 +7582,9 @@ BBX_NO_FMA static inline void build_wosac_box_cache(
 BBX_NO_FMA static inline float exact_rounded_box_sd(
         const WosacBoxCache& b1, float shrink1,
         const WosacBoxCache& b2, float shrink2) {
+    if (std::isnan(b1.dpx) || std::isnan(b1.dpy) || std::isnan(b2.dnx) || std::isnan(b2.dny)) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
     static constexpr int kOrd1[8] = {0, 0, 1, 1, 2, 2, 3, 3};
     static constexpr int kOrd2[8] = {0, 1, 1, 2, 2, 3, 3, 0};
 
@@ -7597,7 +7616,10 @@ BBX_NO_FMA static inline float exact_rounded_box_sd(
         const float v2qx = -px[m];
         const float v2qy = -py[m];
         const float vdist = std::sqrt(v2qx * v2qx + v2qy * v2qy);
-        if (std::isnan(vdist)) has_nan = true;
+        if (std::isnan(vdist) || std::isnan(elen)) {
+            has_nan = true;
+            continue;
+        }
         if (vdist < min_d) min_d = vdist;
         if (elen == 0.0f) continue;
         has_nonzero_edge = true;
@@ -7623,6 +7645,9 @@ BBX_NO_FMA static inline float exact_rounded_box_sd(
 BBX_TARGET_AVX2 static inline float exact_rounded_box_sd_avx2(
         const WosacBoxCache& b1, float shrink1,
         const WosacBoxCache& b2, float shrink2) {
+    if (std::isnan(b1.dpx) || std::isnan(b1.dpy) || std::isnan(b2.dnx) || std::isnan(b2.dny)) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
     static constexpr int kOrd1[8] = {0, 0, 1, 1, 2, 2, 3, 3};
     static constexpr int kOrd2[8] = {0, 1, 1, 2, 2, 3, 3, 0};
 
@@ -7683,7 +7708,9 @@ BBX_TARGET_AVX2 static inline float exact_rounded_box_sd_avx2(
     const __m256 ed_eff = _mm256_blendv_ps(vinf, ed, in_seg);
 
     const __m256 any_nan = _mm256_or_ps(
-        _mm256_cmp_ps(vdist, vdist, _CMP_UNORD_Q),
+        _mm256_or_ps(
+            _mm256_cmp_ps(vdist, vdist, _CMP_UNORD_Q),
+            _mm256_cmp_ps(elen, elen, _CMP_UNORD_Q)),
         _mm256_and_ps(in_seg, _mm256_cmp_ps(ed, ed, _CMP_UNORD_Q)));
     if (_mm256_movemask_ps(any_nan) != 0) {
         return std::numeric_limits<float>::quiet_NaN();
