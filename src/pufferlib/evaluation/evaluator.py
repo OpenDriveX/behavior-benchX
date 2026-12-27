@@ -1301,11 +1301,14 @@ class Evaluator:
     ) -> Any:
         if len(valid_slots) < 2 or is_discrete:
             return None
-        from pufferlib.planning.smart import (
-            SMARTPlanner as _SMARTPlannerCls,
-            _WavefrontSMARTAdapter,
-            _preload_smart_maps_batch,
-        )
+        try:
+            from pufferlib.planning.smart import (
+                SMARTPlanner as _SMARTPlannerCls,
+                _WavefrontSMARTAdapter,
+                _preload_smart_maps_batch,
+            )
+        except ImportError:
+            return None
 
         p0 = ego_planners[valid_slots[0]]
         if not (
