@@ -140,9 +140,9 @@ def run_and_log_episodes(policy, driver_env, device, num_episodes=5):
         return {}
 
     logs = {}
-    try:
-        import trackio
-    except ImportError:
+    import importlib.util
+
+    if importlib.util.find_spec("trackio") is None:
         return {}
 
     import pufferlib.pytorch

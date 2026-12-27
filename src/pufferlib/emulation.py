@@ -507,8 +507,6 @@ class GymnaxPufferEnv(pufferlib.PufferEnv):
         return self.observations, []
 
     def step(self, action):
-        import jax
-
         # self.rng, _rng = jax.random.split(self.rng)
         # rngs = jax.random.split(_rng, self.num_agents)
         obs, self.state, reward, done, info = self.step_fn(self.rngs, self.state, action, self.env_params)

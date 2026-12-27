@@ -13,7 +13,6 @@ Usage:
 
 import argparse
 import os
-import sys
 from multiprocessing import Pool, cpu_count
 from pathlib import Path
 

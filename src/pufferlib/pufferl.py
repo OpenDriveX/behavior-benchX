@@ -46,8 +46,10 @@ import pufferlib.vector
 import pufferlib.pytorch
 import pufferlib.utils
 
+import importlib
+
 try:
-    from pufferlib import _C
+    importlib.import_module("pufferlib._C")
 except ImportError:
     raise ImportError(
         "Failed to import C/CUDA advantage kernel. If you have non-default PyTorch, try installing with --no-build-isolation"

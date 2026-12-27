@@ -494,7 +494,7 @@ def generate_traj_data(
                 while len(waypoints_list) < num_timestamps + 1:
                     waypoints_list.append(
                         {
-                            "position": waypoint.tolist() if hasattr(waypoint, "tolist") else list(waypoint),
+                            "position": list(waypoints_list[-1]["position"]),
                             "velocity": {"x": 0.0, "y": 0.0},
                             "heading": 0.0 if len(waypoints_list) == 0 else waypoints_list[-1]["heading"],
                             "lane_id": current_lane_link.lane_id,

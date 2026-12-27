@@ -21,11 +21,10 @@ Usage:
 import argparse
 import csv
 import json
-import os
 import shutil
 import sys
 from pathlib import Path
-from multiprocessing import Pool, cpu_count
+from multiprocessing import Pool
 
 from tqdm import tqdm
 
