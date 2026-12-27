@@ -116,13 +116,12 @@ class FourierEmbedding(nn.Module):
             lin_out.bias.contiguous(),
         )
 
-    def forward_prepacked(
-        self,
-        continuous_inputs: torch.Tensor,
-        packed_weights: tuple,
-        cat_sum: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Eval forward reusing fresh weights packed once at the start of an inference call."""
+    def _eval_to_out(self, x: torch.Tensor) -> torch.Tensor:
+        ln_out, lin_out = self.to_out[0], self.to_out[2]
+        x = F.layer_norm(x, (self.hidden_dim,), ln_out.weight, ln_out.bias, ln_out.eps)
+        return F.linear(F.relu_(x), lin_out.weight, lin_out.bias)
+
+    def _eval_continuous_prepacked(self, continuous_inputs: torch.Tensor, packed_weights: tuple) -> torch.Tensor:
         freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = packed_weights
         c_unsq = continuous_inputs.unsqueeze(-1)
         ang = c_unsq * freq_2pi
@@ -130,14 +129,19 @@ class FourierEmbedding(nn.Module):
         h = torch.bmm(feat, w0).add_(b0)
         h = F.layer_norm(h, (self.hidden_dim,), eps=ln_eps).mul_(ln_w).add_(ln_b)
         F.relu_(h)
-        x = torch.bmm(h, w1).sum(dim=0).add_(b1_sum)
+        return torch.bmm(h, w1).sum(dim=0).add_(b1_sum)
+
+    def forward_prepacked(
+        self,
+        continuous_inputs: torch.Tensor,
+        packed_weights: tuple,
+        cat_sum: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Eval forward reusing fresh weights packed once at the start of an inference call."""
+        x = self._eval_continuous_prepacked(continuous_inputs, packed_weights)
         if cat_sum is not None:
             x = x + cat_sum
-        ln_out = self.to_out[0]
-        lin_out = self.to_out[2]
-        x = F.layer_norm(x, (self.hidden_dim,), ln_out.weight, ln_out.bias, ln_out.eps)
-        x = F.relu_(x)
-        return F.linear(x, lin_out.weight, lin_out.bias)
+        return self._eval_to_out(x)
 
     def forward(self,
                 continuous_inputs: torch.Tensor | None = None,
@@ -184,14 +188,7 @@ class FourierEmbedding(nn.Module):
                                 lin_out.weight,
                                 lin_out.bias,
                             )
-                freq_2pi, w0, b0, ln_w, ln_b, ln_eps, w1, b1_sum = self._pack_eval_weights_fresh()
-                c_unsq = continuous_inputs.unsqueeze(-1)
-                ang = c_unsq * freq_2pi
-                feat = torch.cat((ang.cos(), ang.sin(), c_unsq), dim=-1).transpose(0, 1).contiguous()  # (D, N, 2F+1)
-                h = torch.bmm(feat, w0).add_(b0)  # (D, N, H)
-                h = F.layer_norm(h, (self.hidden_dim,), eps=ln_eps).mul_(ln_w).add_(ln_b)
-                F.relu_(h)
-                x = torch.bmm(h, w1).sum(dim=0).add_(b1_sum)  # (N, H)
+                x = self._eval_continuous_prepacked(continuous_inputs, self._pack_eval_weights_fresh())
             else:
                 x = continuous_inputs.unsqueeze(-1) * (self.freqs.weight * (2.0 * math.pi))
                 x = torch.cat([x.cos(), x.sin(), continuous_inputs.unsqueeze(-1)], dim=-1)
@@ -203,11 +200,7 @@ class FourierEmbedding(nn.Module):
                 for emb in categorical_embs:
                     x = x + emb
         if not self.training and not torch.is_grad_enabled():
-            ln_out = self.to_out[0]
-            lin_out = self.to_out[2]
-            x = F.layer_norm(x, (self.hidden_dim,), ln_out.weight, ln_out.bias, ln_out.eps)
-            x = F.relu_(x)
-            return F.linear(x, lin_out.weight, lin_out.bias)
+            return self._eval_to_out(x)
         return self.to_out(x)
 
 

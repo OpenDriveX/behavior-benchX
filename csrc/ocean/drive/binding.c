@@ -4345,6 +4345,45 @@ static inline void bbx_pdm_accum_metrics(
     }
 }
 
+static int bbx_check_mov_soa_hit(
+        const PackedCollSoA* mov_csoa, int nmov, int ai,
+        float ax1, float ay1, float hl1, float hw1, float hx1, float hy1, float r1,
+        float mov_minx, float mov_maxx, float mov_miny, float mov_maxy, float mov_maxr,
+        int use_avx2, int has_avx512) {
+    if (nmov == 0) return 0;
+    float rpad = r1 + mov_maxr + 1e-3f;
+    if (rpad > 15.0f) rpad = 15.0f;
+    if (ax1 < mov_minx - rpad || ax1 > mov_maxx + rpad ||
+        ay1 < mov_miny - rpad || ay1 > mov_maxy + rpad) {
+        return 0;
+    }
+#if BBX_HAVE_X86_SIMD
+    if (use_avx2 && nmov >= 8) {
+        int hit = (has_avx512 && nmov >= 16)
+            ? bbx_drive_coll_check_soa_avx512(mov_csoa, ai, ax1, ay1, hl1, hw1, hx1, hy1, r1)
+            : bbx_drive_coll_check_soa_avx2(mov_csoa, ai, ax1, ay1, hl1, hw1, hx1, hy1, r1);
+        return hit != -1;
+    }
+#endif
+    (void)use_avx2;
+    (void)has_avx512;
+    for (int mj = 0; mj < nmov; mj++) {
+        if (mov_csoa->idx[mj] == ai) continue;
+        float dx = mov_csoa->x[mj] - ax1;
+        float dy = mov_csoa->y[mj] - ay1;
+        float mr = r1 + mov_csoa->r[mj] + 1e-3f;
+        float mr2 = mr * mr;
+        if (mr2 > 225.0f) mr2 = 225.0f;
+        if (dx * dx + dy * dy > mr2) continue;
+        if (obb_overlap_cs(ax1, ay1, hl1, hw1, hx1, hy1,
+                           mov_csoa->x[mj], mov_csoa->y[mj], mov_csoa->hl[mj], mov_csoa->hw[mj],
+                           mov_csoa->hx[mj], mov_csoa->hy[mj])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void bbx_rollout_pdm_core(
     Drive** envs,
     int n_clones,
@@ -4681,133 +4720,75 @@ static void bbx_rollout_pdm_core(
             }
             if ((need_coll || need_offr) && act_cnt <= MAX_AGENTS) {
 #if BBX_HAVE_X86_SIMD
-                if (use_avx2 && ncoll >= 8) {
-                    const int has_avx512 = bbx_drive_has_avx512();
-                    for (int a = 0; a < act_cnt; a++) {
-                        if (a == ego_action_idx) continue;
-                        int ai = act_idx[a];
-                        Entity* cur = &ents[ai];
-                        if (cur->removed == 1 || cur->stopped == 1 ||
-                            cur->x == INVALID_POSITION || cur->respawn_timestep != -1) {
-                            continue;
+                const int simd_ok = (use_avx2 && ncoll >= 8);
+                const int has_avx512 = simd_ok ? bbx_drive_has_avx512() : 0;
+#else
+                const int simd_ok = 0;
+                const int has_avx512 = 0;
+#endif
+                for (int a = 0; a < act_cnt; a++) {
+                    if (a == ego_action_idx) continue;
+                    int ai = act_idx[a];
+                    Entity* cur = &ents[ai];
+                    if (cur->removed == 1 || cur->stopped == 1 ||
+                        cur->x == INVALID_POSITION || cur->respawn_timestep != -1) {
+                        continue;
+                    }
+                    if (simd_ok && bg_vcoll[a]) {
+                        continue;
+                    }
+                    int ci = act_coll_pos[a];
+                    if (ci < 0) continue;
+                    float ax1 = csoa->x[ci], ay1 = csoa->y[ci], r1 = csoa->r[ci];
+                    if (!full_coll_step && bg_stat_clean[a] && cur->vx == 0.0f && cur->vy == 0.0f) {
+                        if (bbx_check_mov_soa_hit(
+                                &mov_csoa, nmov, ai, ax1, ay1, csoa->hl[ci], csoa->hw[ci],
+                                csoa->hx[ci], csoa->hy[ci], r1,
+                                mov_minx, mov_maxx, mov_miny, mov_maxy, mov_maxr,
+                                use_avx2, has_avx512)) {
+                            bg_vcoll[a] = 1;
+                            bg_last_vcoll_t[a] = t;
                         }
-                        if (bg_vcoll[a]) {
-                            continue;
-                        }
-                        int ci = act_coll_pos[a];
-                        if (ci < 0) continue;
-                        float ax1 = csoa->x[ci], ay1 = csoa->y[ci], r1 = csoa->r[ci];
-                        int hit_ent = -1;
-                        if (!full_coll_step && bg_stat_clean[a] && cur->vx == 0.0f && cur->vy == 0.0f) {
-                            if (nmov == 0) continue;
-                            float rpad = r1 + mov_maxr + 1e-3f;
-                            if (rpad > 15.0f) rpad = 15.0f;
-                            if (ax1 < mov_minx - rpad || ax1 > mov_maxx + rpad ||
-                                ay1 < mov_miny - rpad || ay1 > mov_maxy + rpad) {
-                                continue;
-                            }
-                            if (has_avx512 && nmov >= 16) {
-                                hit_ent = bbx_drive_coll_check_soa_avx512(
-                                    &mov_csoa, ai, ax1, ay1, csoa->hl[ci], csoa->hw[ci],
-                                    csoa->hx[ci], csoa->hy[ci], r1);
-                            } else if (nmov >= 8) {
-                                hit_ent = bbx_drive_coll_check_soa_avx2(
-                                    &mov_csoa, ai, ax1, ay1, csoa->hl[ci], csoa->hw[ci],
-                                    csoa->hx[ci], csoa->hy[ci], r1);
-                            } else {
-                                for (int mj = 0; mj < nmov; mj++) {
-                                    if (mov_csoa.idx[mj] == ai) continue;
-                                    float dx = mov_csoa.x[mj] - ax1;
-                                    float dy = mov_csoa.y[mj] - ay1;
-                                    float mr = r1 + mov_csoa.r[mj] + 1e-3f;
-                                    float mr2 = mr * mr;
-                                    if (mr2 > 225.0f) mr2 = 225.0f;
-                                    if (dx * dx + dy * dy > mr2) continue;
-                                    if (obb_overlap_cs(ax1, ay1, csoa->hl[ci], csoa->hw[ci], csoa->hx[ci], csoa->hy[ci],
-                                                       mov_csoa.x[mj], mov_csoa.y[mj], mov_csoa.hl[mj], mov_csoa.hw[mj],
-                                                       mov_csoa.hx[mj], mov_csoa.hy[mj])) {
-                                        hit_ent = mov_csoa.idx[mj];
-                                        break;
-                                    }
-                                }
-                            }
-                        } else {
-                            hit_ent = (has_avx512 && ncoll >= 16)
-                                ? bbx_drive_coll_check_soa_avx512(
-                                    csoa, ai, ax1, ay1, csoa->hl[ci], csoa->hw[ci],
-                                    csoa->hx[ci], csoa->hy[ci], r1)
-                                : bbx_drive_coll_check_soa_avx2(
-                                    csoa, ai, ax1, ay1, csoa->hl[ci], csoa->hw[ci],
-                                    csoa->hx[ci], csoa->hy[ci], r1);
-                        }
+                        continue;
+                    }
+#if BBX_HAVE_X86_SIMD
+                    if (simd_ok) {
+                        int hit_ent = (has_avx512 && ncoll >= 16)
+                            ? bbx_drive_coll_check_soa_avx512(
+                                csoa, ai, ax1, ay1, csoa->hl[ci], csoa->hw[ci],
+                                csoa->hx[ci], csoa->hy[ci], r1)
+                            : bbx_drive_coll_check_soa_avx2(
+                                csoa, ai, ax1, ay1, csoa->hl[ci], csoa->hw[ci],
+                                csoa->hx[ci], csoa->hy[ci], r1);
                         if (hit_ent != -1) {
                             bg_vcoll[a] = 1;
                             bg_last_vcoll_t[a] = t;
                         }
+                        continue;
                     }
-                } else
 #endif
-                {
-                    for (int a = 0; a < act_cnt; a++) {
-                        if (a == ego_action_idx) continue;
-                        int ai = act_idx[a];
-                        Entity* cur = &ents[ai];
-                        if (cur->removed == 1 || cur->stopped == 1 ||
-                            cur->x == INVALID_POSITION || cur->respawn_timestep != -1) {
-                            continue;
-                        }
-                        int ci = act_coll_pos[a];
-                        if (ci < 0) continue;
-                        float ax1 = csoa->x[ci], ay1 = csoa->y[ci], r1 = csoa->r[ci];
-                        if (!full_coll_step && bg_stat_clean[a] && cur->vx == 0.0f && cur->vy == 0.0f) {
-                            if (nmov == 0) continue;
-                            float rpad = r1 + mov_maxr + 1e-3f;
-                            if (rpad > 15.0f) rpad = 15.0f;
-                            if (ax1 < mov_minx - rpad || ax1 > mov_maxx + rpad ||
-                                ay1 < mov_miny - rpad || ay1 > mov_maxy + rpad) {
+                    for (int j = 0; j < ncoll; j++) {
+                        if (j == ci) continue;
+                        int j_act = coll_act_slot[j];
+                        if (j_act >= 0 && j_act < a) {
+                            Entity* je = &ents[act_idx[j_act]];
+                            if (je->removed == 0 && je->stopped == 0 && je->x != INVALID_POSITION) {
                                 continue;
                             }
-                            for (int mj = 0; mj < nmov; mj++) {
-                                if (mov_csoa.idx[mj] == ai) continue;
-                                float dx = mov_csoa.x[mj] - ax1;
-                                float dy = mov_csoa.y[mj] - ay1;
-                                float mr = r1 + mov_csoa.r[mj] + 1e-3f;
-                                float mr2 = mr * mr;
-                                if (mr2 > 225.0f) mr2 = 225.0f;
-                                if (dx * dx + dy * dy > mr2) continue;
-                                if (obb_overlap_cs(ax1, ay1, csoa->hl[ci], csoa->hw[ci], csoa->hx[ci], csoa->hy[ci],
-                                                   mov_csoa.x[mj], mov_csoa.y[mj], mov_csoa.hl[mj], mov_csoa.hw[mj],
-                                                   mov_csoa.hx[mj], mov_csoa.hy[mj])) {
-                                    bg_vcoll[a] = 1;
-                                    bg_last_vcoll_t[a] = t;
-                                    break;
-                                }
-                            }
-                            continue;
                         }
-                        for (int j = 0; j < ncoll; j++) {
-                            if (j == ci) continue;
-                            int j_act = coll_act_slot[j];
-                            if (j_act >= 0 && j_act < a) {
-                                Entity* je = &ents[act_idx[j_act]];
-                                if (je->removed == 0 && je->stopped == 0 && je->x != INVALID_POSITION) {
-                                    continue;
-                                }
-                            }
-                            float dx = csoa->x[j] - ax1;
-                            float dy = csoa->y[j] - ay1;
-                            float mr = r1 + csoa->r[j] + 1e-3f;
-                            float mr2 = mr * mr;
-                            if (mr2 > 225.0f) mr2 = 225.0f;
-                            if (dx * dx + dy * dy > mr2) continue;
-                            if (obb_overlap_cs(ax1, ay1, csoa->hl[ci], csoa->hw[ci], csoa->hx[ci], csoa->hy[ci],
-                                               csoa->x[j], csoa->y[j], csoa->hl[j], csoa->hw[j], csoa->hx[j], csoa->hy[j])) {
-                                bg_vcoll[a] = 1;
-                                bg_last_vcoll_t[a] = t;
-                                if (j_act >= 0) {
-                                    bg_vcoll[j_act] = 1;
-                                    bg_last_vcoll_t[j_act] = t;
-                                }
+                        float dx = csoa->x[j] - ax1;
+                        float dy = csoa->y[j] - ay1;
+                        float mr = r1 + csoa->r[j] + 1e-3f;
+                        float mr2 = mr * mr;
+                        if (mr2 > 225.0f) mr2 = 225.0f;
+                        if (dx * dx + dy * dy > mr2) continue;
+                        if (obb_overlap_cs(ax1, ay1, csoa->hl[ci], csoa->hw[ci], csoa->hx[ci], csoa->hy[ci],
+                                           csoa->x[j], csoa->y[j], csoa->hl[j], csoa->hw[j], csoa->hx[j], csoa->hy[j])) {
+                            bg_vcoll[a] = 1;
+                            bg_last_vcoll_t[a] = t;
+                            if (j_act >= 0) {
+                                bg_vcoll[j_act] = 1;
+                                bg_last_vcoll_t[j_act] = t;
                             }
                         }
                     }

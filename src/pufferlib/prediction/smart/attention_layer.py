@@ -149,33 +149,24 @@ class AttentionLayer(nn.Module):
             w_g1 = self.to_g.weight[:, :hd].contiguous()
             w_g2 = self.to_g.weight[:, hd:].contiguous()
 
-            if mode == "self":
+            if mode == "cross":
+                w_qkvgs = b_qkvgs = empty
+                w_kv = torch.cat((self.to_k.weight, self.to_v.weight), dim=0).contiguous()
+                b_kv = torch.cat((zeros_hd, self.to_v.bias), dim=0).contiguous()
+            else:
                 w_qkvgs = torch.cat(
                     (self.to_q.weight, self.to_k.weight, self.to_v.weight, w_g2, self.to_s.weight), dim=0
                 ).contiguous()
                 b_qkvgs = torch.cat(
                     (self.to_q.bias, zeros_hd, self.to_v.bias, self.to_g.bias, self.to_s.bias), dim=0
                 ).contiguous()
-                w_qgs = b_qgs = empty
                 w_kv = w_qkvgs.narrow(0, hd, 2 * hd)
                 b_kv = b_qkvgs.narrow(0, hd, 2 * hd)
-            elif mode == "cross":
-                w_qgs = torch.cat((self.to_q.weight, w_g2, self.to_s.weight), dim=0).contiguous()
-                b_qgs = torch.cat((self.to_q.bias, self.to_g.bias, self.to_s.bias), dim=0).contiguous()
-                w_kv = torch.cat((self.to_k.weight, self.to_v.weight), dim=0).contiguous()
-                b_kv = torch.cat((zeros_hd, self.to_v.bias), dim=0).contiguous()
-                w_qkvgs = b_qkvgs = empty
+            if mode == "self":
+                w_qgs = b_qgs = empty
             else:
                 w_qgs = torch.cat((self.to_q.weight, w_g2, self.to_s.weight), dim=0).contiguous()
                 b_qgs = torch.cat((self.to_q.bias, self.to_g.bias, self.to_s.bias), dim=0).contiguous()
-                w_qkvgs = torch.cat(
-                    (self.to_q.weight, self.to_k.weight, self.to_v.weight, w_g2, self.to_s.weight), dim=0
-                ).contiguous()
-                b_qkvgs = torch.cat(
-                    (self.to_q.bias, zeros_hd, self.to_v.bias, self.to_g.bias, self.to_s.bias), dim=0
-                ).contiguous()
-                w_kv = w_qkvgs.narrow(0, hd, 2 * hd)
-                b_kv = b_qkvgs.narrow(0, hd, 2 * hd)
 
             if self.has_pos_emb:
                 pr_w = self.attn_prenorm_r.weight.contiguous()

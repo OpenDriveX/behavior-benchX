@@ -54,10 +54,62 @@ static Env *unpack_env(PyObject *args) {
     return env;
 }
 
+static int bbx_unpack_contig_ndarray(PyObject *args, int idx, const char *name, int exact_ndim, int min_ndim, int disallow_f64, PyArrayObject **out) {
+    PyObject *obj = PyTuple_GetItem(args, idx);
+    if (!PyObject_TypeCheck(obj, &PyArray_Type)) {
+        PyErr_Format(PyExc_TypeError, "%s must be a NumPy array", name);
+        return 0;
+    }
+    PyArrayObject *arr = (PyArrayObject *)obj;
+    if (!PyArray_ISCONTIGUOUS(arr)) {
+        PyErr_Format(PyExc_ValueError, "%s must be contiguous", name);
+        return 0;
+    }
+    if (exact_ndim > 0 && PyArray_NDIM(arr) != exact_ndim) {
+        PyErr_Format(PyExc_ValueError, "%s must be %dD", name, exact_ndim);
+        return 0;
+    }
+    if (min_ndim > 0 && PyArray_NDIM(arr) < min_ndim) {
+        PyErr_Format(PyExc_ValueError, "Batched %s must be at least %dD", name, min_ndim);
+        return 0;
+    }
+    if (disallow_f64 && PyArray_ITEMSIZE(arr) == sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "Action tensor passed as float64 (pass np.float32 buffer)");
+        return 0;
+    }
+    *out = arr;
+    return 1;
+}
+
+static int bbx_unpack_ndarrays(PyObject *args, int expected_argc, const char *argc_msg, int start_idx, int count, PyArrayObject **out) {
+    if (PyTuple_Size(args) != expected_argc) {
+        PyErr_SetString(PyExc_TypeError, argc_msg);
+        return 0;
+    }
+    for (int i = 0; i < count; i++) {
+        PyObject *obj = PyTuple_GetItem(args, start_idx + i);
+        if (!PyArray_Check(obj)) {
+            PyErr_SetString(PyExc_TypeError, "All output arrays must be NumPy arrays");
+            return 0;
+        }
+        out[i] = (PyArrayObject *)obj;
+    }
+    return 1;
+}
+
 // Python function to initialize the environment
 static PyObject *env_init(PyObject *self, PyObject *args, PyObject *kwargs) {
     if (PyTuple_Size(args) != 6) {
         PyErr_SetString(PyExc_TypeError, "Environment requires 5 arguments");
+        return NULL;
+    }
+
+    PyArrayObject *observations, *actions, *rewards, *terminals, *truncations;
+    if (!bbx_unpack_contig_ndarray(args, 0, "Observations", 0, 0, 0, &observations) ||
+        !bbx_unpack_contig_ndarray(args, 1, "Actions", 0, 0, 1, &actions) ||
+        !bbx_unpack_contig_ndarray(args, 2, "Rewards", 1, 0, 0, &rewards) ||
+        !bbx_unpack_contig_ndarray(args, 3, "Terminals", 1, 0, 0, &terminals) ||
+        !bbx_unpack_contig_ndarray(args, 4, "Truncations", 1, 0, 0, &truncations)) {
         return NULL;
     }
 
@@ -66,81 +118,10 @@ static PyObject *env_init(PyObject *self, PyObject *args, PyObject *kwargs) {
         PyErr_SetString(PyExc_MemoryError, "Failed to allocate environment");
         return NULL;
     }
-
-    PyObject *obs = PyTuple_GetItem(args, 0);
-    if (!PyObject_TypeCheck(obs, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Observations must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject *observations = (PyArrayObject *)obs;
-    if (!PyArray_ISCONTIGUOUS(observations)) {
-        PyErr_SetString(PyExc_ValueError, "Observations must be contiguous");
-        return NULL;
-    }
     env->observations = PyArray_DATA(observations);
-
-    PyObject *act = PyTuple_GetItem(args, 1);
-    if (!PyObject_TypeCheck(act, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Actions must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject *actions = (PyArrayObject *)act;
-    if (!PyArray_ISCONTIGUOUS(actions)) {
-        PyErr_SetString(PyExc_ValueError, "Actions must be contiguous");
-        return NULL;
-    }
     env->actions = PyArray_DATA(actions);
-    if (PyArray_ITEMSIZE(actions) == sizeof(double)) {
-        PyErr_SetString(PyExc_ValueError, "Action tensor passed as float64 (pass np.float32 buffer)");
-        return NULL;
-    }
-
-    PyObject *rew = PyTuple_GetItem(args, 2);
-    if (!PyObject_TypeCheck(rew, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Rewards must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject *rewards = (PyArrayObject *)rew;
-    if (!PyArray_ISCONTIGUOUS(rewards)) {
-        PyErr_SetString(PyExc_ValueError, "Rewards must be contiguous");
-        return NULL;
-    }
-    if (PyArray_NDIM(rewards) != 1) {
-        PyErr_SetString(PyExc_ValueError, "Rewards must be 1D");
-        return NULL;
-    }
     env->rewards = PyArray_DATA(rewards);
-
-    PyObject *term = PyTuple_GetItem(args, 3);
-    if (!PyObject_TypeCheck(term, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Terminals must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject *terminals = (PyArrayObject *)term;
-    if (!PyArray_ISCONTIGUOUS(terminals)) {
-        PyErr_SetString(PyExc_ValueError, "Terminals must be contiguous");
-        return NULL;
-    }
-    if (PyArray_NDIM(terminals) != 1) {
-        PyErr_SetString(PyExc_ValueError, "Terminals must be 1D");
-        return NULL;
-    }
     env->terminals = PyArray_DATA(terminals);
-
-    PyObject *trunc = PyTuple_GetItem(args, 4);
-    if (!PyObject_TypeCheck(trunc, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Truncations must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject *truncations = (PyArrayObject *)trunc;
-    if (!PyArray_ISCONTIGUOUS(truncations)) {
-        PyErr_SetString(PyExc_ValueError, "Truncations must be contiguous");
-        return NULL;
-    }
-    if (PyArray_NDIM(truncations) != 1) {
-        PyErr_SetString(PyExc_ValueError, "Truncations must be 1D");
-        return NULL;
-    }
     env->truncations = PyArray_DATA(truncations);
 
     PyObject *seed_arg = PyTuple_GetItem(args, 5);
@@ -320,78 +301,12 @@ static PyObject *vec_init(PyObject *self, PyObject *args, PyObject *kwargs) {
     }
     int seed = PyLong_AsLong(seed_obj);
 
-    PyObject *obs = PyTuple_GetItem(args, 0);
-    if (!PyObject_TypeCheck(obs, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Observations must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject *observations = (PyArrayObject *)obs;
-    if (!PyArray_ISCONTIGUOUS(observations)) {
-        PyErr_SetString(PyExc_ValueError, "Observations must be contiguous");
-        return NULL;
-    }
-    if (PyArray_NDIM(observations) < 2) {
-        PyErr_SetString(PyExc_ValueError, "Batched Observations must be at least 2D");
-        return NULL;
-    }
-
-    PyObject *act = PyTuple_GetItem(args, 1);
-    if (!PyObject_TypeCheck(act, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Actions must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject *actions = (PyArrayObject *)act;
-    if (!PyArray_ISCONTIGUOUS(actions)) {
-        PyErr_SetString(PyExc_ValueError, "Actions must be contiguous");
-        return NULL;
-    }
-    if (PyArray_ITEMSIZE(actions) == sizeof(double)) {
-        PyErr_SetString(PyExc_ValueError, "Action tensor passed as float64 (pass np.float32 buffer)");
-        return NULL;
-    }
-
-    PyObject *rew = PyTuple_GetItem(args, 2);
-    if (!PyObject_TypeCheck(rew, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Rewards must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject *rewards = (PyArrayObject *)rew;
-    if (!PyArray_ISCONTIGUOUS(rewards)) {
-        PyErr_SetString(PyExc_ValueError, "Rewards must be contiguous");
-        return NULL;
-    }
-    if (PyArray_NDIM(rewards) != 1) {
-        PyErr_SetString(PyExc_ValueError, "Rewards must be 1D");
-        return NULL;
-    }
-
-    PyObject *term = PyTuple_GetItem(args, 3);
-    if (!PyObject_TypeCheck(term, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Terminals must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject *terminals = (PyArrayObject *)term;
-    if (!PyArray_ISCONTIGUOUS(terminals)) {
-        PyErr_SetString(PyExc_ValueError, "Terminals must be contiguous");
-        return NULL;
-    }
-    if (PyArray_NDIM(terminals) != 1) {
-        PyErr_SetString(PyExc_ValueError, "Terminals must be 1D");
-        return NULL;
-    }
-
-    PyObject *trunc = PyTuple_GetItem(args, 4);
-    if (!PyObject_TypeCheck(trunc, &PyArray_Type)) {
-        PyErr_SetString(PyExc_TypeError, "Truncations must be a NumPy array");
-        return NULL;
-    }
-    PyArrayObject *truncations = (PyArrayObject *)trunc;
-    if (!PyArray_ISCONTIGUOUS(truncations)) {
-        PyErr_SetString(PyExc_ValueError, "Truncations must be contiguous");
-        return NULL;
-    }
-    if (PyArray_NDIM(truncations) != 1) {
-        PyErr_SetString(PyExc_ValueError, "Truncations must be 1D");
+    PyArrayObject *observations, *actions, *rewards, *terminals, *truncations;
+    if (!bbx_unpack_contig_ndarray(args, 0, "Observations", 0, 2, 0, &observations) ||
+        !bbx_unpack_contig_ndarray(args, 1, "Actions", 0, 0, 1, &actions) ||
+        !bbx_unpack_contig_ndarray(args, 2, "Rewards", 1, 0, 0, &rewards) ||
+        !bbx_unpack_contig_ndarray(args, 3, "Terminals", 1, 0, 0, &terminals) ||
+        !bbx_unpack_contig_ndarray(args, 4, "Truncations", 1, 0, 0, &truncations)) {
         return NULL;
     }
 
@@ -782,46 +697,19 @@ static PyObject* vec_close(PyObject* self, PyObject* args) {
 }
 
 static PyObject *get_global_agent_state(PyObject *self, PyObject *args) {
-    if (PyTuple_Size(args) != 9) {
-        PyErr_SetString(PyExc_TypeError, "get_global_agent_state requires 9 arguments");
+    PyArrayObject *arrs[8];
+    if (!bbx_unpack_ndarrays(args, 9, "get_global_agent_state requires 9 arguments", 1, 8, arrs)) {
         return NULL;
     }
-
     Env *env = unpack_env(args);
     if (!env) {
         return NULL;
     }
-
-    Drive *drive = (Drive *)env; // Cast to Drive*
-
-    // Get the numpy arrays from arguments
-    PyObject *x_arr = PyTuple_GetItem(args, 1);
-    PyObject *y_arr = PyTuple_GetItem(args, 2);
-    PyObject *z_arr = PyTuple_GetItem(args, 3);
-    PyObject *heading_arr = PyTuple_GetItem(args, 4);
-    PyObject *id_arr = PyTuple_GetItem(args, 5);
-    PyObject *length_arr = PyTuple_GetItem(args, 6);
-    PyObject *width_arr = PyTuple_GetItem(args, 7);
-    PyObject *type_arr = PyTuple_GetItem(args, 8);
-
-    if (!PyArray_Check(x_arr) || !PyArray_Check(y_arr) || !PyArray_Check(z_arr) || !PyArray_Check(heading_arr) ||
-        !PyArray_Check(id_arr) || !PyArray_Check(length_arr) || !PyArray_Check(width_arr) ||
-        !PyArray_Check(type_arr)) {
-        PyErr_SetString(PyExc_TypeError, "All output arrays must be NumPy arrays");
-        return NULL;
-    }
-
-    float *x_data = (float *)PyArray_DATA((PyArrayObject *)x_arr);
-    float *y_data = (float *)PyArray_DATA((PyArrayObject *)y_arr);
-    float *z_data = (float *)PyArray_DATA((PyArrayObject *)z_arr);
-    float *heading_data = (float *)PyArray_DATA((PyArrayObject *)heading_arr);
-    int *id_data = (int *)PyArray_DATA((PyArrayObject *)id_arr);
-    float *length_data = (float *)PyArray_DATA((PyArrayObject *)length_arr);
-    float *width_data = (float *)PyArray_DATA((PyArrayObject *)width_arr);
-    int *type_data = (int *)PyArray_DATA((PyArrayObject *)type_arr);
-
-    c_get_global_agent_state(drive, x_data, y_data, z_data, heading_data, id_data, length_data, width_data, type_data);
-
+    c_get_global_agent_state(
+        (Drive *)env, (float *)PyArray_DATA(arrs[0]), (float *)PyArray_DATA(arrs[1]),
+        (float *)PyArray_DATA(arrs[2]), (float *)PyArray_DATA(arrs[3]),
+        (int *)PyArray_DATA(arrs[4]), (float *)PyArray_DATA(arrs[5]),
+        (float *)PyArray_DATA(arrs[6]), (int *)PyArray_DATA(arrs[7]));
     Py_RETURN_NONE;
 }
 #ifdef BBX_DRIVE_PARALLEL_FOR
@@ -848,51 +736,22 @@ static void bbx_vec_global_state_cb(int i, void *ctx_v) {
 #endif
 
 static PyObject *vec_get_global_agent_state(PyObject *self, PyObject *args) {
-    if (PyTuple_Size(args) != 9) {
-        PyErr_SetString(PyExc_TypeError, "vec_get_global_agent_state requires 9 arguments");
+    PyArrayObject *arrs[8];
+    if (!bbx_unpack_ndarrays(args, 9, "vec_get_global_agent_state requires 9 arguments", 1, 8, arrs)) {
         return NULL;
     }
-
     VecEnv *vec = unpack_vecenv(args);
     if (!vec) {
         return NULL;
     }
-
-    // Get the numpy arrays from arguments
-    PyObject *x_arr = PyTuple_GetItem(args, 1);
-    PyObject *y_arr = PyTuple_GetItem(args, 2);
-    PyObject *z_arr = PyTuple_GetItem(args, 3);
-    PyObject *heading_arr = PyTuple_GetItem(args, 4);
-    PyObject *id_arr = PyTuple_GetItem(args, 5);
-    PyObject *length_arr = PyTuple_GetItem(args, 6);
-    PyObject *width_arr = PyTuple_GetItem(args, 7);
-    PyObject *type_arr = PyTuple_GetItem(args, 8);
-
-    if (!PyArray_Check(x_arr) || !PyArray_Check(y_arr) || !PyArray_Check(z_arr) || !PyArray_Check(heading_arr) ||
-        !PyArray_Check(id_arr) || !PyArray_Check(length_arr) || !PyArray_Check(width_arr) ||
-        !PyArray_Check(type_arr)) {
-        PyErr_SetString(PyExc_TypeError, "All output arrays must be NumPy arrays");
-        return NULL;
-    }
-
-    PyArrayObject *x_array = (PyArrayObject *)x_arr;
-    PyArrayObject *y_array = (PyArrayObject *)y_arr;
-    PyArrayObject *z_array = (PyArrayObject *)z_arr;
-    PyArrayObject *heading_array = (PyArrayObject *)heading_arr;
-    PyArrayObject *id_array = (PyArrayObject *)id_arr;
-    PyArrayObject *length_array = (PyArrayObject *)length_arr;
-    PyArrayObject *width_array = (PyArrayObject *)width_arr;
-    PyArrayObject *type_array = (PyArrayObject *)type_arr;
-
-    // Get base pointers to the arrays
-    float *x_base = (float *)PyArray_DATA(x_array);
-    float *y_base = (float *)PyArray_DATA(y_array);
-    float *z_base = (float *)PyArray_DATA(z_array);
-    float *heading_base = (float *)PyArray_DATA(heading_array);
-    int *id_base = (int *)PyArray_DATA(id_array);
-    float *length_base = (float *)PyArray_DATA(length_array);
-    float *width_base = (float *)PyArray_DATA(width_array);
-    int *type_base = (int *)PyArray_DATA(type_array);
+    float *x_base = (float *)PyArray_DATA(arrs[0]);
+    float *y_base = (float *)PyArray_DATA(arrs[1]);
+    float *z_base = (float *)PyArray_DATA(arrs[2]);
+    float *heading_base = (float *)PyArray_DATA(arrs[3]);
+    int *id_base = (int *)PyArray_DATA(arrs[4]);
+    float *length_base = (float *)PyArray_DATA(arrs[5]);
+    float *width_base = (float *)PyArray_DATA(arrs[6]);
+    int *type_base = (int *)PyArray_DATA(arrs[7]);
 
     // Iterate through environments and write to correct offsets
 #ifdef BBX_DRIVE_PARALLEL_FOR
@@ -977,56 +836,24 @@ static int _validate_gt_traj_arrays(
 }
 
 static PyObject *get_ground_truth_trajectories(PyObject *self, PyObject *args) {
-    if (PyTuple_Size(args) != 9) {
-        PyErr_SetString(PyExc_TypeError, "get_ground_truth_trajectories requires 9 arguments");
+    PyArrayObject *arrs[8];
+    if (!bbx_unpack_ndarrays(args, 9, "get_ground_truth_trajectories requires 9 arguments", 1, 8, arrs)) {
         return NULL;
     }
-
     Env *env = unpack_env(args);
     if (!env) {
         return NULL;
     }
-
-    Drive *drive = (Drive *)env;
-
-    // Get the numpy arrays from arguments
-    PyObject *x_arr = PyTuple_GetItem(args, 1);
-    PyObject *y_arr = PyTuple_GetItem(args, 2);
-    PyObject *z_arr = PyTuple_GetItem(args, 3);
-    PyObject *heading_arr = PyTuple_GetItem(args, 4);
-    PyObject *valid_arr = PyTuple_GetItem(args, 5);
-    PyObject *id_arr = PyTuple_GetItem(args, 6);
-    PyObject *scenario_id_arr = PyTuple_GetItem(args, 7);
-    PyObject *is_vehicle_arr = PyTuple_GetItem(args, 8);
-
-    if (!PyArray_Check(x_arr) || !PyArray_Check(y_arr) || !PyArray_Check(z_arr) || !PyArray_Check(heading_arr) ||
-        !PyArray_Check(valid_arr) || !PyArray_Check(id_arr) || !PyArray_Check(scenario_id_arr) ||
-        !PyArray_Check(is_vehicle_arr)) {
-        PyErr_SetString(PyExc_TypeError, "All output arrays must be NumPy arrays");
-        return NULL;
-    }
-
     int max_agents = 0, num_timesteps = 0;
-    if (!_validate_gt_traj_arrays((PyArrayObject *)x_arr, (PyArrayObject *)y_arr, (PyArrayObject *)z_arr,
-                                  (PyArrayObject *)heading_arr, (PyArrayObject *)valid_arr,
-                                  (PyArrayObject *)id_arr, (PyArrayObject *)scenario_id_arr,
-                                  (PyArrayObject *)is_vehicle_arr, &max_agents, &num_timesteps)) {
+    if (!_validate_gt_traj_arrays(arrs[0], arrs[1], arrs[2], arrs[3], arrs[4], arrs[5], arrs[6], arrs[7],
+                                  &max_agents, &num_timesteps)) {
         return NULL;
     }
-
-    float *x_data = (float *)PyArray_DATA((PyArrayObject *)x_arr);
-    float *y_data = (float *)PyArray_DATA((PyArrayObject *)y_arr);
-    float *z_data = (float *)PyArray_DATA((PyArrayObject *)z_arr);
-    float *heading_data = (float *)PyArray_DATA((PyArrayObject *)heading_arr);
-    int *valid_data = (int *)PyArray_DATA((PyArrayObject *)valid_arr);
-    int *id_data = (int *)PyArray_DATA((PyArrayObject *)id_arr);
-    int *scenario_id_data = (int *)PyArray_DATA((PyArrayObject *)scenario_id_arr);
-    int *is_vehicle_data = (int *)PyArray_DATA((PyArrayObject *)is_vehicle_arr);
-
     c_get_global_ground_truth_trajectories_bounded(
-        drive, x_data, y_data, z_data, heading_data, valid_data, id_data,
-        scenario_id_data, is_vehicle_data, max_agents, num_timesteps);
-
+        (Drive *)env, (float *)PyArray_DATA(arrs[0]), (float *)PyArray_DATA(arrs[1]),
+        (float *)PyArray_DATA(arrs[2]), (float *)PyArray_DATA(arrs[3]),
+        (int *)PyArray_DATA(arrs[4]), (int *)PyArray_DATA(arrs[5]),
+        (int *)PyArray_DATA(arrs[6]), (int *)PyArray_DATA(arrs[7]), max_agents, num_timesteps);
     Py_RETURN_NONE;
 }
 
@@ -1061,58 +888,27 @@ static void bbx_vec_gt_traj_cb(int i, void *ctx_v) {
 #endif
 
 static PyObject *vec_get_global_ground_truth_trajectories(PyObject *self, PyObject *args) {
-    if (PyTuple_Size(args) != 9) {
-        PyErr_SetString(PyExc_TypeError, "vec_get_global_ground_truth_trajectories requires 9 arguments");
+    PyArrayObject *arrs[8];
+    if (!bbx_unpack_ndarrays(args, 9, "vec_get_global_ground_truth_trajectories requires 9 arguments", 1, 8, arrs)) {
         return NULL;
     }
-
     VecEnv *vec = unpack_vecenv(args);
     if (!vec) {
         return NULL;
     }
-
-    // Get the numpy arrays from arguments
-    PyObject *x_arr = PyTuple_GetItem(args, 1);
-    PyObject *y_arr = PyTuple_GetItem(args, 2);
-    PyObject *z_arr = PyTuple_GetItem(args, 3);
-    PyObject *heading_arr = PyTuple_GetItem(args, 4);
-    PyObject *valid_arr = PyTuple_GetItem(args, 5);
-    PyObject *id_arr = PyTuple_GetItem(args, 6);
-    PyObject *scenario_id_arr = PyTuple_GetItem(args, 7);
-    PyObject *is_vehicle_arr = PyTuple_GetItem(args, 8);
-
-    if (!PyArray_Check(x_arr) || !PyArray_Check(y_arr) || !PyArray_Check(z_arr) || !PyArray_Check(heading_arr) ||
-        !PyArray_Check(valid_arr) || !PyArray_Check(id_arr) || !PyArray_Check(scenario_id_arr) ||
-        !PyArray_Check(is_vehicle_arr)) {
-        PyErr_SetString(PyExc_TypeError, "All output arrays must be NumPy arrays");
-        return NULL;
-    }
-
-    PyArrayObject *x_array = (PyArrayObject *)x_arr;
-    PyArrayObject *y_array = (PyArrayObject *)y_arr;
-    PyArrayObject *z_array = (PyArrayObject *)z_arr;
-    PyArrayObject *heading_array = (PyArrayObject *)heading_arr;
-    PyArrayObject *valid_array = (PyArrayObject *)valid_arr;
-    PyArrayObject *id_array = (PyArrayObject *)id_arr;
-    PyArrayObject *scenario_id_array = (PyArrayObject *)scenario_id_arr;
-    PyArrayObject *is_vehicle_array = (PyArrayObject *)is_vehicle_arr;
-
     int max_agents = 0, num_timesteps = 0;
-    if (!_validate_gt_traj_arrays(x_array, y_array, z_array, heading_array, valid_array,
-                                  id_array, scenario_id_array, is_vehicle_array,
+    if (!_validate_gt_traj_arrays(arrs[0], arrs[1], arrs[2], arrs[3], arrs[4], arrs[5], arrs[6], arrs[7],
                                   &max_agents, &num_timesteps)) {
         return NULL;
     }
-
-    // Get base pointers to the arrays
-    float *x_base = (float *)PyArray_DATA(x_array);
-    float *y_base = (float *)PyArray_DATA(y_array);
-    float *z_base = (float *)PyArray_DATA(z_array);
-    float *heading_base = (float *)PyArray_DATA(heading_array);
-    int *valid_base = (int *)PyArray_DATA(valid_array);
-    int *id_base = (int *)PyArray_DATA(id_array);
-    int *scenario_id_base = (int *)PyArray_DATA(scenario_id_array);
-    int *is_vehicle_base = (int *)PyArray_DATA(is_vehicle_array);
+    float *x_base = (float *)PyArray_DATA(arrs[0]);
+    float *y_base = (float *)PyArray_DATA(arrs[1]);
+    float *z_base = (float *)PyArray_DATA(arrs[2]);
+    float *heading_base = (float *)PyArray_DATA(arrs[3]);
+    int *valid_base = (int *)PyArray_DATA(arrs[4]);
+    int *id_base = (int *)PyArray_DATA(arrs[5]);
+    int *scenario_id_base = (int *)PyArray_DATA(arrs[6]);
+    int *is_vehicle_base = (int *)PyArray_DATA(arrs[7]);
 
 #ifdef BBX_DRIVE_PARALLEL_FOR
     if (vec->num_workers > 1 && vec->num_envs >= 8) {
@@ -1217,30 +1013,18 @@ static void bbx_vec_road_edges_cb(int i, void *ctx_v) {
 #endif
 
 static PyObject *vec_get_road_edge_polylines(PyObject *self, PyObject *args) {
-    if (PyTuple_Size(args) != 5) {
-        PyErr_SetString(PyExc_TypeError, "vec_get_road_edge_polylines requires 5 arguments");
+    PyArrayObject *arrs[4];
+    if (!bbx_unpack_ndarrays(args, 5, "vec_get_road_edge_polylines requires 5 arguments", 1, 4, arrs)) {
         return NULL;
     }
-
     VecEnv *vec = unpack_vecenv(args);
-    if (!vec)
-        return NULL;
-
-    PyObject *x_arr = PyTuple_GetItem(args, 1);
-    PyObject *y_arr = PyTuple_GetItem(args, 2);
-    PyObject *lengths_arr = PyTuple_GetItem(args, 3);
-    PyObject *scenario_ids_arr = PyTuple_GetItem(args, 4);
-
-    if (!PyArray_Check(x_arr) || !PyArray_Check(y_arr) || !PyArray_Check(lengths_arr) ||
-        !PyArray_Check(scenario_ids_arr)) {
-        PyErr_SetString(PyExc_TypeError, "All output arrays must be NumPy arrays");
+    if (!vec) {
         return NULL;
     }
-
-    float *x_base = (float *)PyArray_DATA((PyArrayObject *)x_arr);
-    float *y_base = (float *)PyArray_DATA((PyArrayObject *)y_arr);
-    int *lengths_base = (int *)PyArray_DATA((PyArrayObject *)lengths_arr);
-    int *scenario_ids_base = (int *)PyArray_DATA((PyArrayObject *)scenario_ids_arr);
+    float *x_base = (float *)PyArray_DATA(arrs[0]);
+    float *y_base = (float *)PyArray_DATA(arrs[1]);
+    int *lengths_base = (int *)PyArray_DATA(arrs[2]);
+    int *scenario_ids_base = (int *)PyArray_DATA(arrs[3]);
 
 #ifdef BBX_DRIVE_PARALLEL_FOR
     if (vec->num_workers > 1 && vec->num_envs >= 8) {
@@ -1306,32 +1090,21 @@ static PyObject *vec_get_all_road_counts(PyObject *self, PyObject *args) {
 }
 
 static PyObject *vec_get_all_road_polylines(PyObject *self, PyObject *args) {
-    if (PyTuple_Size(args) != 6) {
-        PyErr_SetString(PyExc_TypeError, "vec_get_all_road_polylines requires 6 arguments: vec, x, y, lengths, types, scenario_ids");
+    PyArrayObject *arrs[5];
+    if (!bbx_unpack_ndarrays(
+            args, 6, "vec_get_all_road_polylines requires 6 arguments: vec, x, y, lengths, types, scenario_ids",
+            1, 5, arrs)) {
         return NULL;
     }
-
     VecEnv *vec = unpack_vecenv(args);
-    if (!vec)
-        return NULL;
-
-    PyObject *x_arr = PyTuple_GetItem(args, 1);
-    PyObject *y_arr = PyTuple_GetItem(args, 2);
-    PyObject *lengths_arr = PyTuple_GetItem(args, 3);
-    PyObject *types_arr = PyTuple_GetItem(args, 4);
-    PyObject *scenario_ids_arr = PyTuple_GetItem(args, 5);
-
-    if (!PyArray_Check(x_arr) || !PyArray_Check(y_arr) || !PyArray_Check(lengths_arr) ||
-        !PyArray_Check(types_arr) || !PyArray_Check(scenario_ids_arr)) {
-        PyErr_SetString(PyExc_TypeError, "All output arrays must be NumPy arrays");
+    if (!vec) {
         return NULL;
     }
-
-    float *x_base = (float *)PyArray_DATA((PyArrayObject *)x_arr);
-    float *y_base = (float *)PyArray_DATA((PyArrayObject *)y_arr);
-    int *lengths_base = (int *)PyArray_DATA((PyArrayObject *)lengths_arr);
-    int *types_base = (int *)PyArray_DATA((PyArrayObject *)types_arr);
-    int *scenario_ids_base = (int *)PyArray_DATA((PyArrayObject *)scenario_ids_arr);
+    float *x_base = (float *)PyArray_DATA(arrs[0]);
+    float *y_base = (float *)PyArray_DATA(arrs[1]);
+    int *lengths_base = (int *)PyArray_DATA(arrs[2]);
+    int *types_base = (int *)PyArray_DATA(arrs[3]);
+    int *scenario_ids_base = (int *)PyArray_DATA(arrs[4]);
 
     int poly_offset = 0, pt_offset = 0;
     for (int i = 0; i < vec->num_envs; i++) {
