@@ -323,6 +323,8 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
         """
         if not self._ensemble_policies:
             return 0.0, 0.0
+        if getattr(self._ppo_planner, "_obs_buf", None) is None:
+            return 0.0, 0.0
 
         from pufferlib.ocean.drive import binding
 
@@ -455,6 +457,10 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
                 return False
         elif cfg.switch_mode == "epistemic":
             if epistemic < cfg.epistemic_threshold:
+                self._ppo_remaining = cfg.pdm_min_steps - 1
+                return False
+        elif cfg.switch_mode == "value_variance":
+            if value_var < cfg.value_variance_threshold:
                 self._ppo_remaining = cfg.pdm_min_steps - 1
                 return False
 

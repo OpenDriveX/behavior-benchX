@@ -102,7 +102,7 @@ def compute_displacement_error_3d(
         the 3D distance between the predicted trajectories and the reference
         trajectories.
     """
-    return np.linalg.norm(np.stack([x, y], axis=-1) - np.stack([ref_x, ref_y], axis=-1), ord=2, axis=-1)
+    return np.linalg.norm(np.stack([x, y, z], axis=-1) - np.stack([ref_x, ref_y, ref_z], axis=-1), ord=2, axis=-1)
 
 
 def _reduce_average_with_validity(tensor: np.ndarray, validity: np.ndarray, axis: int | None = None) -> np.ndarray:

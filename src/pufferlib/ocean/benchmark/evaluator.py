@@ -729,7 +729,13 @@ class WOSACEvaluator:
                     raise
 
                 non_empty = [df for df in shard_dfs if df is not None and len(df) > 0]
-                scene_level_results = pd.concat(non_empty, axis=0).sort_index() if non_empty else pd.DataFrame()
+                if non_empty:
+                    scene_level_results = pd.concat(non_empty, axis=0).sort_index()
+                else:
+                    scene_level_results = pd.DataFrame(
+                        columns=["num_agents", *_SCENE_METRIC_COL_ORDER, "realism_meta_score"],
+                        index=pd.Index([], name="scenario_id"),
+                    )
 
         # Canonicalize column memory layout so DataFrame.mean() is bit-exact across worker counts
         if len(scene_level_results) > 0:
@@ -1226,12 +1232,22 @@ class WOSACEvaluator:
 
         if num_rollouts <= 1:
             identical_rollouts = False
-        elif x_bcast and y_bcast and h_bcast:
+        elif x_bcast and y_bcast and h_bcast and not (
+            np.isnan(sim_x[:, 0]).any()
+            or np.isnan(sim_y[:, 0]).any()
+            or np.isnan(sim_heading[:, 0]).any()
+        ):
             identical_rollouts = True
         else:
-            x_eq = x_bcast or bool(check_identical_op(sim_x_t, sim_x_t, sim_x_t, nw))
-            y_eq = y_bcast or (x_eq and bool(check_identical_op(sim_y_t, sim_y_t, sim_y_t, nw)))
-            h_eq = h_bcast or bool(check_identical_op(sim_h_t, sim_h_t, sim_h_t, nw))
+            x_eq = (x_bcast and not np.isnan(sim_x[:, 0]).any()) or (
+                not x_bcast and bool(check_identical_op(sim_x_t, sim_x_t, sim_x_t, nw))
+            )
+            y_eq = (y_bcast and not np.isnan(sim_y[:, 0]).any()) or (
+                not y_bcast and x_eq and bool(check_identical_op(sim_y_t, sim_y_t, sim_y_t, nw))
+            )
+            h_eq = (h_bcast and not np.isnan(sim_heading[:, 0]).any()) or (
+                not h_bcast and bool(check_identical_op(sim_h_t, sim_h_t, sim_h_t, nw))
+            )
             identical_rollouts = bool(x_eq and y_eq and h_eq)
             if not identical_rollouts:
                 if h_eq and sim_h_t.size(1) > 1:

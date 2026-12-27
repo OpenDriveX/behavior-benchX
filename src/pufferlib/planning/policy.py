@@ -39,6 +39,8 @@ class PPOConfig:
     reward_conditioning: bool = False
 
     def __post_init__(self):
+        self._accel_is_default = self.accel_values is None
+        self._steer_is_default = self.steer_values is None
         if self.accel_values is None:
             self.accel_values = np.array(
                 [-4.0, -2.67, -1.33, 0.0, 1.33, 2.67, 4.0], dtype=np.float32
@@ -169,11 +171,18 @@ class PPOPlanner(BasePlanner):
         self._obs_buffer = None
 
         # Pre-computed GPU lookup tables for action decoding (avoids GPU→CPU sync per call)
-        accel_norm = config.accel_values / np.max(np.abs(config.accel_values))
-        steer_norm = config.steer_values / np.max(np.abs(config.steer_values))
+        accel_vals = config.accel_values
+        steer_vals = config.steer_values
+        if getattr(env, "dynamics_model", "classic") == "jerk":
+            if getattr(config, "_accel_is_default", False):
+                accel_vals = np.array([-15.0, -4.0, 0.0, 4.0], dtype=np.float32)
+            if getattr(config, "_steer_is_default", False):
+                steer_vals = np.array([-4.0, 0.0, 4.0], dtype=np.float32)
+        accel_norm = accel_vals / np.max(np.abs(accel_vals))
+        steer_norm = steer_vals / np.max(np.abs(steer_vals))
         self._accel_lut = torch.from_numpy(accel_norm).float().to(self.device)
         self._steer_lut = torch.from_numpy(steer_norm).float().to(self.device)
-        self._num_steer = len(config.steer_values)
+        self._num_steer = len(steer_vals)
 
         # Load weights
         if config.weights_path:
@@ -270,9 +279,19 @@ class PPOPlanner(BasePlanner):
                 accel_idx = self._sample_action_gpu(action_logits[0])
                 steer_idx = self._sample_action_gpu(action_logits[1])
         elif hasattr(action_logits, 'mean'):
+            if self.config.stochastic and hasattr(action_logits, 'sample'):
+                temp = float(self.config.temperature)
+                if temp <= 0.0:
+                    raise ValueError(f"temperature must be > 0 for stochastic sampling, got {temp}")
+                if temp != 1.0 and hasattr(action_logits, 'stddev'):
+                    act_cont = action_logits.mean + torch.randn_like(action_logits.mean) * (action_logits.stddev * temp)
+                else:
+                    act_cont = action_logits.sample()
+            else:
+                act_cont = action_logits.mean
             result = torch.stack([
-                action_logits.mean[:, 0].clamp(self.action_lb[0], self.action_ub[0]),
-                action_logits.mean[:, 1].clamp(self.action_lb[1], self.action_ub[1]),
+                act_cont[:, 0].clamp(self.action_lb[0], self.action_ub[0]),
+                act_cont[:, 1].clamp(self.action_lb[1], self.action_ub[1]),
             ], dim=-1).cpu().numpy().astype(np.float32)
             return result[0] if single else result
         else:
@@ -289,7 +308,10 @@ class PPOPlanner(BasePlanner):
     def _sample_action_gpu(self, logits: torch.Tensor) -> torch.Tensor:
         """Sample action index on GPU (no CPU transfer)."""
         if self.config.stochastic:
-            probs = torch.softmax(logits, dim=-1)
+            temp = float(self.config.temperature)
+            if temp <= 0.0:
+                raise ValueError(f"temperature must be > 0 for stochastic sampling, got {temp}")
+            probs = torch.softmax(logits / temp, dim=-1)
             probs = torch.nan_to_num(probs, 1e-8, 1e-8, 1e-8)
             return torch.multinomial(probs, num_samples=1, replacement=True).squeeze(-1)
         return torch.argmax(logits, dim=-1)
@@ -297,7 +319,10 @@ class PPOPlanner(BasePlanner):
     def _sample_action(self, logits: torch.Tensor) -> np.ndarray:
         """Sample action index from logits (stochastic) or take argmax (deterministic)."""
         if self.config.stochastic:
-            probs = torch.softmax(logits, dim=-1)
+            temp = float(self.config.temperature)
+            if temp <= 0.0:
+                raise ValueError(f"temperature must be > 0 for stochastic sampling, got {temp}")
+            probs = torch.softmax(logits / temp, dim=-1)
             probs = torch.nan_to_num(probs, 1e-8, 1e-8, 1e-8)
             idx = torch.multinomial(probs, num_samples=1, replacement=True).squeeze(-1)
             return idx.cpu().numpy()
@@ -362,6 +387,8 @@ class WorldModelConfig:
     steer_values: np.ndarray = None
 
     def __post_init__(self):
+        self._accel_is_default = self.accel_values is None
+        self._steer_is_default = self.steer_values is None
         if self.accel_values is None:
             self.accel_values = np.array(
                 [-4.0, -2.67, -1.33, 0.0, 1.33, 2.67, 4.0], dtype=np.float32
@@ -428,11 +455,18 @@ class WorldModelPlanner(BasePlanner):
 
         self._obs_buffer = None
 
-        accel_norm = config.accel_values / np.max(np.abs(config.accel_values))
-        steer_norm = config.steer_values / np.max(np.abs(config.steer_values))
+        accel_vals = config.accel_values
+        steer_vals = config.steer_values
+        if getattr(env, "dynamics_model", "classic") == "jerk":
+            if getattr(config, "_accel_is_default", False):
+                accel_vals = np.array([-15.0, -4.0, 0.0, 4.0], dtype=np.float32)
+            if getattr(config, "_steer_is_default", False):
+                steer_vals = np.array([-4.0, 0.0, 4.0], dtype=np.float32)
+        accel_norm = accel_vals / np.max(np.abs(accel_vals))
+        steer_norm = steer_vals / np.max(np.abs(steer_vals))
         self._accel_lut = torch.from_numpy(accel_norm).float().to(self.device)
         self._steer_lut = torch.from_numpy(steer_norm).float().to(self.device)
-        self._num_steer = len(config.steer_values)
+        self._num_steer = len(steer_vals)
 
         if config.weights_path:
             self._load_weights(config.weights_path)
@@ -505,9 +539,19 @@ class WorldModelPlanner(BasePlanner):
                 accel_idx = self._sample_action_gpu(action_logits[0])
                 steer_idx = self._sample_action_gpu(action_logits[1])
         elif hasattr(action_logits, 'mean'):
+            if self.config.stochastic and hasattr(action_logits, 'sample'):
+                temp = float(self.config.temperature)
+                if temp <= 0.0:
+                    raise ValueError(f"temperature must be > 0 for stochastic sampling, got {temp}")
+                if temp != 1.0 and hasattr(action_logits, 'stddev'):
+                    act_cont = action_logits.mean + torch.randn_like(action_logits.mean) * (action_logits.stddev * temp)
+                else:
+                    act_cont = action_logits.sample()
+            else:
+                act_cont = action_logits.mean
             result = torch.stack([
-                action_logits.mean[:, 0].clamp(self.action_lb[0], self.action_ub[0]),
-                action_logits.mean[:, 1].clamp(self.action_lb[1], self.action_ub[1]),
+                act_cont[:, 0].clamp(self.action_lb[0], self.action_ub[0]),
+                act_cont[:, 1].clamp(self.action_lb[1], self.action_ub[1]),
             ], dim=-1).cpu().numpy().astype(np.float32)
             return result[0] if single else result
         else:
@@ -522,7 +566,10 @@ class WorldModelPlanner(BasePlanner):
 
     def _sample_action_gpu(self, logits: torch.Tensor) -> torch.Tensor:
         if self.config.stochastic:
-            probs = torch.softmax(logits, dim=-1)
+            temp = float(self.config.temperature)
+            if temp <= 0.0:
+                raise ValueError(f"temperature must be > 0 for stochastic sampling, got {temp}")
+            probs = torch.softmax(logits / temp, dim=-1)
             probs = torch.nan_to_num(probs, 1e-8, 1e-8, 1e-8)
             return torch.multinomial(probs, num_samples=1, replacement=True).squeeze(-1)
         return torch.argmax(logits, dim=-1)

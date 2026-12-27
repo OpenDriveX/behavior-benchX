@@ -172,8 +172,10 @@ static PyObject *env_init(PyObject *self, PyObject *args, PyObject *kwargs) {
 
     PyObject *empty_args = PyTuple_New(0);
     my_init(env, empty_args, kwargs);
+    Py_DECREF(empty_args);
     Py_DECREF(kwargs);
     if (PyErr_Occurred()) {
+        free(env);
         return NULL;
     }
 
@@ -259,6 +261,7 @@ static PyObject *env_put(PyObject *self, PyObject *args, PyObject *kwargs) {
 
     PyObject *empty_args = PyTuple_New(0);
     my_put(env, empty_args, kwargs);
+    Py_DECREF(empty_args);
     if (PyErr_Occurred()) {
         return NULL;
     }
@@ -444,7 +447,9 @@ static PyObject *vec_init(PyObject *self, PyObject *args, PyObject *kwargs) {
 
         PyObject *empty_args = PyTuple_New(0);
         my_init(env, empty_args, kwargs);
+        Py_DECREF(empty_args);
         if (PyErr_Occurred()) {
+            Py_DECREF(kwargs);
             return NULL;
         }
     }
@@ -604,6 +609,10 @@ static PyObject *vec_render(PyObject *self, PyObject *args) {
         return NULL;
     }
     int env_id = PyLong_AsLong(env_id_arg);
+    if (env_id < 0 || env_id >= vec->num_envs || vec->envs[env_id] == NULL) {
+        PyErr_SetString(PyExc_IndexError, "vec_render: env_id out of bounds");
+        return NULL;
+    }
 
     c_render(vec->envs[env_id]);
     Py_RETURN_NONE;
@@ -664,6 +673,9 @@ static PyObject *vec_log(PyObject *self, PyObject *args) {
     }
 
     float n = aggregate.n;
+    if (n <= 0.0f) {
+        return dict;
+    }
 
     // Average across agents
     for (int i = 0; i < num_keys; i++) {
@@ -671,7 +683,9 @@ static PyObject *vec_log(PyObject *self, PyObject *args) {
     }
 
     // Compute completion_rate from aggregated counts
-    aggregate.completion_rate = aggregate.goals_reached_this_episode / aggregate.goals_sampled_this_episode;
+    aggregate.completion_rate = (aggregate.goals_sampled_this_episode > 0.0f)
+        ? (aggregate.goals_reached_this_episode / aggregate.goals_sampled_this_episode)
+        : 0.0f;
 
     // User populates dict
     my_log(dict, &aggregate);

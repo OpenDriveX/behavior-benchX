@@ -695,7 +695,7 @@ class SMARTAgentDecoder(nn.Module):
                 head_vec_h = head_vector_a[:, :H_tok]
                 mask_h = mask[:, :H_tok]
 
-                if use_cuda_fused and t0_edges_op is not None and ptr_agent_1 is not None and self.input_dim == 2:
+                if use_cuda_fused and can_fuse_pl2a and t0_edges_op is not None and ptr_agent_1 is not None and self.input_dim == 2:
                     (
                         dst_ptr_t, src_t, rel_t,
                         dst_ptr_a, src_a, rel_a,
@@ -706,7 +706,7 @@ class SMARTAgentDecoder(nn.Module):
                         ptr_agent_1, ptr_pl_1,
                         t_window,
                         self.a2a_radius, 300,
-                        self.pl2a_radius, 300,
+                        self.pl2a_radius, 0,
                     )
                     r_t_s = (
                         self.r_t_emb(continuous_inputs=rel_t, categorical_embs=None)
@@ -1023,17 +1023,19 @@ class SMARTAgentDecoder(nn.Module):
 
             # Predict next token from features at current position
             logits = self.token_predict_head(h_query_out)
-            if greedy and temperature > 0.0:
+            if temperature < 0.0:
+                raise ValueError(f"temperature must be non-negative, got {temperature}")
+            if greedy:
                 next_token_idx = logits.argmax(dim=-1, keepdim=True)
             else:
+                if temperature == 0.0:
+                    raise ValueError("temperature must be > 0 when greedy=False")
                 probs = torch.softmax(logits / temperature, dim=-1)
-                if greedy:
-                    next_token_idx = probs.argmax(dim=-1, keepdim=True)
-                else:
-                    topk_prob, topk_idx = torch.topk(
-                        probs, k=self.beam_size, dim=-1)
-                    sample_idx = torch.multinomial(topk_prob, 1)
-                    next_token_idx = topk_idx.gather(-1, sample_idx)
+                k_beam = min(self.beam_size, probs.shape[-1])
+                topk_prob, topk_idx = torch.topk(
+                    probs, k=k_beam, dim=-1)
+                sample_idx = torch.multinomial(topk_prob, 1)
+                next_token_idx = topk_idx.gather(-1, sample_idx)
 
             next_token_idx = next_token_idx.squeeze(-1)  # (N,)
 
@@ -1122,7 +1124,11 @@ class SMARTAgentDecoder(nn.Module):
             'valid_mask': gt_valid,
             'next_token_idx': (
                 next_token_out if next_token_out is not None
-                else torch.cat(next_token_idx_list, dim=-1)
+                else (
+                    torch.cat(next_token_idx_list, dim=-1)
+                    if next_token_idx_list
+                    else torch.empty((num_agent, 0), dtype=torch.long, device=device)
+                )
             ),
         }
 

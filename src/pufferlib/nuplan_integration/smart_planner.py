@@ -159,32 +159,48 @@ class SMARTNuPlanPlanner(AbstractPlanner):
         ego_w = ego_state.car_footprint.width
         ego_l = ego_state.car_footprint.length
 
-        # Map tracked objects to consistent indices via track_token
-        all_x = [ego_x]
-        all_y = [ego_y]
-        all_h = [ego_h]
-        all_w = [ego_w]
-        all_l = [ego_l]
-
+        # Map tracked objects to persistent slot indices via track_token so identities never drift
+        max_agents = self._history.max_agents
         for agent in agents:
             tid = agent.track_token
             if tid not in self._track_id_to_idx:
-                self._track_id_to_idx[tid] = len(self._track_id_to_idx) + 1  # 0 = ego
-            all_x.append(agent.box.center.x)
-            all_y.append(agent.box.center.y)
-            all_h.append(agent.box.center.heading)
-            all_w.append(agent.box.width)
-            all_l.append(agent.box.length)
+                next_slot = len(self._track_id_to_idx) + 1  # 0 = ego
+                if next_slot < max_agents:
+                    self._track_id_to_idx[tid] = next_slot
 
-        num_agents = len(all_x)
-        x = np.array(all_x, dtype=np.float32)
-        y = np.array(all_y, dtype=np.float32)
-        h = np.array(all_h, dtype=np.float32)
-        w = np.array(all_w, dtype=np.float32)
-        l = np.array(all_l, dtype=np.float32)
+        num_agents = min(max_agents, max(self._history.num_agents, len(self._track_id_to_idx) + 1))
+        x = np.full(num_agents, -10000.0, dtype=np.float32)
+        y = np.full(num_agents, -10000.0, dtype=np.float32)
+        h = np.zeros(num_agents, dtype=np.float32)
+        w = np.zeros(num_agents, dtype=np.float32)
+        l = np.zeros(num_agents, dtype=np.float32)
+        atype = np.zeros(num_agents, dtype=np.int32)
+
+        x[0] = ego_x
+        y[0] = ego_y
+        h[0] = ego_h
+        w[0] = ego_w
+        l[0] = ego_l
+        atype[0] = 1  # vehicle
+
+        _type_map = {
+            TrackedObjectType.VEHICLE: 1,
+            TrackedObjectType.PEDESTRIAN: 2,
+            TrackedObjectType.BICYCLE: 3,
+        }
+        for agent in agents:
+            slot = self._track_id_to_idx.get(agent.track_token)
+            if slot is None or slot >= num_agents:
+                continue
+            x[slot] = agent.box.center.x
+            y[slot] = agent.box.center.y
+            h[slot] = agent.box.center.heading
+            w[slot] = agent.box.width
+            l[slot] = agent.box.length
+            atype[slot] = _type_map.get(agent.tracked_object_type, 1)
 
         # Append to history
-        self._history.append(x, y, h, w, l, num_agents)
+        self._history.append(x, y, h, w, l, num_agents, agent_type=atype)
         self._step += 1
 
         # Not enough history yet — return constant-velocity trajectory
@@ -355,13 +371,15 @@ class SMARTNuPlanPlanner(AbstractPlanner):
         category = torch.full((M,), 3, dtype=torch.long)
         category[ego_idx] = 5
 
-        # Build HeteroData
+        # Build HeteroData (map raw 1=veh, 2=ped, 3=cyc -> SMART 0=veh, 1=ped, 2=cyc)
+        raw_types = hist.agent_type[valid_indices]
+        smart_types = np.where(raw_types == 2, 1, np.where(raw_types == 3, 2, 0)).astype(np.int64)
         data = HeteroData()
         data["agent"]["position"] = torch.from_numpy(position).float()
         data["agent"]["heading"] = torch.from_numpy(heading).float()
         data["agent"]["velocity"] = torch.from_numpy(velocity).float()
         data["agent"]["valid_mask"] = torch.from_numpy(valid_mask).bool()
-        data["agent"]["type"] = torch.zeros(M, dtype=torch.long)
+        data["agent"]["type"] = torch.from_numpy(smart_types).long()
         data["agent"]["shape"] = torch.from_numpy(shape_arr).float()
         data["agent"]["category"] = category
         data["agent"]["num_nodes"] = M

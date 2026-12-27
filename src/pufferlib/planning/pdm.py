@@ -317,13 +317,18 @@ class PDMPlanner(BasePlanner):
             obs = self.batch_env.observations
 
             for t in range(effective_H):
-                if self.num_agents > 1:
-                    first_other = other_indices[0] if other_indices else 1
-                    other_obs = obs[first_other::self.num_agents]
-                    other_action = self._proposal_other_planner.plan(obs=other_obs)
-                    for i in range(self.num_agents):
-                        if i != self.agent_idx:
-                            all_actions[:, i, :] = other_action
+                if self.num_agents > 1 and other_indices:
+                    obs_3d = obs.reshape(N, self.num_agents, -1)
+                    other_obs = obs_3d[:, other_indices, :].reshape(N * len(other_indices), -1)
+                    other_actions = np.asarray(
+                        self._proposal_other_planner.plan(obs=other_obs), dtype=np.float32
+                    )
+                    if other_actions.ndim == 1:
+                        all_actions[:, other_indices, :] = other_actions
+                    elif other_actions.shape[0] == N * len(other_indices):
+                        all_actions[:, other_indices, :] = other_actions.reshape(N, len(other_indices), -1)
+                    else:
+                        all_actions[:, other_indices, :] = other_actions[:, None, :]
 
                 all_actions[:, self.agent_idx, :] = 0.0
                 flat_actions = all_actions.reshape(-1, 2)
@@ -344,6 +349,8 @@ class PDMPlanner(BasePlanner):
                 ego_jerk = jerk_rew[self.batch_env.ego_indices].copy()
                 ego_lane_dist = lane_dist[self.batch_env.ego_indices].copy()
 
+                ego_coll[previously_done] = 0
+                ego_offr[previously_done] = 0
                 ego_jerk[previously_done] = 0
                 ego_lane_dist[previously_done] = 0
 

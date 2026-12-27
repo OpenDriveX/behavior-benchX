@@ -82,7 +82,7 @@ def build_train_command(
     if run_name:
         cmd.extend(["--trackio-name", run_name])
 
-    manual_flags = {arg.split("=", 1)[0] for arg in manual_args if arg.startswith("--")}
+    manual_flags = {arg.split("=", 1)[0].replace("_", "-") for arg in manual_args if arg.startswith("--")}
     for key_path, value in _flatten_params(trial_params):
         clean_key = key_path.replace("_", "-")
         flag_name = f"--{clean_key}"
@@ -151,6 +151,8 @@ def main() -> None:
     trials = _load_sweep_trials(args.sweep_config)
 
     if args.trial_index is not None:
+        if args.trial_index < 0:
+            raise ValueError(f"--trial-index must be non-negative, got {args.trial_index}")
         start_idx = args.trial_index
     else:
         slurm_array_id = os.environ.get("SLURM_ARRAY_TASK_ID")

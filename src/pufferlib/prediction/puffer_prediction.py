@@ -570,7 +570,9 @@ class PufferPrediction:
                 # Synchronized NaN/Inf check across all ranks (prevents DDP deadlock)
                 if not self._all_ranks_finite(loss):
                     nan_batches += 1
-                    self._accel_optimizer.zero_grad(set_to_none=True)
+                    base_opt = getattr(self._accel_optimizer, 'optimizer', self._accel_optimizer)
+                    base_opt.zero_grad(set_to_none=True)
+                    self.model.zero_grad(set_to_none=True)
                     continue
 
                 self.accelerator.backward(loss)

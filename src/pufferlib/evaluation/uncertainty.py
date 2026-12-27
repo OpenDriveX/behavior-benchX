@@ -76,6 +76,10 @@ def compute_epistemic(logits_list: List) -> float:
     if len(logits_list) < 2:
         return 0.0
 
+    if isinstance(logits_list[0], torch.distributions.Normal):
+        means = torch.stack([dist.mean for dist in logits_list], dim=0)
+        return means.var(dim=0, unbiased=False).sum(dim=-1).mean().item()
+
     # Convert all to probabilities
     all_probs = [_logits_to_probs(l) for l in logits_list]
     num_heads = len(all_probs[0])
@@ -125,6 +129,12 @@ class PolicyEnsemble:
                 input_size=config.input_size,
                 hidden_size=config.hidden_size,
                 policy_action_type=config.policy_action_type,
+                policy_class_name=getattr(config, "policy_class_name", "Policy"),
+                reward_conditioning=getattr(config, "reward_conditioning", False),
+                accel_values=getattr(config, "accel_values", None),
+                steer_values=getattr(config, "steer_values", None),
+                stochastic=getattr(config, "stochastic", False),
+                temperature=getattr(config, "temperature", 1.0),
             )
             planner = PPOPlanner(
                 env=env,
@@ -263,7 +273,7 @@ def plot_uncertainty_correlation(
     # Aleatoric scatter
     ax = axes[plot_idx]
     ax.scatter(aleatoric, rewards, alpha=0.4, s=15)
-    if len(rewards) > 2:
+    if len(rewards) > 2 and float(np.std(aleatoric)) > 0.0 and float(np.std(rewards)) > 0.0:
         corr = np.corrcoef(aleatoric, rewards)[0, 1]
         # Trend line
         z = np.polyfit(aleatoric, rewards, 1)
@@ -282,7 +292,7 @@ def plot_uncertainty_correlation(
         epistemic = np.array(epistemic)
         ax = axes[plot_idx]
         ax.scatter(epistemic, rewards, alpha=0.4, s=15)
-        if len(rewards) > 2:
+        if len(rewards) > 2 and float(np.std(epistemic)) > 0.0 and float(np.std(rewards)) > 0.0:
             corr = np.corrcoef(epistemic, rewards)[0, 1]
             z = np.polyfit(epistemic, rewards, 1)
             p = np.poly1d(z)
@@ -300,7 +310,7 @@ def plot_uncertainty_correlation(
         value_variance = np.array(value_variance)
         ax = axes[plot_idx]
         ax.scatter(value_variance, rewards, alpha=0.4, s=15)
-        if len(rewards) > 2:
+        if len(rewards) > 2 and float(np.std(value_variance)) > 0.0 and float(np.std(rewards)) > 0.0:
             corr = np.corrcoef(value_variance, rewards)[0, 1]
             z = np.polyfit(value_variance, rewards, 1)
             p = np.poly1d(z)

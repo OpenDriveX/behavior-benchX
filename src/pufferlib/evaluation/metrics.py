@@ -4,6 +4,7 @@
 """Metrics collection and CSV output."""
 
 import csv
+import math
 import os
 from dataclasses import dataclass, asdict, field
 from typing import List, Dict, Any
@@ -102,10 +103,17 @@ class MetricsWriter:
         # Discover the set of reward-component names present across all maps,
         # preserving insertion order from the first map that has them.
         component_names: List[str] = []
+        raw_names: List[str] = []
         for m in metrics:
             for name in m.reward_components:
                 if name not in component_names:
                     component_names.append(name)
+            for name in m.reward_components_raw:
+                if name not in raw_names:
+                    raw_names.append(name)
+        for name in component_names:
+            if name not in raw_names:
+                raw_names.append(name)
         fieldnames = [
             "map_id",
             "total_reward",
@@ -125,7 +133,7 @@ class MetricsWriter:
         if has_uncertainty:
             fieldnames.extend(["mean_aleatoric", "mean_epistemic"])
         fieldnames.extend(f"r_{n}" for n in component_names)
-        fieldnames.extend(f"raw_{n}" for n in component_names)
+        fieldnames.extend(f"raw_{n}" for n in raw_names)
 
         with open(path, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -136,9 +144,9 @@ class MetricsWriter:
                     "total_reward": f"{m.total_reward:.2f}",
                     "num_steps": m.num_steps,
                     "goal_reached": m.goal_reached,
-                    "collision_rate": f"{m.collision_rate*100:.1f}%",
+                    "collision_rate": f"{m.collision_rate*100:.1f}%" if m.collision_rate >= 0 else "N/A",
                     "at_fault_collision_rate": f"{m.at_fault_collision_rate*100:.1f}%" if m.at_fault_collision_rate >= 0 else "N/A",
-                    "offroad_rate": f"{m.offroad_rate*100:.1f}%",
+                    "offroad_rate": f"{m.offroad_rate*100:.1f}%" if m.offroad_rate >= 0 else "N/A",
                     "final_goal_distance": f"{m.final_goal_distance:.2f}",
                     "avg_planning_time_ms": f"{m.avg_planning_time_ms:.1f}",
                     "total_time_s": f"{m.total_time_s:.2f}",
@@ -152,7 +160,7 @@ class MetricsWriter:
                     row["mean_epistemic"] = f"{m.mean_epistemic:.4f}" if m.mean_epistemic >= 0 else "N/A"
                 for n in component_names:
                     row[f"r_{n}"] = f"{m.reward_components.get(n, 0.0):+.4f}"
-                for n in component_names:
+                for n in raw_names:
                     row[f"raw_{n}"] = f"{m.reward_components_raw.get(n, 0.0):+.4f}"
                 writer.writerow(row)
 
@@ -256,8 +264,8 @@ class MetricsWriter:
         collision_rates = [m.collision_rate for m in metrics if m.collision_rate >= 0]
         at_fault_collision_rates = [m.at_fault_collision_rate for m in metrics if m.at_fault_collision_rate >= 0]
         offroad_rates = [m.offroad_rate for m in metrics if m.offroad_rate >= 0]
-        episode_returns = [m.episode_return for m in metrics if m.episode_return >= 0]
-        scores = [m.score for m in metrics if m.score >= 0]
+        episode_returns = [m.episode_return for m in metrics if m.episode_return is not None and math.isfinite(m.episode_return)]
+        scores = [m.score for m in metrics if m.score is not None and math.isfinite(m.score)]
         lane_alignments = [m.lane_alignment_rate for m in metrics if m.lane_alignment_rate >= 0]
         aleatoric_vals = [m.mean_aleatoric for m in metrics if m.mean_aleatoric >= 0]
         epistemic_vals = [m.mean_epistemic for m in metrics if m.mean_epistemic >= 0]

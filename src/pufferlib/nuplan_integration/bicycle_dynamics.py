@@ -23,6 +23,7 @@ def step(
     steering: float,
     vehicle_length: float,
     dt: float = 0.1,
+    stop_at_zero: bool = False,
 ) -> tuple[float, float, float, float, float]:
     """Execute one bicycle model dynamics step.
 
@@ -36,6 +37,7 @@ def step(
         steering: Steering angle (radians, positive = left).
         vehicle_length: Vehicle length (meters), used as wheelbase proxy.
         dt: Timestep in seconds.
+        stop_at_zero: If True, clamp speed at 0.0 instead of crossing through zero into reverse.
 
     Returns:
         (new_x, new_y, new_heading, new_vx, new_vy)
@@ -46,11 +48,13 @@ def step(
     # Signed speed: positive if moving in heading direction
     speed_magnitude = math.sqrt(vx * vx + vy * vy)
     v_dot_heading = vx * cos_h + vy * sin_h
-    signed_speed = math.copysign(speed_magnitude, v_dot_heading)
+    prev_speed = math.copysign(speed_magnitude, v_dot_heading)
 
     # Update speed with acceleration
-    signed_speed = signed_speed + acceleration * dt
-    signed_speed = np.clip(signed_speed, -MAX_SPEED, MAX_SPEED)
+    signed_speed = prev_speed + acceleration * dt
+    if stop_at_zero and (prev_speed == 0.0 or prev_speed * signed_speed <= 0.0):
+        signed_speed = 0.0
+    signed_speed = float(np.clip(signed_speed, -MAX_SPEED, MAX_SPEED))
 
     # Slip angle
     beta = math.tanh(0.5 * math.tan(steering))
@@ -82,6 +86,7 @@ def propagate_trajectory(
     num_steps: int = 80,
     dt: float = 0.1,
     constant_velocity_after: int = 1,
+    stop_at_zero: bool = False,
 ) -> np.ndarray:
     """Propagate trajectory: first step with given action, rest with constant velocity.
 
@@ -93,6 +98,7 @@ def propagate_trajectory(
         dt: Timestep.
         constant_velocity_after: After this many steps, switch to constant velocity
             (zero acceleration, zero steering).
+        stop_at_zero: If True, clamp braking speed at 0.0 rather than reversing.
 
     Returns:
         np.ndarray shape (num_steps, 5): [x, y, heading, vx, vy] per step.
@@ -107,7 +113,8 @@ def propagate_trajectory(
             accel_i, steer_i = 0.0, 0.0
 
         x, y, heading, vx, vy = step(
-            x, y, heading, vx, vy, accel_i, steer_i, vehicle_length, dt
+            x, y, heading, vx, vy, accel_i, steer_i, vehicle_length, dt,
+            stop_at_zero=stop_at_zero,
         )
         trajectory[i] = [x, y, heading, vx, vy]
 

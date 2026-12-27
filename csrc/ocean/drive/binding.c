@@ -2843,6 +2843,17 @@ static PyObject* bbx_lazy_list_nb_add(PyObject* v, PyObject* w) {
     return out;
 }
 
+static PyObject* bbx_sequence_fast(PyObject* obj, const char* err) {
+    if (Py_IS_TYPE(obj, &BbxFloatListType)) {
+        if (bbx_float_list_materialize((BbxFloatList*)obj) < 0) return NULL;
+    } else if (Py_IS_TYPE(obj, &BbxIntListType)) {
+        if (bbx_int_list_materialize((BbxIntList*)obj) < 0) return NULL;
+    } else if (Py_IS_TYPE(obj, &BbxEntityListType)) {
+        if (bbx_entity_list_materialize((BbxEntityList*)obj) < 0) return NULL;
+    }
+    return PySequence_Fast(obj, err);
+}
+
 static int bbx_init_lazy_types(void) {
     if (g_bbx_lazy_types_ready) return 0;
     if (PyType_Ready(&BbxFloatListIterType) < 0) return -1;
@@ -3193,6 +3204,7 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
     }
     int num_workers = 1;
     int return_slot_map = 0;
+    int has_explicit_map_ids = 0;
     int *explicit_map_ids = NULL;
     int num_explicit_maps = 0;
     if (kwargs) {
@@ -3211,12 +3223,13 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
         }
         PyObject *mids_obj = PyDict_GetItemString(kwargs, "map_ids");
         if (mids_obj && mids_obj != Py_None) {
-            PyObject *mseq = PySequence_Fast(mids_obj, "map_ids must be a sequence of integers");
+            PyObject *mseq = bbx_sequence_fast(mids_obj, "map_ids must be a sequence of integers");
             if (!mseq) {
                 free(split);
                 free(data_root);
                 return NULL;
             }
+            has_explicit_map_ids = 1;
             Py_ssize_t mlen = PySequence_Fast_GET_SIZE(mseq);
             num_explicit_maps = (int)mlen;
             if (num_explicit_maps > 0) {
@@ -3244,18 +3257,40 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
             Py_DECREF(mseq);
         }
     }
-    if (explicit_map_ids == NULL && specific_map_id < 0 && !use_all_maps) {
+    if (!has_explicit_map_ids && specific_map_id < 0 && !use_all_maps) {
+        if (num_maps <= 0) {
+            free(split);
+            free(data_root);
+            PyErr_SetString(PyExc_ValueError, "num_maps must be positive");
+            return NULL;
+        }
         clock_gettime(CLOCK_REALTIME, &ts);
         srand(ts.tv_nsec);
     }
     int total_agent_count = 0;
     int env_count = 0;
-    int max_envs = (explicit_map_ids != NULL) ? num_explicit_maps : ((specific_map_id >= 0) ? 1 : (use_all_maps ? num_maps : num_agents));
+    int max_envs = has_explicit_map_ids ? num_explicit_maps : ((specific_map_id >= 0) ? 1 : (use_all_maps ? num_maps : num_agents));
+    if (max_envs < 0) {
+        free(explicit_map_ids);
+        free(split);
+        free(data_root);
+        PyErr_SetString(PyExc_ValueError, "max_envs (num_maps / num_agents) must be non-negative");
+        return NULL;
+    }
     int map_idx = 0;
     int maps_checked = 0;
     PyObject* agent_offsets = PyList_New(max_envs+1);
     PyObject* map_ids = PyList_New(max_envs);
     PyObject* loaded_slots = return_slot_map ? PyList_New(0) : NULL;
+    if (!agent_offsets || !map_ids || (return_slot_map && !loaded_slots)) {
+        free(explicit_map_ids);
+        free(split);
+        free(data_root);
+        Py_XDECREF(agent_offsets);
+        Py_XDECREF(map_ids);
+        Py_XDECREF(loaded_slots);
+        return NULL;
+    }
     MapAsset** retained_assets = NULL;
     if (return_assets && max_envs > 0) {
         retained_assets = (MapAsset**)calloc((size_t)max_envs, sizeof(MapAsset*));
@@ -3367,7 +3402,7 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
     }
 
     // getting env count
-    while (explicit_map_ids == NULL &&
+    while (!has_explicit_map_ids &&
            ((specific_map_id >= 0 && env_count == 0) ||
             (specific_map_id < 0 && (use_all_maps ? map_idx < max_envs : total_agent_count < num_agents && env_count < max_envs)))) {
         char map_file[4096];
@@ -3418,6 +3453,7 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
                 PyErr_SetString(PyExc_RuntimeError, "Too many map load failures");
                 Py_DECREF(agent_offsets);
                 Py_DECREF(map_ids);
+                Py_XDECREF(loaded_slots);
                 return NULL;
             }
             continue;
@@ -3442,6 +3478,7 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
                     free(data_root);
                     Py_DECREF(agent_offsets);
                     Py_DECREF(map_ids);
+                    Py_XDECREF(loaded_slots);
                     char error_msg[256];
                     snprintf(error_msg, sizeof(error_msg), "No controllable agents found in any of the %d available maps", num_maps);
                     PyErr_SetString(PyExc_ValueError, error_msg);
@@ -3470,7 +3507,7 @@ static PyObject* _my_shared_impl(PyObject* kwargs, int return_assets) {
         free(env->expert_static_agent_indices);
         free(env);
     }
-    int had_explicit_maps = (explicit_map_ids != NULL);
+    int had_explicit_maps = has_explicit_map_ids;
     free(explicit_map_ids);
     free(split);
     free(data_root);
@@ -4006,9 +4043,9 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
         }
     }
 
-    PyObject *offsets_seq = PySequence_Fast(offsets_o, "agent_offsets must be a sequence");
+    PyObject *offsets_seq = bbx_sequence_fast(offsets_o, "agent_offsets must be a sequence");
     if (!offsets_seq) return NULL;
-    PyObject *map_ids_seq = PySequence_Fast(map_ids_o, "map_ids must be a sequence");
+    PyObject *map_ids_seq = bbx_sequence_fast(map_ids_o, "map_ids must be a sequence");
     if (!map_ids_seq) { Py_DECREF(offsets_seq); return NULL; }
 
     Py_ssize_t num_envs_ss = PySequence_Fast_GET_SIZE(map_ids_seq);
@@ -4079,7 +4116,7 @@ static PyObject* vec_init_from_assets(PyObject* self, PyObject* args, PyObject* 
     if (kwargs) {
         PyObject *ee_o = PyDict_GetItemString(kwargs, "ego_entity_indices");
         if (ee_o && ee_o != Py_None) {
-            ego_ent_seq = PySequence_Fast(ee_o, "ego_entity_indices must be a sequence");
+            ego_ent_seq = bbx_sequence_fast(ee_o, "ego_entity_indices must be a sequence");
             if (!ego_ent_seq) {
                 free(vec->envs); free(vec); free(tmpl.ini_file); free(split); free(data_root);
                 Py_DECREF(offsets_seq); Py_DECREF(map_ids_seq);
@@ -5647,6 +5684,7 @@ static void bbx_rollout_pdm_core(
     if (N >= 2 && effective_H > 0 && effective_H <= 128 &&
         other_mode == MOVEMENT_DYNAMICS &&
         e0->action_type == 1 &&
+        e0->num_actors <= MAX_AGENTS &&
         bg_idm_soa != NULL && bg_coll_soa != NULL &&
         bg_ego_ent_idx >= 0 &&
         (e0->active_agent_count > 1 || e0->termination_mode != 1) &&
@@ -6705,8 +6743,20 @@ static PyObject* vec_rollout_pdm(PyObject* self, PyObject* args) {
     int need_bg_buf = (N >= 2 && effective_H > 0 && effective_H <= 128 && other_mode == MOVEMENT_DYNAMICS);
     PackedIdmSoA* bg_idm_soa = need_bg_buf ? (PackedIdmSoA*)malloc((size_t)effective_H * sizeof(PackedIdmSoA)) : NULL;
     PackedCollSoA* bg_coll_soa = need_bg_buf ? (PackedCollSoA*)malloc((size_t)effective_H * sizeof(PackedCollSoA)) : NULL;
+    if (need_bg_buf && (!bg_idm_soa || !bg_coll_soa)) {
+        free(bg_idm_soa);
+        free(bg_coll_soa);
+        bg_idm_soa = NULL;
+        bg_coll_soa = NULL;
+    }
 
-    int rand_free = bbx_drive_is_rand_free((const Drive*)vec->envs[0]);
+    int rand_free = 1;
+    for (int i = 0; i < N; i++) {
+        if (!bbx_drive_is_rand_free((const Drive*)vec->envs[i])) {
+            rand_free = 0;
+            break;
+        }
+    }
     if (rand_free) {
         Py_BEGIN_ALLOW_THREADS
         bbx_rollout_pdm_core(
@@ -8018,9 +8068,9 @@ static PyObject* eval_maps_batch(PyObject* self, PyObject* args, PyObject* kwarg
         PyErr_SetString(PyExc_TypeError, "eval_maps_batch requires 24 positional arguments");
         return NULL;
     }
-    PyObject* mids_seq = PySequence_Fast(PyTuple_GetItem(args, 0), "map_ids must be a sequence");
+    PyObject* mids_seq = bbx_sequence_fast(PyTuple_GetItem(args, 0), "map_ids must be a sequence");
     if (!mids_seq) return NULL;
-    PyObject* egos_seq = PySequence_Fast(PyTuple_GetItem(args, 1), "ego_ent_reqs must be a sequence");
+    PyObject* egos_seq = bbx_sequence_fast(PyTuple_GetItem(args, 1), "ego_ent_reqs must be a sequence");
     if (!egos_seq) { Py_DECREF(mids_seq); return NULL; }
 
     Py_ssize_t n_maps_ss = PySequence_Fast_GET_SIZE(mids_seq);
@@ -8871,7 +8921,7 @@ static PyObject* vec_rollout_c_native(PyObject* self, PyObject* args) {
 
 static uint32_t g_crc32c_shift_long[4][256];   // shift by 8192 bytes (65536 zero bits)
 static uint32_t g_crc32c_shift_short[4][256];  // shift by 256 bytes (2048 zero bits)
-static volatile int g_crc32c_shift_ready = 0;
+static pthread_once_t g_crc32c_shift_once = PTHREAD_ONCE_INIT;
 
 static uint32_t bbx_gf2_mat_vec(const uint32_t mat[32], uint32_t vec) {
     uint32_t sum = 0u;
@@ -8909,11 +8959,13 @@ static void bbx_crc32c_build_shift_table(int log2_bits, uint32_t tbl[4][256]) {
     }
 }
 
-static void bbx_crc32c_init_shift_tables(void) {
-    if (g_crc32c_shift_ready) return;
+static void bbx_crc32c_init_shift_tables_once(void) {
     bbx_crc32c_build_shift_table(16, g_crc32c_shift_long);   // 2^16 bits = 8192 bytes
     bbx_crc32c_build_shift_table(11, g_crc32c_shift_short);  // 2^11 bits = 256 bytes
-    g_crc32c_shift_ready = 1;
+}
+
+static void bbx_crc32c_init_shift_tables(void) {
+    pthread_once(&g_crc32c_shift_once, bbx_crc32c_init_shift_tables_once);
 }
 
 static inline uint32_t bbx_crc32c_apply_shift(const uint32_t tbl[4][256], uint32_t crc) {
@@ -8925,7 +8977,7 @@ static inline uint32_t bbx_crc32c_apply_shift(const uint32_t tbl[4][256], uint32
 
 __attribute__((target("sse4.2")))
 static uint32_t bbx_crc32c_sse42(const uint8_t* data, size_t len) {
-    if (!g_crc32c_shift_ready) bbx_crc32c_init_shift_tables();
+    bbx_crc32c_init_shift_tables();
     uint64_t crc = 0xFFFFFFFFULL;
     const uint8_t* p = data;
 
@@ -9011,10 +9063,9 @@ static uint32_t bbx_crc32c_arm64(const uint8_t* data, size_t len) {
 #endif
 
 static uint32_t g_crc32c_sb8[8][256];
-static volatile int g_crc32c_sb8_ready = 0;
+static pthread_once_t g_crc32c_sb8_once = PTHREAD_ONCE_INIT;
 
-static void bbx_crc32c_init_tables(void) {
-    if (g_crc32c_sb8_ready) return;
+static void bbx_crc32c_init_tables_once(void) {
     for (uint32_t i = 0; i < 256; i++) {
         uint32_t c = i;
         for (int b = 0; b < 8; b++) {
@@ -9028,11 +9079,14 @@ static void bbx_crc32c_init_tables(void) {
             g_crc32c_sb8[t][i] = g_crc32c_sb8[0][c & 0xFFu] ^ (c >> 8);
         }
     }
-    g_crc32c_sb8_ready = 1;
+}
+
+static void bbx_crc32c_init_tables(void) {
+    pthread_once(&g_crc32c_sb8_once, bbx_crc32c_init_tables_once);
 }
 
 static uint32_t bbx_crc32c_sw(const uint8_t* data, size_t len) {
-    if (!g_crc32c_sb8_ready) bbx_crc32c_init_tables();
+    bbx_crc32c_init_tables();
     uint32_t crc = 0xFFFFFFFFu;
     const uint8_t* p = data;
     while (len >= 8) {
@@ -9058,14 +9112,19 @@ static uint32_t bbx_crc32c_sw(const uint8_t* data, size_t len) {
     return crc ^ 0xFFFFFFFFu;
 }
 
+#if BBX_HAVE_X86_SIMD
+static int g_bbx_has_sse42 = 0;
+static pthread_once_t g_bbx_sse42_once = PTHREAD_ONCE_INIT;
+static void bbx_detect_sse42_once(void) {
+    g_bbx_has_sse42 = __builtin_cpu_supports("sse4.2") ? 1 : 0;
+    if (g_bbx_has_sse42) bbx_crc32c_init_shift_tables();
+}
+#endif
+
 static uint32_t bbx_crc32c_compute(const uint8_t* data, size_t len) {
 #if BBX_HAVE_X86_SIMD
-    static int has_sse42 = -1;
-    if (has_sse42 < 0) {
-        has_sse42 = __builtin_cpu_supports("sse4.2") ? 1 : 0;
-        if (has_sse42) bbx_crc32c_init_shift_tables();
-    }
-    if (has_sse42) {
+    pthread_once(&g_bbx_sse42_once, bbx_detect_sse42_once);
+    if (g_bbx_has_sse42) {
         return bbx_crc32c_sse42(data, len);
     }
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
@@ -9276,8 +9335,6 @@ static int bbx_pb_parse_packed_i64(const uint8_t* p, const uint8_t* end, BbxSmal
 static int bbx_pb_parse_lane_center(
         const uint8_t* p, const uint8_t* end,
         BbxSmallI64Vec* entry_v, BbxSmallI64Vec* exit_v, int* bad_wt) {
-    bbx_si64_clear(entry_v);
-    bbx_si64_clear(exit_v);
     while (p < end) {
         uint64_t tag = 0;
         if (bbx_pb_read_varint(&p, end, &tag) != 0) return -1;
@@ -9359,6 +9416,8 @@ static int bbx_parse_scenario_connectivity_c(
             int has_id = 0;
             int has_lane = 0;
             int64_t fid = 0;
+            bbx_si64_clear(&entry_v);
+            bbx_si64_clear(&exit_v);
             while (mp < mend) {
                 uint64_t mtag = 0;
                 if (bbx_pb_read_varint(&mp, mend, &mtag) != 0) { rc = -1; break; }
@@ -10181,7 +10240,7 @@ static PyObject* vec_set_obs_ego_only_per_env(PyObject* self, PyObject* args) {
     VecEnv* vec = unpack_vecenv(args);
     if (!vec) return NULL;
 
-    PyObject* seq = PySequence_Fast(PyTuple_GetItem(args, 1), "ego_action_indices must be a sequence");
+    PyObject* seq = bbx_sequence_fast(PyTuple_GetItem(args, 1), "ego_action_indices must be a sequence");
     if (!seq) return NULL;
     if ((int)PySequence_Fast_GET_SIZE(seq) != vec->num_envs) {
         Py_DECREF(seq);
@@ -10281,7 +10340,7 @@ static PyObject* vec_configure_idm_traffic_batch(PyObject* self, PyObject* args)
     VecEnv* vec = unpack_vecenv(args);
     if (!vec) return NULL;
 
-    PyObject* seq = PySequence_Fast(PyTuple_GetItem(args, 1), "ego_action_indices must be a sequence");
+    PyObject* seq = bbx_sequence_fast(PyTuple_GetItem(args, 1), "ego_action_indices must be a sequence");
     if (!seq) return NULL;
     int n = vec->num_envs;
     if ((int)PySequence_Fast_GET_SIZE(seq) != n) {
@@ -10347,7 +10406,7 @@ static PyObject* vec_configure_expert_traffic_batch(PyObject* self, PyObject* ar
     if (!vec) return NULL;
     int n = vec->num_envs;
 
-    PyObject* seq = PySequence_Fast(PyTuple_GetItem(args, 1), "ego_action_indices must be a sequence");
+    PyObject* seq = bbx_sequence_fast(PyTuple_GetItem(args, 1), "ego_action_indices must be a sequence");
     if (!seq) return NULL;
     if ((int)PySequence_Fast_GET_SIZE(seq) != n) {
         Py_DECREF(seq);

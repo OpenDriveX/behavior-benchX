@@ -250,6 +250,7 @@ class Batch(HeteroData):
                             and v.device.type == "cpu"
                             and v.dtype == v0.dtype
                             and v.ndim == v0.ndim
+                            and (v0.ndim == 0 or v.shape[1:] == v0.shape[1:])
                             and not v.requires_grad
                             for v in vals
                         )
@@ -363,11 +364,24 @@ class Batch(HeteroData):
         self._slabs = new_slabs
         self._slab_clone_plan = None
 
+    def _move_slice_dict(self, target_dev: torch.device, non_blocking: bool) -> None:
+        moved_cache: dict[int, torch.Tensor] = {}
+        for sd in self._slice_dict.values():
+            for k, t in list(sd.items()):
+                if torch.is_tensor(t) and t.device != target_dev:
+                    tid = id(t)
+                    mt = moved_cache.get(tid)
+                    if mt is None:
+                        mt = t.to(device=target_dev, non_blocking=non_blocking)
+                        moved_cache[tid] = mt
+                    sd[k] = mt
+
     def to(self, device: torch.device | str, non_blocking: bool = False) -> Batch:
-        if self._slabs is None:
-            super().to(device=device, non_blocking=non_blocking)
-            return self
         target_dev = _normalize_target_device(device)
+        if self._slabs is None:
+            super().to(device=target_dev, non_blocking=non_blocking)
+            self._move_slice_dict(target_dev, non_blocking)
+            return self
         _, h2d_op = _get_graph_cpp_ops()
         ptr_map: dict[int, torch.Tensor] = {}
         new_slabs: list[torch.Tensor] = []
@@ -402,12 +416,14 @@ class Batch(HeteroData):
                         mutated = True
             if mutated:
                 self._slab_clone_plan = None
+            self._move_slice_dict(target_dev, non_blocking)
             return self
         self._rebind_slabs(
             tuple(new_slabs),
             ptr_map,
             lambda v: v.to(device=target_dev, non_blocking=non_blocking),
         )
+        self._move_slice_dict(target_dev, non_blocking)
         return self
 
     def pin_memory(self) -> Batch:
@@ -749,13 +765,13 @@ def dense_to_sparse(adj: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         edge_attr = adj[edge_index[0], edge_index[1]]
         return edge_index, edge_attr
     if adj.ndim == 3:
-        n_nodes = adj.shape[1]
+        n_rows = adj.shape[1]
+        n_cols = adj.shape[2]
         idx = adj.nonzero(as_tuple=False)
         if idx.numel() == 0:
             return adj.new_empty((2, 0), dtype=torch.long), adj.new_empty((0,))
         b_idx, r_idx, c_idx = idx[:, 0], idx[:, 1], idx[:, 2]
-        offset = b_idx * n_nodes
-        edge_index = torch.stack((offset + r_idx, offset + c_idx), dim=0)
+        edge_index = torch.stack((b_idx * n_rows + r_idx, b_idx * n_cols + c_idx), dim=0)
         edge_attr = adj[b_idx, r_idx, c_idx]
         return edge_index, edge_attr
     raise ValueError(f"dense_to_sparse expects 2D or 3D tensor, got {adj.ndim}D")
@@ -810,10 +826,10 @@ def coalesce(
     if num_edges == 0:
         return (edge_index, edge_attr) if edge_attr is not None else (edge_index, None)
 
-    if num_nodes is None:
-        num_nodes = int(edge_index.max().item()) + 1
+    max_col = int(edge_index[1].max().item()) + 1
+    col_stride = max(int(num_nodes) if num_nodes is not None else 0, max_col, 1)
 
-    keys = edge_index[0] * num_nodes + edge_index[1]
+    keys = edge_index[0] * col_stride + edge_index[1]
     order = torch.argsort(keys, stable=True)
     keys_sorted = keys.index_select(0, order)
     ei_sorted = edge_index.index_select(1, order)

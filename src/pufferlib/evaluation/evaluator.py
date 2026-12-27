@@ -1710,6 +1710,9 @@ class Evaluator:
                         sa_res = smart_adapter.step(step_idx, active_mask)
                         if sa_res is None:
                             smart_adapter = None
+                            if step_idx > 0 and other_is_c_native and not other_needs_obs:
+                                binding.vec_set_skip_observations(batch_env.c_envs, 0)
+                                binding.vec_compute_observations(batch_env.c_envs)
                         else:
                             if step_idx == 0 and other_is_c_native and not other_needs_obs:
                                 binding.vec_set_skip_observations(batch_env.c_envs, 1)

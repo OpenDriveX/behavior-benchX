@@ -261,7 +261,8 @@ class PufferDrivePlanner(AbstractPlanner):
         dx = ego_state.center.x - self._goal_x
         dy = ego_state.center.y - self._goal_y
         dist_to_goal = math.sqrt(dx * dx + dy * dy)
-        speed = abs(ego_state.dynamic_car_state.center_velocity_2d.x)
+        vx_body = ego_state.dynamic_car_state.center_velocity_2d.x
+        speed = abs(vx_body)
 
         if dist_to_goal < 2.0:
             self._goal_reached = True
@@ -274,14 +275,15 @@ class PufferDrivePlanner(AbstractPlanner):
                     num_steps=self._trajectory_steps,
                     dt=self._trajectory_dt,
                 )
-            # Brake to stop immediately (1 step)
-            brake_accel = -speed / self._trajectory_dt
+            # Brake toward zero using signed body velocity (handles forward and reverse)
+            brake_accel = -vx_body / self._trajectory_dt
             return build_trajectory(
                 ego_state,
                 brake_accel,
                 self._last_steering,
                 num_steps=self._trajectory_steps,
                 dt=self._trajectory_dt,
+                brake_to_stop=True,
             )
 
         # Build agents array from tracked objects [N, 7]: x, y, heading, vx, vy, width, length

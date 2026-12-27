@@ -482,9 +482,10 @@ class SMARTConfig:
 class HistoryBuffer:
     """Accumulates agent states over time for SMART inference."""
 
-    def __init__(self, max_agents: int, max_steps: int):
+    def __init__(self, max_agents: int, max_steps: int, dt: float = 0.1):
         self.max_agents = max_agents
         self.max_steps = max_steps
+        self.dt = float(dt)
         self.position = np.zeros((max_agents, max_steps, 2), dtype=np.float32)
         self.heading = np.zeros((max_agents, max_steps), dtype=np.float32)
         self.velocity = np.zeros((max_agents, max_steps, 2), dtype=np.float32)
@@ -507,10 +508,21 @@ class HistoryBuffer:
         self.num_steps = 0
 
     def append(self, x, y, heading, width, length, num_agents, agent_type=None):
-        """Append current agent states to history."""
+        """Append current agent states to history (sliding window when full)."""
         t = self.num_steps
         if t >= self.max_steps:
-            return
+            if self.max_steps <= 0:
+                return
+            if self.max_steps > 1:
+                self.position[:, :-1] = self.position[:, 1:]
+                self.heading[:, :-1] = self.heading[:, 1:]
+                self.velocity[:, :-1] = self.velocity[:, 1:]
+                self.valid[:, :-1] = self.valid[:, 1:]
+            t = self.max_steps - 1
+            self.position[:, t] = 0.0
+            self.heading[:, t] = 0.0
+            self.velocity[:, t] = 0.0
+            self.valid[:, t] = False
         n = min(num_agents, self.max_agents)
         self.num_agents = max(self.num_agents, n)
 
@@ -530,7 +542,7 @@ class HistoryBuffer:
 
         # Compute velocity from position differences (only for valid agents)
         if t > 0:
-            dt = 0.1
+            dt = self.dt if self.dt > 0.0 else 0.1
             valid_now = self.valid[:n, t] & self.valid[:n, t - 1]
             dx = self.position[:n, t, 0] - self.position[:n, t - 1, 0]
             dy = self.position[:n, t, 1] - self.position[:n, t - 1, 1]
@@ -2514,7 +2526,7 @@ class _WavefrontSMARTAdapter:
                 "pt_token": md["pt_token"],
                 "polygon_idx": md["token2pl_edge_index"][1],
             }
-        elif slots[-1] - slots[0] + 1 == K_c:
+        elif all(slots[i] + 1 == slots[i + 1] for i in range(K_c - 1)):
             s0, s1 = slots[0], slots[-1] + 1
             p0 = int(pt_ptr_all[s0].item())
             p1 = int(pt_ptr_all[s1].item())
@@ -2730,7 +2742,7 @@ class _WavefrontSMARTAdapter:
                 actual_chunk = len(c_slots)
                 nw = _get_smart_cl_workers(actual_chunk, max_workers=32, items_per_worker=1)
 
-                if c_slots[-1] - c_slots[0] + 1 == actual_chunk:
+                if all(c_slots[i] + 1 == c_slots[i + 1] for i in range(actual_chunk - 1)):
                     s0, s1 = c_slots[0], c_slots[-1] + 1
                     ag_starts_t = self._offsets_t[s0:s1]
                     ag_ends_t = self._offsets_t[s0 + 1:s1 + 1]

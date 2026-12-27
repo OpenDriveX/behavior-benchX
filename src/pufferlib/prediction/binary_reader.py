@@ -43,10 +43,18 @@ def _read_binary_scenario_python(filepath: str) -> dict[str, Any]:
         buf = f.read()
 
     mv = memoryview(buf)
+    total_len = len(mv)
     pos = 0
 
+    def _require(nbytes: int, ctx: str) -> None:
+        if nbytes < 0 or pos + nbytes > total_len:
+            raise ValueError(f"Truncated or corrupt binary scenario while reading {ctx} in {filepath}")
+
+    _require(8, "header")
     sdc_track_index, num_tracks = _UNPACK_2I(mv, pos)
     pos += 8
+    if num_tracks < 0 or num_tracks > (total_len - pos) // 4:
+        raise ValueError(f"Invalid num_tracks={num_tracks} in {filepath}")
 
     if num_tracks > 0:
         tracks_to_predict = list(struct.unpack_from(f"<{num_tracks}i", mv, pos))
@@ -54,13 +62,19 @@ def _read_binary_scenario_python(filepath: str) -> dict[str, Any]:
     else:
         tracks_to_predict = []
 
+    _require(8, "counts")
     num_objects, num_roads = _UNPACK_2I(mv, pos)
     pos += 8
+    if num_objects < 0 or num_roads < 0 or num_objects > (total_len - pos) // 48 or num_roads > (total_len - pos) // 48:
+        raise ValueError(f"Invalid counts num_objects={num_objects}, num_roads={num_roads} in {filepath}")
 
     objects: list[dict[str, Any]] = []
     for _ in range(num_objects):
+        _require(16, "object header")
         scenario_id, obj_type, obj_id, array_size = _UNPACK_4I(mv, pos)
         pos += 16
+        if array_size < 0 or array_size > (total_len - pos) // 32:
+            raise ValueError(f"Invalid object array_size={array_size} in {filepath}")
 
         nbytes = 4 * array_size
         # 7 float32 arrays (x, y, z, vx, vy, vz, heading) + 1 int32 array (valid)
@@ -69,8 +83,11 @@ def _read_binary_scenario_python(filepath: str) -> dict[str, Any]:
         traj_valid = np.frombuffer(mv, dtype=np.int32, count=array_size, offset=pos).copy()
         pos += nbytes
 
+        _require(32, "object trailer")
         width, length, height, goal_x, goal_y, goal_z, mark_as_expert, num_exit_lanes = _UNPACK_6F2I(mv, pos)
         pos += 32
+        if num_exit_lanes < 0 or num_exit_lanes > (total_len - pos) // 4:
+            raise ValueError(f"Invalid object num_exit_lanes={num_exit_lanes} in {filepath}")
         if num_exit_lanes > 0:
             pos += 4 * num_exit_lanes
 
@@ -97,8 +114,11 @@ def _read_binary_scenario_python(filepath: str) -> dict[str, Any]:
 
     roads: list[dict[str, Any]] = []
     for _ in range(num_roads):
+        _require(16, "road header")
         scenario_id, road_type, road_id, array_size = _UNPACK_4I(mv, pos)
         pos += 16
+        if array_size < 0 or array_size > (total_len - pos) // 12:
+            raise ValueError(f"Invalid road array_size={array_size} in {filepath}")
 
         nbytes = 4 * array_size
         if array_size > 0:
@@ -111,8 +131,11 @@ def _read_binary_scenario_python(filepath: str) -> dict[str, Any]:
             pz = np.empty(0, dtype=np.float32)
 
         # Skip width, length, height, goal_x, goal_y, goal_z, mark_as_expert (28 bytes), read num_exit_lanes
+        _require(32, "road trailer")
         num_exit_lanes = _UNPACK_I(mv, pos + 28)[0]
         pos += 32
+        if num_exit_lanes < 0 or num_exit_lanes > (total_len - pos) // 4:
+            raise ValueError(f"Invalid road num_exit_lanes={num_exit_lanes} in {filepath}")
         if num_exit_lanes > 0:
             exit_lanes = list(struct.unpack_from(f"<{num_exit_lanes}i", mv, pos))
             pos += 4 * num_exit_lanes

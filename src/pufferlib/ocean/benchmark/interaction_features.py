@@ -234,9 +234,16 @@ def compute_distance_to_nearest_object(
     del ub_pair
 
     lb_pair = d_c - r_max[eval_indices].unsqueeze(1) - r_max.unsqueeze(0)
+    ulp_pad = (
+        8.0
+        * torch.finfo(center_x.dtype).eps
+        * torch.maximum(eval_x.abs(), eval_y.abs()).unsqueeze(1)
+    )
     nonfinite_h = (~torch.isfinite(heading).unsqueeze(0)) | (~torch.isfinite(heading[eval_indices]).unsqueeze(1))
-    cand_mask = pair_valid & ((lb_pair <= ub + 1e-4) | torch.isnan(lb_pair) | torch.isnan(ub) | nonfinite_h)
-    del d_c, lb_pair, ub, pair_valid, nonfinite_h
+    cand_mask = pair_valid & (
+        (lb_pair <= ub + 1e-4 + ulp_pad) | torch.isnan(lb_pair) | torch.isnan(ub) | nonfinite_h
+    )
+    del d_c, lb_pair, ub, ulp_pad, pair_valid, nonfinite_h
 
     e_idx, j_idx, r_idx, t_idx = torch.nonzero(cand_mask, as_tuple=True)
     del cand_mask
@@ -246,14 +253,15 @@ def compute_distance_to_nearest_object(
     if num_cands == 0:
         return min_dist_flat.view(num_eval, num_rollouts, num_steps)
 
-    # Compute 4-corner boxes once for all (N, R, T) objects
+    # Compute centered 4-corner local boxes once for all (N, R, T) objects to preserve precision at UTM coords
+    zeros_xy = torch.zeros_like(center_x)
     boxes_flat = torch.stack(
-        (center_x, center_y, shrunk_len, shrunk_wid, heading), dim=-1
+        (zeros_xy, zeros_xy, shrunk_len, shrunk_wid, heading), dim=-1
     ).reshape(num_agents * num_rollouts * num_steps, 5)
-    box_corners = geometry_utils.get_2d_box_corners(boxes_flat).reshape(
+    local_box_corners = geometry_utils.get_2d_box_corners(boxes_flat).reshape(
         num_agents, num_rollouts, num_steps, 4, 2
     )
-    del boxes_flat
+    del boxes_flat, zeros_xy
 
     # Chunk surviving candidates if huge so peak VRAM stays tiny
     chunk_size = 524288
@@ -267,10 +275,14 @@ def compute_distance_to_nearest_object(
         ro = r_idx[c0:c1_end]
         to = t_idx[c0:c1_end]
 
-        corners_1 = box_corners[eo, ro, to]
-        corners_2 = -box_corners[jo, ro, to]
-        minkowski = geometry_utils.minkowski_sum_of_box_and_box_points(corners_1, corners_2)
-        del corners_1, corners_2
+        corners_1 = local_box_corners[eo, ro, to]
+        corners_2 = -local_box_corners[jo, ro, to]
+        delta_center = torch.stack(
+            (center_x[eo, ro, to] - center_x[jo, ro, to], center_y[eo, ro, to] - center_y[jo, ro, to]),
+            dim=-1,
+        ).unsqueeze(-2)
+        minkowski = geometry_utils.minkowski_sum_of_box_and_box_points(corners_1, corners_2) + delta_center
+        del corners_1, corners_2, delta_center
 
         query_pts = center_x.new_zeros((c1_end - c0, 2))
         sd_cand = geometry_utils.signed_distance_from_point_to_convex_polygon(
@@ -351,6 +363,9 @@ def compute_time_to_collision(
                 eval_indices,
                 float(seconds_per_step),
             )
+
+    if num_eval == 0 or num_rollouts == 0 or num_steps <= 2 or num_agents == 0:
+        return center_x.new_full((num_eval, num_rollouts, num_steps), MAXIMUM_TIME_TO_COLLISION)
 
     # Compute linear speed directly on GPU via exact central difference (zero CPU roundtrip)
     dx_cd = (center_x[..., 2:] - center_x[..., :-2]) * 0.5

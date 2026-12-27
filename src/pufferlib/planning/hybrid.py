@@ -204,7 +204,9 @@ class HybridPPOPDMPlanner(BasePlanner):
             # proposal collides, leaves the road, or fails to reduce the goal
             # distance by at least goal_reduction_epsilon (default 1.0 m).
             use_pdm = self.pdm.last_num_viable_proposals > 0
-        elif self._lookahead_steps > 0 and self._lookahead_exceeds_threshold(obs, current_step):
+        elif self._lookahead_steps > 0 and self._lookahead_exceeds_threshold(
+            obs, current_step, first_ppo_action=ppo_action
+        ):
             # Current uncertainty below threshold, but future uncertainty exceeds it
             use_pdm = True
             lookahead_triggered = True
@@ -254,7 +256,12 @@ class HybridPPOPDMPlanner(BasePlanner):
                 )
             return ppo_action
 
-    def _lookahead_exceeds_threshold(self, obs: np.ndarray, current_step: int) -> bool:
+    def _lookahead_exceeds_threshold(
+        self,
+        obs: np.ndarray,
+        current_step: int,
+        first_ppo_action: Optional[np.ndarray] = None,
+    ) -> bool:
         """Propagate PPO forward N steps in a cloned env to detect future uncertainty spikes.
 
         Returns True if epistemic uncertainty exceeds the threshold at any lookahead step.
@@ -265,7 +272,7 @@ class HybridPPOPDMPlanner(BasePlanner):
 
         num_agents = self.env.num_agents
 
-        # Save all LSTM states
+        # Save all LSTM states (already advanced for current_step by plan())
         self.ppo.save_lstm_state()
         self.ensemble.save_all_lstm_states()
         if self._other_planner is not None and hasattr(self._other_planner, 'save_lstm_state'):
@@ -278,12 +285,14 @@ class HybridPPOPDMPlanner(BasePlanner):
 
         exceeded = False
         lookahead_obs = obs.copy()
+        ppo_action = (
+            first_ppo_action
+            if first_ppo_action is not None
+            else self.ppo.plan(current_step=current_step, obs=lookahead_obs)
+        )
 
         for step_i in range(N):
-            # PPO forward on current lookahead obs
-            ppo_action = self.ppo.plan(current_step=current_step + step_i, obs=lookahead_obs)
-
-            # Build action array for all agents
+            # Build action array for all agents using already-computed action for current lookahead state
             all_actions = np.zeros((num_agents, 2), dtype=np.float32)
             all_actions[self.agent_idx, :] = ppo_action
 
@@ -309,10 +318,9 @@ class HybridPPOPDMPlanner(BasePlanner):
             if terms[self.agent_idx] or truncs[self.agent_idx]:
                 break
 
-            # Get new ego observation
+            # Get new ego observation and evaluate BOTH PPO and ensemble on the SAME next state
             lookahead_obs = new_obs[self.agent_idx]
-
-            # Ensemble forward on new obs to compute uncertainty
+            ppo_action = self.ppo.plan(current_step=current_step + step_i + 1, obs=lookahead_obs)
             ensemble_logits, _ = self.ensemble.forward_all_with_values(lookahead_obs)
             all_logits = [self.ppo.last_logits] + ensemble_logits
             epistemic = compute_epistemic(all_logits)
@@ -345,6 +353,16 @@ class HybridPPOPDMPlanner(BasePlanner):
         if self.ppo_rollout is not None:
             self.ppo_rollout.reset()
         self._using_pdm = False
+        self._pdm_remaining = 0
+        self._pdm_step_count = 0
+        self._total_step_count = 0
+        self._step_planners = []
+        self._step_epistemics = []
+        self._step_aleatorics = []
+        self._step_value_vars = []
+        self._step_lookahead_triggered = []
+        self._step_num_viable = []
+        self._step_best_score = []
 
     def close(self):
         """Release all cloned batch envs owned by this planner.

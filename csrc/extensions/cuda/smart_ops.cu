@@ -23,9 +23,11 @@
 #include <cublas_v2.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace pufferlib {
@@ -39,8 +41,34 @@ __device__ __forceinline__ float wrap_angle_f32(float angle) {
     float w = fmodf(angle + kPi, kTwoPi);
     if (w < 0.0f) {
         w += kTwoPi;
+        if (w == kTwoPi) w = 0.0f;
     }
-    return w - kPi;
+    float res = w - kPi;
+    if (res >= kPi) res = -kPi;
+    return res;
+}
+
+__device__ __forceinline__ float bbx_relu_f32(float v) {
+    return (!(v <= 0.0f)) ? v : 0.0f;
+}
+
+__device__ __forceinline__ float bbx_max_nan_prop_f32(float a, float b) {
+    if (isnan(a)) return a;
+    if (isnan(b)) return b;
+    return (a >= b) ? a : b;
+}
+
+__device__ __forceinline__ bool bbx_argmax_better_f32(
+    float cand_v, int64_t cand_i, float cur_v, int64_t cur_i
+) {
+    const bool cn = isnan(cand_v);
+    const bool bn = isnan(cur_v);
+    if (cn || bn) {
+        if (cn && !bn) return true;
+        if (!cn && bn) return false;
+        return cand_i < cur_i;
+    }
+    return (cand_v > cur_v) || (cand_v == cur_v && cand_i < cur_i);
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
@@ -296,7 +324,7 @@ __global__ void gemm_nt_k64_bias_kernel(
     float vals[4] = {acc0 + bv, acc1 + bv, acc2 + bv, acc3 + bv};
     if constexpr (DO_RELU) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i) vals[i] = fmaxf(vals[i], 0.0f);
+        for (int i = 0; i < 4; ++i) vals[i] = bbx_relu_f32(vals[i]);
     }
     const bool do_kv = WRITE_KV && (n >= kv_col_lo) && (n < kv_col_hi);
     const int64_t kv_col_off = kv_q_off + (n - kv_col_lo);
@@ -578,10 +606,10 @@ __global__ __launch_bounds__(256, 3) void fused_fourier_all_f64_h64_kernel(
                 sq += __shfl_xor_sync(mask16, sq, 2);
                 sq += __shfl_xor_sync(mask16, sq, 1);
                 const float inv = rsqrtf(sq * (1.0f / 64.0f) + ln_eps);
-                sb.p2.sH[c_base + 0][r_swz] = fmaxf(fmaf(d0 * inv, lwv.x, lbv.x), 0.0f);
-                sb.p2.sH[c_base + 1][r_swz] = fmaxf(fmaf(d1 * inv, lwv.y, lbv.y), 0.0f);
-                sb.p2.sH[c_base + 2][r_swz] = fmaxf(fmaf(d2 * inv, lwv.z, lbv.z), 0.0f);
-                sb.p2.sH[c_base + 3][r_swz] = fmaxf(fmaf(d3 * inv, lwv.w, lbv.w), 0.0f);
+                sb.p2.sH[c_base + 0][r_swz] = bbx_relu_f32(fmaf(d0 * inv, lwv.x, lbv.x));
+                sb.p2.sH[c_base + 1][r_swz] = bbx_relu_f32(fmaf(d1 * inv, lwv.y, lbv.y));
+                sb.p2.sH[c_base + 2][r_swz] = bbx_relu_f32(fmaf(d2 * inv, lwv.z, lbv.z));
+                sb.p2.sH[c_base + 3][r_swz] = bbx_relu_f32(fmaf(d3 * inv, lwv.w, lbv.w));
             } else {
                 sb.p2.sH[c_base + 0][r_swz] = 0.0f;
                 sb.p2.sH[c_base + 1][r_swz] = 0.0f;
@@ -650,10 +678,10 @@ __global__ __launch_bounds__(256, 3) void fused_fourier_all_f64_h64_kernel(
             sq += __shfl_xor_sync(mask16, sq, 2);
             sq += __shfl_xor_sync(mask16, sq, 1);
             const float inv = rsqrtf(sq * (1.0f / 64.0f) + out_ln_eps);
-            sb.p2.sH[c_base + 0][r_swz] = fmaxf(fmaf(d0 * inv, lwv.x, lbv.x), 0.0f);
-            sb.p2.sH[c_base + 1][r_swz] = fmaxf(fmaf(d1 * inv, lwv.y, lbv.y), 0.0f);
-            sb.p2.sH[c_base + 2][r_swz] = fmaxf(fmaf(d2 * inv, lwv.z, lbv.z), 0.0f);
-            sb.p2.sH[c_base + 3][r_swz] = fmaxf(fmaf(d3 * inv, lwv.w, lbv.w), 0.0f);
+            sb.p2.sH[c_base + 0][r_swz] = bbx_relu_f32(fmaf(d0 * inv, lwv.x, lbv.x));
+            sb.p2.sH[c_base + 1][r_swz] = bbx_relu_f32(fmaf(d1 * inv, lwv.y, lbv.y));
+            sb.p2.sH[c_base + 2][r_swz] = bbx_relu_f32(fmaf(d2 * inv, lwv.z, lbv.z));
+            sb.p2.sH[c_base + 3][r_swz] = bbx_relu_f32(fmaf(d3 * inv, lwv.w, lbv.w));
         } else {
             sb.p2.sH[c_base + 0][r_swz] = 0.0f;
             sb.p2.sH[c_base + 1][r_swz] = 0.0f;
@@ -783,14 +811,14 @@ __global__ void fused_linear64_64_bias_ln_relu_kernel(
             const float d_hi = v_hi - mean;
             const float inv = rsqrtf(warp_reduce_sum(d_lo * d_lo + d_hi * d_hi) * (1.0f / 64.0f) + eps);
             float* __restrict__ yrow = Y + m * 64;
-            yrow[tx] = fmaxf(fmaf(d_lo * inv, lw_lo, lb_lo), 0.0f);
-            yrow[tx + 32] = fmaxf(fmaf(d_hi * inv, lw_hi, lb_hi), 0.0f);
+            yrow[tx] = bbx_relu_f32(fmaf(d_lo * inv, lw_lo, lb_lo));
+            yrow[tx + 32] = bbx_relu_f32(fmaf(d_hi * inv, lw_hi, lb_hi));
         }
     }
 }
 
 // Fused add_bias + greedy argmax over V columns (1 block of 256 threads per row)
-// Exact lowest-index tie-breaking matching torch.argmax.
+// Exact NaN-propagating lowest-index tie-breaking matching torch.argmax.
 __global__ void add_bias_argmax_kernel(
     const float* __restrict__ logits,  // (N, V)
     const float* __restrict__ bias,    // (V,)
@@ -806,20 +834,16 @@ __global__ void add_bias_argmax_kernel(
     const int warp = tid >> 5;
     const float* __restrict__ lrow = logits + row * V;
 
-    float best_v = -FLT_MAX;
-    int64_t best_i = 0;
+    float best_v = -INFINITY;
+    int64_t best_i = V;
     bool has_val = false;
     for (int64_t c = tid; c < V; c += 256) {
         const float v = lrow[c] + bias[c];
-        if (!has_val || v > best_v || (v == best_v && c < best_i)) {
+        if (!has_val || bbx_argmax_better_f32(v, c, best_v, best_i)) {
             best_v = v;
             best_i = c;
             has_val = true;
         }
-    }
-    if (!has_val) {
-        best_v = -INFINITY;
-        best_i = V;
     }
 
     // Warp reduce
@@ -827,7 +851,7 @@ __global__ void add_bias_argmax_kernel(
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
         const int64_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
+        if (oi < V && (best_i >= V || bbx_argmax_better_f32(ov, oi, best_v, best_i))) {
             best_v = ov;
             best_i = oi;
         }
@@ -848,7 +872,7 @@ __global__ void add_bias_argmax_kernel(
         for (int off = 4; off > 0; off >>= 1) {
             const float ov = __shfl_down_sync(0xffffffffu, bv, off);
             const int64_t oi = __shfl_down_sync(0xffffffffu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) {
+            if (oi < V && (bi >= V || bbx_argmax_better_f32(ov, oi, bv, bi))) {
                 bv = ov;
                 bi = oi;
             }
@@ -955,10 +979,10 @@ __global__ void fused_gather_linear128_128_ln_relu_kernel(
                 warp_reduce_sum(fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)))) * (1.0f / 128.0f) + eps
             );
             float* __restrict__ orow = out + m * 128;
-            orow[tx] = fmaxf(fmaf(d0 * inv, lw0, lb0), 0.0f);
-            orow[tx + 32] = fmaxf(fmaf(d1 * inv, lw1, lb1), 0.0f);
-            orow[tx + 64] = fmaxf(fmaf(d2 * inv, lw2, lb2), 0.0f);
-            orow[tx + 96] = fmaxf(fmaf(d3 * inv, lw3, lb3), 0.0f);
+            orow[tx] = bbx_relu_f32(fmaf(d0 * inv, lw0, lb0));
+            orow[tx + 32] = bbx_relu_f32(fmaf(d1 * inv, lw1, lb1));
+            orow[tx + 64] = bbx_relu_f32(fmaf(d2 * inv, lw2, lb2));
+            orow[tx + 96] = bbx_relu_f32(fmaf(d3 * inv, lw3, lb3));
         }
     }
 }
@@ -1040,8 +1064,8 @@ __global__ void fused_linear128_64_bias_ln_relu_kernel(
             const float d_hi = v_hi - mean;
             const float inv = rsqrtf(warp_reduce_sum(d_lo * d_lo + d_hi * d_hi) * (1.0f / 64.0f) + eps);
             float* __restrict__ yrow = Y + m * 64;
-            yrow[tx] = fmaxf(fmaf(d_lo * inv, lw_lo, lb_lo), 0.0f);
-            yrow[tx + 32] = fmaxf(fmaf(d_hi * inv, lw_hi, lb_hi), 0.0f);
+            yrow[tx] = bbx_relu_f32(fmaf(d_lo * inv, lw_lo, lb_lo));
+            yrow[tx + 32] = bbx_relu_f32(fmaf(d_hi * inv, lw_hi, lb_hi));
         }
     }
 }
@@ -1525,10 +1549,10 @@ __global__ void add_bias_2d_f4_kernel(
         float4 b = b4[c];
         v.x += b.x; v.y += b.y; v.z += b.z; v.w += b.w;
         if (do_relu) {
-            v.x = fmaxf(v.x, 0.0f);
-            v.y = fmaxf(v.y, 0.0f);
-            v.z = fmaxf(v.z, 0.0f);
-            v.w = fmaxf(v.w, 0.0f);
+            v.x = bbx_relu_f32(v.x);
+            v.y = bbx_relu_f32(v.y);
+            v.z = bbx_relu_f32(v.z);
+            v.w = bbx_relu_f32(v.w);
         }
         d4[c] = v;
     }
@@ -1546,7 +1570,7 @@ __global__ void add_bias_2d_scalar_kernel(
     float* __restrict__ row_p = data + row * cols;
     for (int c = threadIdx.x; c < cols; c += blockDim.x) {
         float v = row_p[c] + bias[c];
-        row_p[c] = do_relu ? fmaxf(v, 0.0f) : v;
+        row_p[c] = do_relu ? bbx_relu_f32(v) : v;
     }
 }
 
@@ -1966,10 +1990,16 @@ torch::Tensor radius_2d_cuda(
     bool exclude_self,
     bool swap_out
 ) {
-    TORCH_CHECK(x.is_cuda() && y.is_cuda(), "radius_2d_cuda requires CUDA tensors");
+    TORCH_CHECK(x.is_cuda() && y.is_cuda() && ptr_x.is_cuda() && ptr_y.is_cuda(),
+                "radius_2d_cuda requires CUDA tensors");
+    const auto dev = x.device();
+    TORCH_CHECK(y.device() == dev && ptr_x.device() == dev && ptr_y.device() == dev,
+                "radius_2d_cuda requires all tensors on the same CUDA device");
     TORCH_CHECK(x.dtype() == torch::kFloat32 && y.dtype() == torch::kFloat32, "float32 required");
     TORCH_CHECK(x.dim() == 2 && x.size(1) == 2 && y.dim() == 2 && y.size(1) == 2, "2D (N, 2) required");
-    c10::cuda::CUDAGuard device_guard(x.device());
+    TORCH_CHECK(ptr_x.dim() == 1 && ptr_y.dim() == 1 && ptr_x.size(0) == ptr_y.size(0) && ptr_x.size(0) >= 1,
+                "ptr_x and ptr_y must be 1D with matching length >= 1");
+    c10::cuda::CUDAGuard device_guard(dev);
 
     auto x_c = x.contiguous();
     auto y_c = y.contiguous();
@@ -1980,7 +2010,7 @@ torch::Tensor radius_2d_cuda(
     int num_graphs = static_cast<int>(px_c.size(0) - 1);
     auto opts_i64 = x_c.options().dtype(torch::kInt64);
 
-    if (num_y == 0 || x_c.size(0) == 0 || num_graphs <= 0) {
+    if (num_y == 0 || x_c.size(0) == 0 || num_graphs <= 0 || !(r > 0.0)) {
         return torch::empty({2, 0}, opts_i64);
     }
 
@@ -2213,10 +2243,22 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> radius_2d_csr_rel_feat_c
     int64_t max_num_neighbors,
     bool exclude_self
 ) {
-    TORCH_CHECK(pos_src.is_cuda() && pos_dst.is_cuda(), "radius_2d_csr_rel_feat_cuda requires CUDA tensors");
+    TORCH_CHECK(pos_src.is_cuda() && head_src.is_cuda() && pos_dst.is_cuda() &&
+                head_dst.is_cuda() && head_vec_dst.is_cuda() && ptr_src.is_cuda() && ptr_dst.is_cuda(),
+                "radius_2d_csr_rel_feat_cuda requires CUDA tensors");
+    const auto dev = pos_dst.device();
+    TORCH_CHECK(pos_src.device() == dev && head_src.device() == dev && head_dst.device() == dev &&
+                head_vec_dst.device() == dev && ptr_src.device() == dev && ptr_dst.device() == dev,
+                "radius_2d_csr_rel_feat_cuda requires all tensors on the same CUDA device");
     TORCH_CHECK(pos_src.dim() == 2 && pos_src.size(1) >= 2, "pos_src must be (M, >=2)");
     TORCH_CHECK(pos_dst.dim() == 2 && pos_dst.size(1) >= 2, "pos_dst must be (N, >=2)");
-    c10::cuda::CUDAGuard device_guard(pos_dst.device());
+    TORCH_CHECK(head_src.dim() == 1 && head_src.size(0) == pos_src.size(0), "head_src shape mismatch");
+    TORCH_CHECK(head_dst.dim() == 1 && head_dst.size(0) == pos_dst.size(0), "head_dst shape mismatch");
+    TORCH_CHECK(head_vec_dst.dim() == 2 && head_vec_dst.size(0) == pos_dst.size(0) && head_vec_dst.size(1) == 2,
+                "head_vec_dst shape mismatch");
+    TORCH_CHECK(ptr_src.dim() == 1 && ptr_dst.dim() == 1 && ptr_src.size(0) == ptr_dst.size(0) && ptr_src.size(0) >= 1,
+                "ptr_src and ptr_dst must be 1D with matching length >= 1");
+    c10::cuda::CUDAGuard device_guard(dev);
 
     auto ps = ensure_f32_contig(pos_src);
     auto hs = ensure_f32_contig(head_src);
@@ -2234,7 +2276,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> radius_2d_csr_rel_feat_c
     auto opts_f32 = pd.options().dtype(torch::kFloat32);
 
     auto dst_ptr = torch::zeros({num_dst + 1}, opts_i32);
-    if (num_dst == 0 || ps.size(0) == 0 || num_graphs <= 0) {
+    if (num_dst == 0 || ps.size(0) == 0 || num_graphs <= 0 || !(r > 0.0)) {
         return std::make_tuple(dst_ptr, torch::empty({0}, opts_i32), torch::empty({0, 3}, opts_f32));
     }
 
@@ -2526,8 +2568,8 @@ std::vector<torch::Tensor> smart_step_edges_cuda(
     constexpr int R_WARPS = 4;
     dim3 rblock(32, R_WARPS);
     dim3 rgrid(static_cast<unsigned int>((N + R_WARPS - 1) / R_WARPS));
-    const float r_a2a_sq = static_cast<float>(a2a_radius) * static_cast<float>(a2a_radius);
-    const float r_pl2a_sq = static_cast<float>(pl2a_radius) * static_cast<float>(pl2a_radius);
+    const float r_a2a_sq = (a2a_radius > 0.0) ? (static_cast<float>(a2a_radius) * static_cast<float>(a2a_radius)) : 0.0f;
+    const float r_pl2a_sq = (pl2a_radius > 0.0) ? (static_cast<float>(pl2a_radius) * static_cast<float>(pl2a_radius)) : 0.0f;
 
     // 1. All 3 count + cumsum passes queued back-to-back with ZERO host syncs
     auto counts_t = torch::empty({N}, opts_i32);
@@ -2543,19 +2585,19 @@ std::vector<torch::Tensor> smart_step_edges_cuda(
         at::cumsum_out(tail_t, counts_t, 0);
     }
 
-    radius_2d_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
-        pq.data_ptr<float>(), pq.data_ptr<float>(),
-        ptra.data_ptr<int64_t>(), ptra.data_ptr<int64_t>(),
-        counts_a.data_ptr<int32_t>(), N, num_graphs, pos_dim_q, pos_dim_q,
-        r_a2a_sq, static_cast<int>(a2a_max_neighbors), true
-    );
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    {
+    if (r_a2a_sq > 0.0f) {
+        radius_2d_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
+            pq.data_ptr<float>(), pq.data_ptr<float>(),
+            ptra.data_ptr<int64_t>(), ptra.data_ptr<int64_t>(),
+            counts_a.data_ptr<int32_t>(), N, num_graphs, pos_dim_q, pos_dim_q,
+            r_a2a_sq, static_cast<int>(a2a_max_neighbors), true
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
         auto tail_a = dst_ptr_a.narrow(0, 1, N);
         at::cumsum_out(tail_a, counts_a, 0);
     }
 
-    if (M > 0) {
+    if (M > 0 && r_pl2a_sq > 0.0f) {
         radius_2d_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
             ppl.data_ptr<float>(), pq.data_ptr<float>(),
             ptrp.data_ptr<int64_t>(), ptra.data_ptr<int64_t>(),
@@ -3145,8 +3187,8 @@ std::vector<torch::Tensor> smart_t0_edges_cuda(
     constexpr int R_WARPS = 4;
     dim3 rblock(32, R_WARPS);
     dim3 rgrid(static_cast<unsigned int>((n_flat + R_WARPS - 1) / R_WARPS));
-    const float r_a2a_sq = static_cast<float>(a2a_radius) * static_cast<float>(a2a_radius);
-    const float r_pl2a_sq = static_cast<float>(pl2a_radius) * static_cast<float>(pl2a_radius);
+    const float r_a2a_sq = (a2a_radius > 0.0) ? (static_cast<float>(a2a_radius) * static_cast<float>(a2a_radius)) : 0.0f;
+    const float r_pl2a_sq = (pl2a_radius > 0.0) ? (static_cast<float>(pl2a_radius) * static_cast<float>(pl2a_radius)) : 0.0f;
 
     auto counts_t = torch::empty({n_flat}, opts_i32);
     auto counts_a = torch::empty({n_flat}, opts_i32);
@@ -3157,14 +3199,16 @@ std::vector<torch::Tensor> smart_t0_edges_cuda(
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-    t0_a2a_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
-        ph.data_ptr<float>(), mh.data_ptr<bool>(), ptra.data_ptr<int64_t>(),
-        counts_a.data_ptr<int32_t>(), N, static_cast<int>(H_tok), num_graphs, pos_dim_a,
-        r_a2a_sq, static_cast<int>(a2a_max_neighbors)
-    );
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (r_a2a_sq > 0.0f) {
+        t0_a2a_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
+            ph.data_ptr<float>(), mh.data_ptr<bool>(), ptra.data_ptr<int64_t>(),
+            counts_a.data_ptr<int32_t>(), N, static_cast<int>(H_tok), num_graphs, pos_dim_a,
+            r_a2a_sq, static_cast<int>(a2a_max_neighbors)
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
 
-    if (M > 0) {
+    if (M > 0 && r_pl2a_sq > 0.0f) {
         t0_pl2a_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
             ppl.data_ptr<float>(), ph.data_ptr<float>(), mh.data_ptr<bool>(),
             ptrp.data_ptr<int64_t>(), ptra.data_ptr<int64_t>(),
@@ -3177,8 +3221,8 @@ std::vector<torch::Tensor> smart_t0_edges_cuda(
     auto totals_dev = torch::empty({3}, opts_i32);
     prefix_sum_3_i32_kernel<<<3, 256, 0, stream>>>(
         counts_t.data_ptr<int32_t>(), dst_ptr_t.data_ptr<int32_t>(), true,
-        counts_a.data_ptr<int32_t>(), dst_ptr_a.data_ptr<int32_t>(), true,
-        counts_p.data_ptr<int32_t>(), dst_ptr_p.data_ptr<int32_t>(), M > 0,
+        counts_a.data_ptr<int32_t>(), dst_ptr_a.data_ptr<int32_t>(), r_a2a_sq > 0.0f,
+        counts_p.data_ptr<int32_t>(), dst_ptr_p.data_ptr<int32_t>(), M > 0 && r_pl2a_sq > 0.0f,
         totals_dev.data_ptr<int32_t>(), n_flat
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -3306,10 +3350,10 @@ __global__ void fourier_bias_ln_relu_transpose_2d_h64_f4_kernel(
     const float4 lw = reinterpret_cast<const float4*>(ln_w + d * 64)[sub];
     const float4 lb = reinterpret_cast<const float4*>(ln_b + d * 64)[sub];
     float4 yv;
-    yv.x = fmaxf(fmaf(d0 * inv, lw.x, lb.x), 0.0f);
-    yv.y = fmaxf(fmaf(d1 * inv, lw.y, lb.y), 0.0f);
-    yv.z = fmaxf(fmaf(d2 * inv, lw.z, lb.z), 0.0f);
-    yv.w = fmaxf(fmaf(d3 * inv, lw.w, lb.w), 0.0f);
+    yv.x = bbx_relu_f32(fmaf(d0 * inv, lw.x, lb.x));
+    yv.y = bbx_relu_f32(fmaf(d1 * inv, lw.y, lb.y));
+    yv.z = bbx_relu_f32(fmaf(d2 * inv, lw.z, lb.z));
+    yv.w = bbx_relu_f32(fmaf(d3 * inv, lw.w, lb.w));
     reinterpret_cast<float4*>(h_out + (n * D + d) * 64)[sub] = yv;
 }
 
@@ -3339,10 +3383,10 @@ __global__ void fourier_mid_ln_relu_inplace_h64_f4_kernel(
     const float4 lw = reinterpret_cast<const float4*>(out_ln_w)[sub];
     const float4 lb = reinterpret_cast<const float4*>(out_ln_b)[sub];
     float4 yv;
-    yv.x = fmaxf(fmaf(d0 * inv, lw.x, lb.x), 0.0f);
-    yv.y = fmaxf(fmaf(d1 * inv, lw.y, lb.y), 0.0f);
-    yv.z = fmaxf(fmaf(d2 * inv, lw.z, lb.z), 0.0f);
-    yv.w = fmaxf(fmaf(d3 * inv, lw.w, lb.w), 0.0f);
+    yv.x = bbx_relu_f32(fmaf(d0 * inv, lw.x, lb.x));
+    yv.y = bbx_relu_f32(fmaf(d1 * inv, lw.y, lb.y));
+    yv.z = bbx_relu_f32(fmaf(d2 * inv, lw.z, lb.z));
+    yv.w = bbx_relu_f32(fmaf(d3 * inv, lw.w, lb.w));
     row4[sub] = yv;
 }
 
@@ -3392,10 +3436,10 @@ __global__ void fourier_bias_ln_relu_transpose_2d_kernel(
         const float4 lw = reinterpret_cast<const float4*>(lw_d)[lane];
         const float4 lb = reinterpret_cast<const float4*>(lb_d)[lane];
         float4 yv;
-        yv.x = fmaxf(fmaf(d0 * inv, lw.x, lb.x), 0.0f);
-        yv.y = fmaxf(fmaf(d1 * inv, lw.y, lb.y), 0.0f);
-        yv.z = fmaxf(fmaf(d2 * inv, lw.z, lb.z), 0.0f);
-        yv.w = fmaxf(fmaf(d3 * inv, lw.w, lb.w), 0.0f);
+        yv.x = bbx_relu_f32(fmaf(d0 * inv, lw.x, lb.x));
+        yv.y = bbx_relu_f32(fmaf(d1 * inv, lw.y, lb.y));
+        yv.z = bbx_relu_f32(fmaf(d2 * inv, lw.z, lb.z));
+        yv.w = bbx_relu_f32(fmaf(d3 * inv, lw.w, lb.w));
         reinterpret_cast<float4*>(dst_row)[lane] = yv;
         return;
     }
@@ -3419,7 +3463,7 @@ __global__ void fourier_bias_ln_relu_transpose_2d_kernel(
         int j = 0;
         for (int c = lane; c < H; c += 32) {
             float out_v = (vals[j++] - mean) * inv * lw_d[c] + lb_d[c];
-            dst_row[c] = fmaxf(out_v, 0.0f);
+            dst_row[c] = bbx_relu_f32(out_v);
         }
     } else {
         float sum = 0.0f;
@@ -3433,7 +3477,7 @@ __global__ void fourier_bias_ln_relu_transpose_2d_kernel(
         float inv = rsqrtf(warp_reduce_sum(var_sum) / static_cast<float>(H) + eps);
         for (int c = lane; c < H; c += 32) {
             float out_v = ((src_row[c] + b0_d[c]) - mean) * inv * lw_d[c] + lb_d[c];
-            dst_row[c] = fmaxf(out_v, 0.0f);
+            dst_row[c] = bbx_relu_f32(out_v);
         }
     }
 }
@@ -3473,10 +3517,10 @@ __global__ void fourier_mid_ln_relu_inplace_kernel(
         const float4 lw = reinterpret_cast<const float4*>(out_ln_w)[lane];
         const float4 lb = reinterpret_cast<const float4*>(out_ln_b)[lane];
         float4 yv;
-        yv.x = fmaxf(fmaf(d0 * inv, lw.x, lb.x), 0.0f);
-        yv.y = fmaxf(fmaf(d1 * inv, lw.y, lb.y), 0.0f);
-        yv.z = fmaxf(fmaf(d2 * inv, lw.z, lb.z), 0.0f);
-        yv.w = fmaxf(fmaf(d3 * inv, lw.w, lb.w), 0.0f);
+        yv.x = bbx_relu_f32(fmaf(d0 * inv, lw.x, lb.x));
+        yv.y = bbx_relu_f32(fmaf(d1 * inv, lw.y, lb.y));
+        yv.z = bbx_relu_f32(fmaf(d2 * inv, lw.z, lb.z));
+        yv.w = bbx_relu_f32(fmaf(d3 * inv, lw.w, lb.w));
         reinterpret_cast<float4*>(row)[lane] = yv;
         return;
     }
@@ -3500,7 +3544,7 @@ __global__ void fourier_mid_ln_relu_inplace_kernel(
         int j = 0;
         for (int c = lane; c < H; c += 32) {
             float v = (vals[j++] - mean) * inv * out_ln_w[c] + out_ln_b[c];
-            row[c] = fmaxf(v, 0.0f);
+            row[c] = bbx_relu_f32(v);
         }
     } else {
         float sum = 0.0f;
@@ -3518,7 +3562,7 @@ __global__ void fourier_mid_ln_relu_inplace_kernel(
         float inv = rsqrtf(warp_reduce_sum(var_sum) / static_cast<float>(H) + eps);
         for (int c = lane; c < H; c += 32) {
             float v = (row[c] - mean) * inv * out_ln_w[c] + out_ln_b[c];
-            row[c] = fmaxf(v, 0.0f);
+            row[c] = bbx_relu_f32(v);
         }
     }
 }
@@ -3735,11 +3779,15 @@ torch::Tensor fourier_embed_eval_cuda(
 __global__ void count_dst_kernel(
     const int64_t* __restrict__ dst,
     int32_t* __restrict__ counts,
-    int64_t num_edges
+    int64_t num_edges,
+    int64_t num_dst
 ) {
     int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (e < num_edges) {
-        atomicAdd(&counts[dst[e]], 1);
+        const int64_t d = dst[e];
+        if (d >= 0 && d < num_dst) {
+            atomicAdd(&counts[d], 1);
+        }
     }
 }
 
@@ -3748,31 +3796,46 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> build_csr_cuda(
     int64_t num_dst
 ) {
     TORCH_CHECK(edge_index.is_cuda(), "build_csr_cuda requires CUDA tensor");
+    TORCH_CHECK(edge_index.dim() == 2 && edge_index.size(0) == 2,
+                "build_csr_cuda requires edge_index of shape (2, E)");
+    TORCH_CHECK(edge_index.scalar_type() == torch::kInt64,
+                "build_csr_cuda requires int64 edge_index");
+    TORCH_CHECK(num_dst >= 0, "build_csr_cuda requires non-negative num_dst");
     c10::cuda::CUDAGuard device_guard(edge_index.device());
 
     auto opts_i32 = edge_index.options().dtype(torch::kInt32);
     auto opts_i64 = edge_index.options().dtype(torch::kInt64);
     int64_t num_edges = edge_index.size(1);
+    TORCH_CHECK(num_edges <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+                "build_csr_cuda edge count exceeds int32 limit");
 
-    if (num_dst <= 0 || num_edges == 0) {
-        auto dst_ptr = torch::zeros({std::max<int64_t>(num_dst, 0) + 1}, opts_i32);
+    if (num_edges == 0) {
+        auto dst_ptr = torch::zeros({num_dst + 1}, opts_i32);
         auto src_sorted = torch::empty({0}, opts_i32);
         auto perm = torch::empty({0}, opts_i64);
         return std::make_tuple(dst_ptr, src_sorted, perm);
     }
+    TORCH_CHECK(num_dst > 0, "build_csr_cuda received non-empty edges with num_dst == 0");
 
     auto src = edge_index[0];
     auto dst = edge_index[1].contiguous();
     auto sorted_pair = at::sort(dst, /*dim=*/0, /*descending=*/false);
+    auto dst_sorted = std::get<0>(sorted_pair);
     auto perm = std::get<1>(sorted_pair);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    int64_t h_minmax[2] = {0, 0};
+    C10_CUDA_CHECK(cudaMemcpyAsync(&h_minmax[0], dst_sorted.data_ptr<int64_t>(), sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    C10_CUDA_CHECK(cudaMemcpyAsync(&h_minmax[1], dst_sorted.data_ptr<int64_t>() + (num_edges - 1), sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+    TORCH_CHECK(h_minmax[0] >= 0 && h_minmax[1] < num_dst,
+                "build_csr_cuda dst index out of bounds [0, ", num_dst, "): got [", h_minmax[0], ", ", h_minmax[1], "]");
     auto src_sorted = src.index_select(0, perm).to(torch::kInt32).contiguous();
 
     auto counts = torch::zeros({num_dst}, opts_i32);
     int threads = 256;
     int blocks = static_cast<int>((num_edges + threads - 1) / threads);
-    auto stream = at::cuda::getCurrentCUDAStream();
     count_dst_kernel<<<blocks, threads, 0, stream>>>(
-        dst.data_ptr<int64_t>(), counts.data_ptr<int32_t>(), num_edges
+        dst.data_ptr<int64_t>(), counts.data_ptr<int32_t>(), num_edges, num_dst
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
@@ -3842,7 +3905,8 @@ __global__ void csr_graph_attn_subwarp8_kernel(
 
     const float q_val = active ? q[dst * q_stride + h_off + sub_lane] : 0.0f;
     const float* __restrict__ kv_base = kv + dst * kv_dst_stride_delta + kv_base_off + h_off;
-    float m_val = -FLT_MAX;
+    float m_val = -INFINITY;
+    bool has_m = false;
     float l_val = 0.0f;
     float acc = 0.0f;
 
@@ -3858,9 +3922,11 @@ __global__ void csr_graph_attn_subwarp8_kernel(
             const float prod = subwarp8_reduce_sum_masked(q_val * k_val, mask8);
 
             const float sim = prod * scale;
-            const float new_m = fmaxf(m_val, sim);
-            const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - new_m);
-            const float p = expf(sim - new_m);
+            const float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
+            const float alpha = (!has_m) ? 0.0f
+                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
+            const float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
+            has_m = true;
             l_val = l_val * alpha + p;
             const float v_val = active ? (kv_row[hd + sub_lane] + r_row[hd + sub_lane] + bv_val) : 0.0f;
             acc = acc * alpha + p * v_val;
@@ -3875,9 +3941,11 @@ __global__ void csr_graph_attn_subwarp8_kernel(
             const float prod = subwarp8_reduce_sum_masked(q_val * k_val, mask8);
 
             const float sim = prod * scale;
-            const float new_m = fmaxf(m_val, sim);
-            const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - new_m);
-            const float p = expf(sim - new_m);
+            const float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
+            const float alpha = (!has_m) ? 0.0f
+                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
+            const float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
+            has_m = true;
             l_val = l_val * alpha + p;
             const float v_val = active ? kv_row[hd + sub_lane] : 0.0f;
             acc = acc * alpha + p * v_val;
@@ -3886,7 +3954,7 @@ __global__ void csr_graph_attn_subwarp8_kernel(
     }
 
     if (active) {
-        out[dst * hd + h_off + sub_lane] = acc / (l_val + 1e-16f);
+        out[dst * hd + h_off + sub_lane] = (l_val == 0.0f && !isnan(l_val)) ? CUDART_NAN_F : (acc / (l_val + 1e-16f));
     }
 }
 
@@ -3950,7 +4018,8 @@ __global__ __launch_bounds__(256, 3) void csr_graph_attn_subwarp8_fused_krvr_k64
     const float bk_val = (b_krvr != nullptr) ? b_krvr[lane] : 0.0f;
     const float bv_val = (b_krvr != nullptr) ? b_krvr[lane + 32] : 0.0f;
 
-    float m_val = -FLT_MAX;
+    float m_val = -INFINITY;
+    bool has_m = false;
     float l_val = 0.0f;
     float acc = 0.0f;
 
@@ -4026,9 +4095,11 @@ __global__ __launch_bounds__(256, 3) void csr_graph_attn_subwarp8_fused_krvr_k64
                     const float k_val = kp[i] + kr[g + i] + bk_val;
                     const float prod = subwarp8_reduce_sum_masked(q_val * k_val, mask8);
                     const float sim = prod * scale;
-                    const float new_m = fmaxf(m_val, sim);
-                    const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - new_m);
-                    const float p = expf(sim - new_m);
+                    const float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
+                    const float alpha = (!has_m) ? 0.0f
+                        : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
+                    const float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
+                    has_m = true;
                     l_val = l_val * alpha + p;
                     const float v_val = vp[i] + vr[g + i] + bv_val;
                     acc = acc * alpha + p * v_val;
@@ -4058,9 +4129,11 @@ __global__ __launch_bounds__(256, 3) void csr_graph_attn_subwarp8_fused_krvr_k64
                 const float k_val = __ldg(kv_row + lane) + kr[j] + bk_val;
                 const float prod = subwarp8_reduce_sum_masked(q_val * k_val, mask8);
                 const float sim = prod * scale;
-                const float new_m = fmaxf(m_val, sim);
-                const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - new_m);
-                const float p = expf(sim - new_m);
+                const float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
+                const float alpha = (!has_m) ? 0.0f
+                    : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
+                const float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
+                has_m = true;
                 l_val = l_val * alpha + p;
                 const float v_val = __ldg(kv_row + 32 + lane) + vr[j] + bv_val;
                 acc = acc * alpha + p * v_val;
@@ -4070,7 +4143,7 @@ __global__ __launch_bounds__(256, 3) void csr_graph_attn_subwarp8_fused_krvr_k64
         __syncwarp();
     }
 
-    out[dst * 32 + lane] = acc / (l_val + 1e-16f);
+    out[dst * 32 + lane] = (l_val == 0.0f && !isnan(l_val)) ? CUDART_NAN_F : (acc / (l_val + 1e-16f));
 }
 
 __global__ void csr_graph_attn_subwarp16_kernel(
@@ -4120,7 +4193,8 @@ __global__ void csr_graph_attn_subwarp16_kernel(
 
     const float q_val = active ? q[dst * q_stride + h_off + sub_lane] : 0.0f;
     const float* __restrict__ kv_base = kv + dst * kv_dst_stride_delta + kv_base_off + h_off;
-    float m_val = -FLT_MAX;
+    float m_val = -INFINITY;
+    bool has_m = false;
     float l_val = 0.0f;
     float acc = 0.0f;
 
@@ -4136,9 +4210,11 @@ __global__ void csr_graph_attn_subwarp16_kernel(
             const float prod = subwarp16_reduce_sum(q_val * k_val);
 
             const float sim = prod * scale;
-            const float new_m = fmaxf(m_val, sim);
-            const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - new_m);
-            const float p = expf(sim - new_m);
+            const float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
+            const float alpha = (!has_m) ? 0.0f
+                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
+            const float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
+            has_m = true;
             l_val = l_val * alpha + p;
             const float v_val = active ? (kv_row[hd + sub_lane] + r_row[hd + sub_lane] + bv_val) : 0.0f;
             acc = acc * alpha + p * v_val;
@@ -4153,9 +4229,11 @@ __global__ void csr_graph_attn_subwarp16_kernel(
             const float prod = subwarp16_reduce_sum(q_val * k_val);
 
             const float sim = prod * scale;
-            const float new_m = fmaxf(m_val, sim);
-            const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - new_m);
-            const float p = expf(sim - new_m);
+            const float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
+            const float alpha = (!has_m) ? 0.0f
+                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
+            const float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
+            has_m = true;
             l_val = l_val * alpha + p;
             const float v_val = active ? kv_row[hd + sub_lane] : 0.0f;
             acc = acc * alpha + p * v_val;
@@ -4164,7 +4242,7 @@ __global__ void csr_graph_attn_subwarp16_kernel(
     }
 
     if (active) {
-        out[dst * hd + h_off + sub_lane] = acc / (l_val + 1e-16f);
+        out[dst * hd + h_off + sub_lane] = (l_val == 0.0f && !isnan(l_val)) ? CUDART_NAN_F : (acc / (l_val + 1e-16f));
     }
 }
 
@@ -4209,7 +4287,8 @@ __global__ void csr_graph_attn_warp_kernel(
 
     float q_val = (lane < head_dim) ? q[dst * q_stride + h_off + lane] : 0.0f;
     const float* __restrict__ kv_base = kv + dst * kv_dst_stride_delta + kv_base_off + h_off;
-    float m_val = -FLT_MAX;
+    float m_val = -INFINITY;
+    bool has_m = false;
     float l_val = 0.0f;
     float acc = 0.0f;
     bool active = (lane < head_dim);
@@ -4226,9 +4305,11 @@ __global__ void csr_graph_attn_warp_kernel(
             float prod = warp_reduce_sum(q_val * k_val);
 
             float sim = prod * scale;
-            float new_m = fmaxf(m_val, sim);
-            float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - new_m);
-            float p = expf(sim - new_m);
+            float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
+            float alpha = (!has_m) ? 0.0f
+                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
+            float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
+            has_m = true;
             l_val = l_val * alpha + p;
             float v_val = active ? (kv_row[hd + lane] + r_row[hd + lane] + bv_val) : 0.0f;
             acc = acc * alpha + p * v_val;
@@ -4243,9 +4324,11 @@ __global__ void csr_graph_attn_warp_kernel(
             float prod = warp_reduce_sum(q_val * k_val);
 
             float sim = prod * scale;
-            float new_m = fmaxf(m_val, sim);
-            float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - new_m);
-            float p = expf(sim - new_m);
+            float new_m = has_m ? bbx_max_nan_prop_f32(m_val, sim) : sim;
+            float alpha = (!has_m) ? 0.0f
+                : ((m_val == new_m && isinf(m_val)) ? (m_val > 0.0f ? CUDART_NAN_F : 1.0f) : expf(m_val - new_m));
+            float p = (sim == new_m && isinf(sim) && sim < 0.0f) ? 0.0f : expf(sim - new_m);
+            has_m = true;
             l_val = l_val * alpha + p;
             float v_val = active ? kv_row[hd + lane] : 0.0f;
             acc = acc * alpha + p * v_val;
@@ -4254,7 +4337,7 @@ __global__ void csr_graph_attn_warp_kernel(
     }
 
     if (active) {
-        out[dst * hd + h_off + lane] = acc / (l_val + 1e-16f);
+        out[dst * hd + h_off + lane] = (l_val == 0.0f && !isnan(l_val)) ? CUDART_NAN_F : (acc / (l_val + 1e-16f));
     }
 }
 
@@ -4881,16 +4964,28 @@ torch::Tensor smart_decoder_step_eval(
     double scale
 ) {
     TORCH_CHECK(h_q.is_cuda(), "smart_decoder_step_eval requires CUDA tensor");
+    TORCH_CHECK(h_q.dim() == 2, "smart_decoder_step_eval requires 2D h_q");
+    TORCH_CHECK(num_layers >= 0, "smart_decoder_step_eval requires num_layers >= 0");
     c10::cuda::CUDAGuard device_guard(h_q.device());
     int64_t n_dst = h_q.size(0);
     int64_t hidden = h_q.size(1);
-    if (n_dst == 0) {
+    if (n_dst == 0 || num_layers == 0) {
         return h_q.clone();
     }
     constexpr int64_t W_PER_LAYER = 27;
     int64_t hd = num_heads * head_dim;
     int64_t hd2 = 2 * hd;
     int64_t num_pt2a = static_cast<int64_t>(pt2a_kv_caches.size());
+    TORCH_CHECK(num_pt2a > 0, "smart_decoder_step_eval requires non-empty pt2a_kv_caches");
+    TORCH_CHECK(static_cast<int64_t>(kv_t_caches.size()) >= num_layers,
+                "smart_decoder_step_eval requires kv_t_caches.size() >= num_layers");
+    TORCH_CHECK(static_cast<int64_t>(all_weights.size()) >= num_layers * 3 * W_PER_LAYER,
+                "smart_decoder_step_eval requires at least num_layers * 3 * 27 weight tensors");
+    for (int64_t i = 0; i < num_layers; ++i) {
+        TORCH_CHECK(kv_t_caches[i].is_cuda() && kv_t_caches[i].is_contiguous() && kv_t_caches[i].dim() == 3 &&
+                    kv_t_caches[i].size(0) == n_dst && kv_t_caches[i].size(2) == hd2,
+                    "smart_decoder_step_eval invalid kv_t_caches[", i, "]");
+    }
     int64_t win_len = q - r_start;
 
     auto h_c = h_q.contiguous();
@@ -5021,12 +5116,14 @@ torch::Tensor smart_decoder_full_eval(
     double scale
 ) {
     TORCH_CHECK(feat_a.is_cuda(), "smart_decoder_full_eval requires CUDA tensor");
+    TORCH_CHECK(feat_a.dim() == 3, "smart_decoder_full_eval requires 3D feat_a");
+    TORCH_CHECK(num_layers >= 0, "smart_decoder_full_eval requires num_layers >= 0");
     c10::cuda::CUDAGuard device_guard(feat_a.device());
     constexpr int64_t W_PER_LAYER = 27;
     int64_t num_agent = feat_a.size(0);
     int64_t num_tokens = feat_a.size(1);
     int64_t hidden = feat_a.size(2);
-    if (num_agent == 0 || num_tokens == 0) {
+    if (num_agent == 0 || num_tokens == 0 || num_layers == 0) {
         return feat_a.clone();
     }
     int64_t n_flat = num_agent * num_tokens;
@@ -5034,6 +5131,19 @@ torch::Tensor smart_decoder_full_eval(
     int64_t hd2 = 2 * hd;
     int64_t num_pt2a = static_cast<int64_t>(pt2a_kv_caches.size());
     bool save_kv = !kv_t_caches.empty();
+    TORCH_CHECK(num_pt2a > 0, "smart_decoder_full_eval requires non-empty pt2a_kv_caches");
+    TORCH_CHECK(static_cast<int64_t>(all_weights.size()) >= num_layers * 3 * W_PER_LAYER,
+                "smart_decoder_full_eval requires at least num_layers * 3 * 27 weight tensors");
+    if (save_kv) {
+        TORCH_CHECK(static_cast<int64_t>(kv_t_caches.size()) >= num_layers,
+                    "smart_decoder_full_eval requires kv_t_caches.size() >= num_layers");
+        for (int64_t i = 0; i < num_layers; ++i) {
+            TORCH_CHECK(kv_t_caches[i].is_cuda() && kv_t_caches[i].dim() == 3 &&
+                        kv_t_caches[i].size(0) == num_agent && kv_t_caches[i].size(1) >= num_tokens &&
+                        kv_t_caches[i].size(2) == hd2,
+                        "smart_decoder_full_eval invalid kv_t_caches[", i, "]");
+        }
+    }
 
     auto h_c = feat_a.contiguous();
     auto rt_c = r_t_sorted.contiguous();
@@ -5194,6 +5304,7 @@ __global__ void smart_step_postprocess_kernel(
     const int64_t atype = agent_types[a];
     const int64_t tidx = next_tok_idx[a];
     next_tok_out[a * num_recurrent + t_step] = tidx;
+    if (atype < 0 || atype >= 3 || tidx < 0 || tidx >= V) return;
 
     const float ox = pos_a[(a * T + q) * 2 + 0];
     const float oy = pos_a[(a * T + q) * 2 + 1];
@@ -5291,6 +5402,21 @@ void smart_step_postprocess_cuda(
     const int64_t T = pos_a.size(1);
     const int64_t num_future = pred_traj.size(1);
     const int64_t num_recurrent = next_token_out.size(1);
+    TORCH_CHECK(tb.dim() >= 3 && tb.size(0) == 3 && V > 0 && shift >= 1 && tb.size(2) >= shift + 1,
+                "smart_step_postprocess_cuda invalid traj_all_buf or shift");
+    TORCH_CHECK(at.dim() == 1 && at.size(0) == N && nt.dim() == 1 && nt.size(0) == N,
+                "smart_step_postprocess_cuda agent_types / next_token_idx shape mismatch");
+    TORCH_CHECK(head_a.dim() == 2 && head_a.size(0) == N && head_a.size(1) == T &&
+                head_vector_a.dim() == 3 && head_vector_a.size(0) == N && head_vector_a.size(1) == T && head_vector_a.size(2) == 2,
+                "smart_step_postprocess_cuda head_a / head_vector_a shape mismatch");
+    TORCH_CHECK(pred_traj.dim() == 3 && pred_traj.size(0) == N && pred_traj.size(2) == 2 &&
+                pred_head.dim() == 2 && pred_head.size(0) == N && pred_head.size(1) == num_future &&
+                next_token_out.dim() == 2 && next_token_out.size(0) == N &&
+                feat_nxt_in.dim() == 2 && feat_nxt_in.size(0) == N && feat_nxt_in.size(1) == 2,
+                "smart_step_postprocess_cuda output tensor shape mismatch");
+    TORCH_CHECK(q >= 0 && q < T && nxt >= 0 && nxt < T && t_step >= 0 && t_step < num_recurrent &&
+                t_step * shift + shift <= num_future,
+                "smart_step_postprocess_cuda time indices out of bounds");
 
     auto stream = at::cuda::getCurrentCUDAStream();
     constexpr int threads = 256;
@@ -5348,6 +5474,7 @@ __global__ void smart_step_postprocess_rollout_kernel(
     const int64_t atype = agent_types[a];
     const int64_t tidx = next_tok_idx[a];
     next_tok_out[a * num_recurrent + t_step] = tidx;
+    if (atype < 0 || atype >= 3 || tidx < 0 || tidx >= V) return;
 
     const float ox = pos_a[(a * T + q) * 2 + 0];
     const float oy = pos_a[(a * T + q) * 2 + 1];
@@ -5598,6 +5725,20 @@ void smart_decoder_rollout_cuda(
     const int64_t hd2 = 2 * hd;
     const int64_t num_pt2a = static_cast<int64_t>(pt2a_kv_caches.size());
     constexpr int64_t W_PER_LAYER = 27;
+    TORCH_CHECK(num_layers > 0 && num_pt2a > 0 && shift >= 1 && H_tok >= 1 && V > 0,
+                "smart_decoder_rollout_cuda invalid layer/token configuration");
+    TORCH_CHECK(static_cast<int64_t>(kv_t_caches.size()) >= num_layers &&
+                static_cast<int64_t>(all_attn_weights.size()) >= num_layers * 3 * W_PER_LAYER,
+                "smart_decoder_rollout_cuda insufficient kv_t_caches or all_attn_weights");
+    TORCH_CHECK(H_tok + num_recurrent - 1 < T && num_recurrent * shift <= num_future &&
+                next_token_out.size(1) >= num_recurrent,
+                "smart_decoder_rollout_cuda horizon exceeds allocated buffer size");
+    for (int64_t i = 0; i < num_layers; ++i) {
+        TORCH_CHECK(kv_t_caches[i].is_cuda() && kv_t_caches[i].is_contiguous() && kv_t_caches[i].dim() == 3 &&
+                    kv_t_caches[i].size(0) == N && kv_t_caches[i].size(1) >= H_tok + num_recurrent - 1 &&
+                    kv_t_caches[i].size(2) == hd2,
+                    "smart_decoder_rollout_cuda invalid kv_t_caches[", i, "]");
+    }
 
     int64_t max_ff_dim = all_attn_weights[19].size(0);
     for (int64_t i = 0; i < num_layers * 3; ++i) {
@@ -5668,8 +5809,8 @@ void smart_decoder_rollout_cuda(
     const float fus_ln0_eps = static_cast<float>(head_fusion_eps[1]);
     const float fus_ln1_eps = static_cast<float>(head_fusion_eps[2]);
 
-    const float r_a2a_sq = static_cast<float>(a2a_radius) * static_cast<float>(a2a_radius);
-    const float r_pl2a_sq = static_cast<float>(pl2a_radius) * static_cast<float>(pl2a_radius);
+    const float r_a2a_sq = (a2a_radius > 0.0) ? (static_cast<float>(a2a_radius) * static_cast<float>(a2a_radius)) : 0.0f;
+    const float r_pl2a_sq = (pl2a_radius > 0.0) ? (static_cast<float>(pl2a_radius) * static_cast<float>(pl2a_radius)) : 0.0f;
     const int threads_n = 256;
     const int blocks_n = static_cast<int>((N + threads_n - 1) / threads_n);
     constexpr int R_WARPS = 4;
@@ -5751,14 +5892,16 @@ void smart_decoder_rollout_cuda(
             );
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
-        radius_2d_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
-            pos_q_buf.data_ptr<float>(), pos_q_buf.data_ptr<float>(),
-            ptra_c.data_ptr<int64_t>(), ptra_c.data_ptr<int64_t>(),
-            counts_a.data_ptr<int32_t>(), N, num_graphs, 2, 2,
-            r_a2a_sq, static_cast<int>(a2a_max_neighbors), true
-        );
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-        if (M > 0) {
+        if (r_a2a_sq > 0.0f) {
+            radius_2d_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
+                pos_q_buf.data_ptr<float>(), pos_q_buf.data_ptr<float>(),
+                ptra_c.data_ptr<int64_t>(), ptra_c.data_ptr<int64_t>(),
+                counts_a.data_ptr<int32_t>(), N, num_graphs, 2, 2,
+                r_a2a_sq, static_cast<int>(a2a_max_neighbors), true
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+        if (M > 0 && r_pl2a_sq > 0.0f) {
             radius_2d_count_warp_kernel<<<rgrid, rblock, 0, stream>>>(
                 ppl_c.data_ptr<float>(), pos_q_buf.data_ptr<float>(),
                 ptrp_c.data_ptr<int64_t>(), ptra_c.data_ptr<int64_t>(),
@@ -5769,8 +5912,8 @@ void smart_decoder_rollout_cuda(
         }
         prefix_sum_3_i32_kernel<<<3, 256, 0, stream>>>(
             counts_t.data_ptr<int32_t>(), dst_ptr_t.data_ptr<int32_t>(), win_len > 0,
-            counts_a.data_ptr<int32_t>(), dst_ptr_a.data_ptr<int32_t>(), true,
-            counts_p.data_ptr<int32_t>(), dst_ptr_p.data_ptr<int32_t>(), M > 0,
+            counts_a.data_ptr<int32_t>(), dst_ptr_a.data_ptr<int32_t>(), r_a2a_sq > 0.0f,
+            counts_p.data_ptr<int32_t>(), dst_ptr_p.data_ptr<int32_t>(), M > 0 && r_pl2a_sq > 0.0f,
             d_totals.data_ptr<int32_t>(), N
         );
         C10_CUDA_KERNEL_LAUNCH_CHECK();

@@ -783,6 +783,7 @@ class PuffeRL:
         vf_clip = config["vf_clip_coef"]
         anneal_beta = b0 + (1 - b0) * a * self.epoch / self.total_epochs
         self.ratio[:] = 1
+        init_returns = None
 
         for mb in range(self.total_minibatches):
             should_sync = (
@@ -817,6 +818,8 @@ class PuffeRL:
                     config["vtrace_rho_clip"],
                     config["vtrace_c_clip"],
                 )
+                if init_returns is None:
+                    init_returns = (advantages + self.values[:, :-1]).detach().clone()
 
                 profile("train_copy", epoch)
                 # for doing priority sampling, we also need masking, TODO: get invalid value states (if simulation was not fast enough)
@@ -914,13 +917,12 @@ class PuffeRL:
 
                 adv = advantages[idx]
                 terminals_extended = torch.cat((mb_terminals, mb_terminals[:, -1:]), dim=1)
-                # is this really necessary??
                 adv = compute_puff_advantage(
                     mb_values,
                     mb_rewards,
                     terminals_extended,
                     mb_truncations,
-                    ratio,
+                    ratio.detach(),
                     adv,
                     config["gamma"],
                     config["gae_lambda"],
@@ -948,7 +950,6 @@ class PuffeRL:
                 # if a truncation appeared, afterwards the termination flags are not valid anymore (all the agents are reset until they get terminated again.)
 
                 # avoiding a dilution, if most of the batch is after terminals
-                adv = mb_advantages
                 # valid_adv = adv*(~valid_mask)
                 # if valid_adv.numel() > 0:
                 #     mean = valid_adv.mean()
@@ -1014,9 +1015,10 @@ class PuffeRL:
                 else:
                     # Feedforward: flatten (S, 1, D) -> (S, D).
                     bootstrap_obs = mb_obs[:, -1:].reshape(-1, *self.vecenv.single_observation_space.shape)
-                result = self.policy(bootstrap_obs, state, mb_truncations[:, -1:], episode_ended=True)
-                last_newvalue = result[1]
-                self.values[idx, -1:] = last_newvalue.detach().float()
+                with torch.no_grad():
+                    result = self.policy(bootstrap_obs, state, mb_truncations[:, -1:], episode_ended=True)
+                    last_newvalue = result[1]
+                    self.values[idx, -1:] = last_newvalue.detach().float()
 
                 # Logging
                 profile("train_misc", epoch)
@@ -1052,10 +1054,10 @@ class PuffeRL:
             self.scheduler.step()
 
         y_pred = self.values[:, :-1].flatten()
-        y_true = advantages.flatten() + self.values[:, :-1].flatten()
+        y_true = (init_returns if init_returns is not None else (advantages + self.values[:, :-1])).flatten()
         var_y = y_true.var()
-        explained_var = torch.nan if var_y == 0 else 1 - (y_true - y_pred).var() / var_y
-        losses["explained_variance"] = explained_var.item()
+        explained_var = float("nan") if var_y == 0 else float((1 - (y_true - y_pred).var() / var_y).item())
+        losses["explained_variance"] = explained_var
 
         profile.end()
         logs = None

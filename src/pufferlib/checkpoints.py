@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -93,17 +95,44 @@ def dedup_shared_state_dict(
         - ``exact_aliases`` maps ``alias_key -> canonical_key`` for exact shared-memory aliases.
         - ``cloned_views`` lists keys cloned due to shared underlying storage or non-contiguity.
     """
-    seen_exact: dict[tuple[str, int | None, int, tuple[int, ...], tuple[int, ...], str], str] = {}
+    seen_exact: dict[tuple[str, int | None, int, tuple[int, ...], tuple[int, ...], str, bool, bool, str], str] = {}
     seen_cpu_storage: set[int] = set()
     clean: dict[str, torch.Tensor] = {}
     exact_aliases: dict[str, str] = {}
     cloned_views: list[str] = []
+    kept_refs: list[torch.Tensor] = []
 
     for raw_key, raw_val in state_dict.items():
         if not isinstance(raw_val, torch.Tensor):
             continue
         key = _strip_key_prefixes(str(raw_key), strip_prefixes)
         t = raw_val.detach()
+        kept_refs.append(t)
+
+        # Handle strip_prefixes key collision cleanly: discard stale alias/canonical mappings for `key`
+        if key in exact_aliases:
+            del exact_aliases[key]
+        if key in clean:
+            old_t = clean.pop(key)
+            if old_t.numel() > 0:
+                seen_cpu_storage.discard(old_t.untyped_storage().data_ptr())
+            # Any prior alias pointing to the overwritten canonical `key` must be re-anchored or dropped
+            reanchor_aliases = [ak for ak, ck in exact_aliases.items() if ck == key]
+            if reanchor_aliases:
+                new_canon = reanchor_aliases[0]
+                del exact_aliases[new_canon]
+                clean[new_canon] = old_t
+                if old_t.numel() > 0:
+                    seen_cpu_storage.add(old_t.untyped_storage().data_ptr())
+                for ak in reanchor_aliases[1:]:
+                    exact_aliases[ak] = new_canon
+                for sig, ck in list(seen_exact.items()):
+                    if ck == key:
+                        seen_exact[sig] = new_canon
+            else:
+                for sig, ck in list(seen_exact.items()):
+                    if ck == key:
+                        del seen_exact[sig]
 
         # Check exact identity on the source device BEFORE moving to CPU so tied CUDA parameters
         # are deduplicated into exact_aliases rather than copied twice.
@@ -115,6 +144,9 @@ def dedup_shared_state_dict(
                 tuple(t.shape),
                 tuple(t.stride()),
                 str(t.dtype),
+                bool(t.is_neg()),
+                bool(t.is_conj()),
+                str(t.layout),
             )
             if src_sig in seen_exact:
                 exact_aliases[key] = seen_exact[src_sig]
@@ -122,6 +154,8 @@ def dedup_shared_state_dict(
             seen_exact[src_sig] = key
 
         t_cpu = t.cpu() if t.device.type != "cpu" else t
+        if t_cpu.is_conj() or t_cpu.is_neg():
+            t_cpu = t_cpu.resolve_conj().resolve_neg()
         cpu_storage_ptr = t_cpu.untyped_storage().data_ptr()
         needs_clone = (t_cpu.numel() > 0 and cpu_storage_ptr in seen_cpu_storage) or not t_cpu.is_contiguous()
         if needs_clone:
@@ -238,7 +272,9 @@ def save_safetensors_shared(
     )
     encoded_meta = encode_checkpoint_metadata(metadata, exact_aliases=exact_aliases)
 
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+    tmp_path = out_path.with_name(
+        f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    )
     try:
         save_file(clean, str(tmp_path), metadata=encoded_meta)
         os.replace(tmp_path, out_path)

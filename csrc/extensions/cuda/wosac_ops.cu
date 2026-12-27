@@ -51,13 +51,17 @@ __device__ __forceinline__ float rn_div(float a, float b) { return __fdiv_rn(a, 
 __device__ __forceinline__ float rn_sqrt(float a) { return __fsqrt_rn(a); }
 
 __device__ __forceinline__ float bbx_sign_f32_dev(float v) {
+    if (isnan(v)) return v;
     return (v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f);
 }
 
 // Pure-register rotated box (0-byte local stack frame, zero runtime array indexing).
-// Corners (x0,y0)..(x3,y3) are cyclic CCW starting at the vertex with minimum y
-// (already negated when is_neg == true), and (dx,dy) is the unit edge 0->1.
+// Local corners (x0,y0)..(x3,y3) are centered at (0,0) in cyclic CCW order starting at
+// the lexicographic (min_y, min_x) vertex (already negated when is_neg == true),
+// (cx, cy) stores the box center (already negated when is_neg == true),
+// and (dx,dy) is the unit edge 0->1.
 struct DevBoxRot {
+    float cx, cy;
     float x0, x1, x2, x3;
     float y0, y1, y2, y3;
     float dx, dy;
@@ -71,23 +75,26 @@ __device__ __forceinline__ void build_dev_box_rot(
     const float lc = rn_mul(l2, c), ls = rn_mul(l2, s);
     const float wc = rn_mul(w2, c), ws = rn_mul(w2, s);
 
-    float r0x = rn_add(rn_sub(lc, ws), x),   r0y = rn_add(rn_add(ls, wc), y);
-    float r1x = rn_add(rn_sub(-lc, ws), x),  r1y = rn_add(rn_add(-ls, wc), y);
-    float r2x = rn_add(rn_add(-lc, ws), x),  r2y = rn_add(rn_sub(-ls, wc), y);
-    float r3x = rn_add(rn_add(lc, ws), x),   r3y = rn_add(rn_sub(ls, wc), y);
+    float r0x = rn_sub(lc, ws),   r0y = rn_add(ls, wc);
+    float r1x = rn_sub(-lc, ws),  r1y = rn_add(-ls, wc);
+    float r2x = rn_add(-lc, ws),  r2y = rn_sub(-ls, wc);
+    float r3x = rn_add(lc, ws),   r3y = rn_sub(ls, wc);
 
     if (is_neg) {
+        b.cx = -x; b.cy = -y;
         r0x = -r0x; r0y = -r0y;
         r1x = -r1x; r1y = -r1y;
         r2x = -r2x; r2y = -r2y;
         r3x = -r3x; r3y = -r3y;
+    } else {
+        b.cx = x; b.cy = y;
     }
 
     int st = 0;
-    float min_y = r0y;
-    if (r1y < min_y) { min_y = r1y; st = 1; }
-    if (r2y < min_y) { min_y = r2y; st = 2; }
-    if (r3y < min_y) { st = 3; }
+    float min_y = r0y, min_x = r0x;
+    if (r1y < min_y || (r1y == min_y && r1x < min_x)) { min_y = r1y; min_x = r1x; st = 1; }
+    if (r2y < min_y || (r2y == min_y && r2x < min_x)) { min_y = r2y; min_x = r2x; st = 2; }
+    if (r3y < min_y || (r3y == min_y && r3x < min_x)) { st = 3; }
 
     if (st == 0) {
         b.x0 = r0x; b.y0 = r0y; b.x1 = r1x; b.y1 = r1y;
@@ -106,29 +113,39 @@ __device__ __forceinline__ void build_dev_box_rot(
     const float ex = rn_sub(b.x1, b.x0);
     const float ey = rn_sub(b.y1, b.y0);
     const float el = rn_sqrt(rn_add(rn_mul(ex, ex), rn_mul(ey, ey)));
-    b.dx = rn_div(ex, el);
-    b.dy = rn_div(ey, el);
+    if (el > 0.0f) {
+        b.dx = rn_div(ex, el);
+        b.dy = rn_div(ey, el);
+    } else if (isnan(el)) {
+        b.dx = CUDART_NAN_F;
+        b.dy = CUDART_NAN_F;
+    } else {
+        b.dx = 1.0f;
+        b.dy = 0.0f;
+    }
 }
 
 __device__ __forceinline__ void eval_mink_edge_dev(
     float ax, float ay, float bx, float by,
-    bool& is_inside, float& min_d, bool& has_nan
+    bool& is_inside, float& min_d, bool& has_nan, bool& has_nonzero_edge
 ) {
     const float evx = rn_sub(bx, ax);
     const float evy = rn_sub(by, ay);
     const float elen = rn_sqrt(rn_add(rn_mul(evx, evx), rn_mul(evy, evy)));
+    const float v2qx = -ax;
+    const float v2qy = -ay;
+    const float vdist = rn_sqrt(rn_add(rn_mul(v2qx, v2qx), rn_mul(v2qy, v2qy)));
+    if (isnan(vdist) || isnan(elen)) { has_nan = true; return; }
+    if (vdist < min_d) min_d = vdist;
+    if (elen == 0.0f) return;
+    has_nonzero_edge = true;
     const float tx = rn_div(evx, elen);
     const float ty = rn_div(evy, elen);
     const float nx = -ty;
     const float ny = tx;
-    const float v2qx = -ax;
-    const float v2qy = -ay;
-    const float vdist = rn_sqrt(rn_add(rn_mul(v2qx, v2qx), rn_mul(v2qy, v2qy)));
     const float perp = -rn_add(rn_mul(nx, v2qx), rn_mul(ny, v2qy));
     if (!(perp <= 0.0f)) is_inside = false;
     const float proj = rn_div(rn_add(rn_mul(tx, v2qx), rn_mul(ty, v2qy)), elen);
-    if (isnan(vdist)) has_nan = true;
-    if (vdist < min_d) min_d = vdist;
     if (proj >= 0.0f && proj <= 1.0f) {
         const float ed = fabsf(perp);
         if (isnan(ed)) has_nan = true;
@@ -140,37 +157,41 @@ __device__ __forceinline__ float exact_rounded_box_sd_dev(
     const DevBoxRot& b1, float shrink1,
     const DevBoxRot& b2, float shrink2
 ) {
+    if (isnan(b1.dx) || isnan(b1.dy) || isnan(b2.dx) || isnan(b2.dy)) return CUDART_NAN_F;
     const bool cond = rn_sub(rn_mul(b1.dx, b2.dy), rn_mul(b1.dy, b2.dx)) >= 0.0f;
+    const float dcx = rn_add(b1.cx, b2.cx);
+    const float dcy = rn_add(b1.cy, b2.cy);
 
     // Even Minkowski vertices are independent of cond; odd vertices depend only on cond.
-    const float p0x = rn_add(b1.x0, b2.x0), p0y = rn_add(b1.y0, b2.y0);
-    const float p1x = cond ? rn_add(b1.x1, b2.x0) : rn_add(b1.x0, b2.x1);
-    const float p1y = cond ? rn_add(b1.y1, b2.y0) : rn_add(b1.y0, b2.y1);
-    const float p2x = rn_add(b1.x1, b2.x1), p2y = rn_add(b1.y1, b2.y1);
-    const float p3x = cond ? rn_add(b1.x2, b2.x1) : rn_add(b1.x1, b2.x2);
-    const float p3y = cond ? rn_add(b1.y2, b2.y1) : rn_add(b1.y1, b2.y2);
-    const float p4x = rn_add(b1.x2, b2.x2), p4y = rn_add(b1.y2, b2.y2);
-    const float p5x = cond ? rn_add(b1.x3, b2.x2) : rn_add(b1.x2, b2.x3);
-    const float p5y = cond ? rn_add(b1.y3, b2.y2) : rn_add(b1.y2, b2.y3);
-    const float p6x = rn_add(b1.x3, b2.x3), p6y = rn_add(b1.y3, b2.y3);
-    const float p7x = cond ? rn_add(b1.x0, b2.x3) : rn_add(b1.x3, b2.x0);
-    const float p7y = cond ? rn_add(b1.y0, b2.y3) : rn_add(b1.y3, b2.y0);
+    const float p0x = rn_add(rn_add(b1.x0, b2.x0), dcx), p0y = rn_add(rn_add(b1.y0, b2.y0), dcy);
+    const float p1x = rn_add(cond ? rn_add(b1.x1, b2.x0) : rn_add(b1.x0, b2.x1), dcx);
+    const float p1y = rn_add(cond ? rn_add(b1.y1, b2.y0) : rn_add(b1.y0, b2.y1), dcy);
+    const float p2x = rn_add(rn_add(b1.x1, b2.x1), dcx), p2y = rn_add(rn_add(b1.y1, b2.y1), dcy);
+    const float p3x = rn_add(cond ? rn_add(b1.x2, b2.x1) : rn_add(b1.x1, b2.x2), dcx);
+    const float p3y = rn_add(cond ? rn_add(b1.y2, b2.y1) : rn_add(b1.y1, b2.y2), dcy);
+    const float p4x = rn_add(rn_add(b1.x2, b2.x2), dcx), p4y = rn_add(rn_add(b1.y2, b2.y2), dcy);
+    const float p5x = rn_add(cond ? rn_add(b1.x3, b2.x2) : rn_add(b1.x2, b2.x3), dcx);
+    const float p5y = rn_add(cond ? rn_add(b1.y3, b2.y2) : rn_add(b1.y2, b2.y3), dcy);
+    const float p6x = rn_add(rn_add(b1.x3, b2.x3), dcx), p6y = rn_add(rn_add(b1.y3, b2.y3), dcy);
+    const float p7x = rn_add(cond ? rn_add(b1.x0, b2.x3) : rn_add(b1.x3, b2.x0), dcx);
+    const float p7y = rn_add(cond ? rn_add(b1.y0, b2.y3) : rn_add(b1.y3, b2.y0), dcy);
 
     bool is_inside = true;
     float min_d = CUDART_INF_F;
     bool has_nan = false;
+    bool has_nonzero_edge = false;
 
-    eval_mink_edge_dev(p0x, p0y, p1x, p1y, is_inside, min_d, has_nan);
-    eval_mink_edge_dev(p1x, p1y, p2x, p2y, is_inside, min_d, has_nan);
-    eval_mink_edge_dev(p2x, p2y, p3x, p3y, is_inside, min_d, has_nan);
-    eval_mink_edge_dev(p3x, p3y, p4x, p4y, is_inside, min_d, has_nan);
-    eval_mink_edge_dev(p4x, p4y, p5x, p5y, is_inside, min_d, has_nan);
-    eval_mink_edge_dev(p5x, p5y, p6x, p6y, is_inside, min_d, has_nan);
-    eval_mink_edge_dev(p6x, p6y, p7x, p7y, is_inside, min_d, has_nan);
-    eval_mink_edge_dev(p7x, p7y, p0x, p0y, is_inside, min_d, has_nan);
+    eval_mink_edge_dev(p0x, p0y, p1x, p1y, is_inside, min_d, has_nan, has_nonzero_edge);
+    eval_mink_edge_dev(p1x, p1y, p2x, p2y, is_inside, min_d, has_nan, has_nonzero_edge);
+    eval_mink_edge_dev(p2x, p2y, p3x, p3y, is_inside, min_d, has_nan, has_nonzero_edge);
+    eval_mink_edge_dev(p3x, p3y, p4x, p4y, is_inside, min_d, has_nan, has_nonzero_edge);
+    eval_mink_edge_dev(p4x, p4y, p5x, p5y, is_inside, min_d, has_nan, has_nonzero_edge);
+    eval_mink_edge_dev(p5x, p5y, p6x, p6y, is_inside, min_d, has_nan, has_nonzero_edge);
+    eval_mink_edge_dev(p6x, p6y, p7x, p7y, is_inside, min_d, has_nan, has_nonzero_edge);
+    eval_mink_edge_dev(p7x, p7y, p0x, p0y, is_inside, min_d, has_nan, has_nonzero_edge);
 
     if (has_nan) return CUDART_NAN_F;
-    const float sd = is_inside ? -min_d : min_d;
+    const float sd = (has_nonzero_edge && is_inside) ? -min_d : min_d;
     return rn_sub(rn_sub(sd, shrink1), shrink2);
 }
 
@@ -316,13 +337,7 @@ __global__ void wosac_interaction_tiled_kernel(
 
         float first_val_spd = 0.0f;
         if (in_t && do_ttc) {
-            if (!has_valid) {
-                first_val_spd = s_spd[0][lt];
-            } else {
-                for (int k = 0; k < N; ++k) {
-                    if (s_val[k][lt]) { first_val_spd = s_spd[k][lt]; break; }
-                }
-            }
+            first_val_spd = s_spd[0][lt];
         }
 
         for (int n = hw_id; n < N; n += 16) {
@@ -420,15 +435,16 @@ __global__ void wosac_interaction_tiled_kernel(
                     best_sd = exact_rounded_box_sd_dev(b_e, shr_e, b_k, s_shr[best_k]);
                     if (!isnan(best_sd)) {
                         if (best_sd > kLargeDist) best_sd = kLargeDist;
+                        const float ulp_pad = 8.0f * FLT_EPSILON * fmaxf(fabsf(ex), fabsf(ey));
                         for (int k = 0; k < N; ++k) {
                             if (k == n || k == best_k || (has_valid && !s_val[k][lt])) continue;
+                            const float hkk = s_h[k][lt];
                             const float dx = rn_sub(ex, s_x[k][lt]);
                             const float dy = rn_sub(ey, s_y[k][lt]);
                             const float d2 = rn_add(rn_mul(dx, dx), rn_mul(dy, dy));
-                            const float lim_hi = rn_add(rn_mul(rn_add(rn_add(rn_add(best_sd, 1e-4f), rmax_e), s_rmax[k]), 1.0002f), 1e-3f);
+                            const float lim_hi = rn_add(rn_mul(rn_add(rn_add(rn_add(rn_add(best_sd, 1e-4f), rmax_e), s_rmax[k]), ulp_pad), 1.0002f), 1e-3f);
                             const float thresh2 = (lim_hi < 0.0f) ? -1.0f : rn_mul(lim_hi, lim_hi);
-                            if (d2 > thresh2) continue;
-                            const float hkk = s_h[k][lt];
+                            if (d2 > thresh2 && isfinite(hkk)) continue;
                             build_dev_box_rot(s_x[k][lt], s_y[k][lt], s_sl[k], s_sw[k], cosf(hkk), sinf(hkk), true, b_k);
                             const float sd = exact_rounded_box_sd_dev(b_e, shr_e, b_k, s_shr[k]);
                             if (isnan(sd)) { best_sd = sd; break; }
@@ -527,12 +543,12 @@ __global__ void wosac_interaction_tiled_kernel(
             const int j_cnt = min(kInterJTile, N - j_base);
             load_j_tile(j_base, j_cnt, true, false);
             if (active_e) {
+                if (do_ttc_e && j_base == 0 && !have_first_spd) {
+                    first_val_spd = s_spd[0][lt];
+                    have_first_spd = true;
+                }
                 for (int k = 0; k < j_cnt; ++k) {
                     if (has_valid && !s_val[k][lt]) continue;
-                    if (do_ttc_e && !have_first_spd) {
-                        first_val_spd = s_spd[k][lt];
-                        have_first_spd = true;
-                    }
                     const int gk = j_base + k;
                     const float kx = s_x[k][lt];
                     const float ky = s_y[k][lt];
@@ -607,17 +623,18 @@ __global__ void wosac_interaction_tiled_kernel(
                 const int j_cnt = min(kInterJTile, N - j_base);
                 load_j_tile(j_base, j_cnt, false, false);
                 if (need_pass_b) {
+                    const float ulp_pad = 8.0f * FLT_EPSILON * fmaxf(fabsf(ex), fabsf(ey));
                     for (int k = 0; k < j_cnt; ++k) {
                         const int gk = j_base + k;
                         if (gk == my_n || gk == best_k || (has_valid && !s_val[k][lt])) continue;
+                        const float hkk = s_h[k][lt];
                         const float dx = rn_sub(ex, s_x[k][lt]);
                         const float dy = rn_sub(ey, s_y[k][lt]);
                         const float d2 = rn_add(rn_mul(dx, dx), rn_mul(dy, dy));
-                        const float lim_hi = rn_add(rn_mul(rn_add(rn_add(rn_add(best_sd, 1e-4f), e_rmax), s_rmax[k]), 1.0002f), 1e-3f);
+                        const float lim_hi = rn_add(rn_mul(rn_add(rn_add(rn_add(rn_add(best_sd, 1e-4f), e_rmax), s_rmax[k]), ulp_pad), 1.0002f), 1e-3f);
                         const float thresh2 = (lim_hi < 0.0f) ? -1.0f : rn_mul(lim_hi, lim_hi);
-                        if (d2 > thresh2) continue;
+                        if (d2 > thresh2 && isfinite(hkk)) continue;
                         DevBoxRot b_k;
-                        const float hkk = s_h[k][lt];
                         build_dev_box_rot(s_x[k][lt], s_y[k][lt], s_sl[k], s_sw[k], cosf(hkk), sinf(hkk), true, b_k);
                         const float sd = exact_rounded_box_sd_dev(b_e, e_shr, b_k, s_shr[k]);
                         if (isnan(sd)) { best_sd = sd; need_pass_b = false; break; }
@@ -874,7 +891,10 @@ __global__ void wosac_map_warp_kernel(
                     const float dx = rn_sub(spx, rn_mul(ex, tc_v));
                     const float dy = rn_sub(spy, rn_mul(ey, tc_v));
                     const float d2 = rn_add(rn_mul(dx, dx), rn_mul(dy, dy));
-                    if (d2 <= best_d2_hi[c]) {
+                    const float len_pad = rn_mul(rn_add(fabsf(ex), fabsf(ey)), 4e-7f);
+                    const float bd_pad = rn_add(best_dist[c], len_pad);
+                    const float seg_d2_hi = rn_add(rn_mul(rn_mul(bd_pad, bd_pad), 1.001f), 1e-5f);
+                    if (!(d2 > seg_d2_hi)) {
                         const float dot_se = rn_add(rn_mul(ex, ex), rn_mul(ey, ey));
                         const float rt_e = (dot_se != 0.0f) ? rn_div(dot_sp, dot_se) : 0.0f;
                         const float tc_e = (rt_e < 0.0f) ? 0.0f : ((rt_e > 1.0f) ? 1.0f : rt_e);
@@ -926,7 +946,9 @@ __global__ void wosac_map_warp_kernel(
             lmax = fmaxf(fmaxf(best_dist[0], best_dist[1]), fmaxf(best_dist[2], best_dist[3]));
         }
         const float wm = warp_reduce_max(lmax);
-        return wm * wm * 1.001f + 1e-3f;
+        const float coord_scale = fmaxf(fmaxf(fabsf(wmin_x), fabsf(wmax_x)), fmaxf(fabsf(wmin_y), fabsf(wmax_y)));
+        const float wm_p = wm + 8.0f * FLT_EPSILON * coord_scale;
+        return wm_p * wm_p * 1.001f + 1e-3f;
     };
     float warp_thresh = compute_warp_thresh();
 
@@ -937,7 +959,7 @@ __global__ void wosac_map_warp_kernel(
         if (ch < chk1 && ch != seed_ch) {
             const float4 bb = chk_aabb[ch];
             const float bd2 = box_to_box_d2_dev(wmin_x, wmax_x, wmin_y, wmax_y, bb.x, bb.y, bb.z, bb.w);
-            hit = (bd2 <= warp_thresh);
+            hit = !(bd2 > warp_thresh);
         }
         unsigned mask = __ballot_sync(0xffffffffu, hit);
         while (mask != 0u) {
@@ -1222,7 +1244,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> wosac_map
     auto ref_dist = torch::empty({E, 1, T}, fopts);
     auto ref_off = torch::zeros({E, 1}, u8opts);
 
-    if (E == 0 || R_sim_use == 0 || T == 0) {
+    if (E == 0 || T == 0) {
         return std::make_tuple(sim_dist, sim_off.to(torch::kBool), ref_dist, ref_off.to(torch::kBool));
     }
 
@@ -1530,11 +1552,25 @@ __device__ __forceinline__ int wosac_find_bin_dev(
 ) {
     if (!valid_range) return last_bin;
     const double vc = (v < min_val) ? min_val : ((v > max_val) ? max_val : v);
-    int b = static_cast<int>((vc - min_val) * inv_step);
-    if (b < 0) b = 0;
-    else if (b > last_bin) b = last_bin;
-    while (b < last_bin && vc >= edges[b + 1]) ++b;
-    while (b > 0 && vc < edges[b]) --b;
+    int b;
+    if (inv_step > 0.0 && isfinite(inv_step)) {
+        const double diff = vc - min_val;
+        const double raw = isfinite(diff) ? (diff * inv_step)
+            : ((vc * inv_step) - (min_val * inv_step));
+        b = isfinite(raw) ? static_cast<int>(raw) : last_bin;
+        if (b < 0) b = 0;
+        else if (b > last_bin) b = last_bin;
+        while (b < last_bin && vc >= edges[b + 1]) ++b;
+        while (b > 0 && vc < edges[b]) --b;
+    } else {
+        int lo = 0, hi = last_bin;
+        while (lo < hi) {
+            const int mid = lo + ((hi - lo) >> 1);
+            if (vc >= edges[mid + 1]) lo = mid + 1;
+            else hi = mid;
+        }
+        b = lo;
+    }
     return b;
 }
 
@@ -1564,9 +1600,14 @@ __global__ void wosac_hist_ll_reduce_indep_kernel(
     if (a >= E) return;
 
     const int tid = static_cast<int>(threadIdx.x);
-    const bool valid_range = (num_bins > 1 && max_val > min_val);
-    const double step = valid_range ? ((max_val - min_val) / static_cast<double>(num_bins)) : 0.0;
-    const double inv_step = (valid_range && step > 0.0) ? (1.0 / step) : 0.0;
+    const bool valid_range = (num_bins > 1 && max_val > min_val && isfinite(min_val) && isfinite(max_val));
+    double step = 0.0;
+    if (valid_range) {
+        const double span = max_val - min_val;
+        step = isfinite(span) ? (span / static_cast<double>(num_bins))
+            : ((max_val / static_cast<double>(num_bins)) - (min_val / static_cast<double>(num_bins)));
+    }
+    const double inv_step = (valid_range && step > 0.0 && isfinite(step)) ? (1.0 / step) : 0.0;
     const int last_bin = num_bins - 1;
 
     for (int b = tid; b <= num_bins; b += blockDim.x) {
@@ -1665,9 +1706,14 @@ __global__ void wosac_hist_ll_reduce_perstep_kernel(
     if (a >= E) return;
 
     const int tid = static_cast<int>(threadIdx.x);
-    const bool valid_range = (num_bins > 1 && max_val > min_val);
-    const double step = valid_range ? ((max_val - min_val) / static_cast<double>(num_bins)) : 0.0;
-    const double inv_step = (valid_range && step > 0.0) ? (1.0 / step) : 0.0;
+    const bool valid_range = (num_bins > 1 && max_val > min_val && isfinite(min_val) && isfinite(max_val));
+    double step = 0.0;
+    if (valid_range) {
+        const double span = max_val - min_val;
+        step = isfinite(span) ? (span / static_cast<double>(num_bins))
+            : ((max_val / static_cast<double>(num_bins)) - (min_val / static_cast<double>(num_bins)));
+    }
+    const double inv_step = (valid_range && step > 0.0 && isfinite(step)) ? (1.0 / step) : 0.0;
     const int last_bin = num_bins - 1;
     const double smooth_total = static_cast<double>(num_bins) * additive_smoothing;
     const bool broadcast_det = (R_stored == 1 && R_effective > 1);
@@ -1691,7 +1737,7 @@ __global__ void wosac_hist_ll_reduce_perstep_kernel(
         const double denom_valid = static_cast<double>(R_effective) + smooth_total;
         const double log_p_match = log((static_cast<double>(R_effective) + additive_smoothing) / denom_valid);
         const double log_p_miss = log(additive_smoothing / denom_valid);
-        const double log_p_nan = log(1.0 / static_cast<double>(num_bins));
+        const double log_p_nan = log(additive_smoothing / smooth_total);
         for (int64_t t = tid; t < T; t += blockDim.x) {
             if (!vp[t]) {
                 if (exact_t) s_sum[t] = 0.0;
@@ -1807,11 +1853,11 @@ __global__ void wosac_bernoulli_reduce_kernel(
     const bool rc = ref_coll[e];
     const bool ro = ref_off[e];
 
-    out_mat[9 * E + e] = static_cast<double>(c1) / static_cast<double>(R_use);
+    out_mat[9 * E + e] = (R_use > 0) ? (static_cast<double>(c1) / static_cast<double>(R_use)) : CUDART_NAN;
     out_mat[10 * E + e] = rc ? 1.0 : 0.0;
     out_mat[11 * E + e] = log((static_cast<double>(rc ? c1_eff : (R_effective - c1_eff)) + kSmooth) / denom);
 
-    out_mat[12 * E + e] = static_cast<double>(o1) / static_cast<double>(R_use);
+    out_mat[12 * E + e] = (R_use > 0) ? (static_cast<double>(o1) / static_cast<double>(R_use)) : CUDART_NAN;
     out_mat[13 * E + e] = ro ? 1.0 : 0.0;
     out_mat[14 * E + e] = log((static_cast<double>(ro ? o1_eff : (R_effective - o1_eff)) + kSmooth) / denom);
 }
@@ -1979,7 +2025,22 @@ torch::Tensor wosac_kin_disp_hist_reduce_cuda(
     auto f64opts = sx_c.options().dtype(torch::kFloat64);
     auto bopts = sx_c.options().dtype(torch::kBool);
     auto out_mat = torch::empty({15, E}, f64opts);
-    if (E == 0 || T == 0) return out_mat;
+    if (E == 0) return out_mat;
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    double* out_p = out_mat.data_ptr<double>();
+    if (T == 0) {
+        out_mat.narrow(0, 0, 2).zero_();
+        out_mat.narrow(0, 2, 7).fill_(std::numeric_limits<double>::quiet_NaN());
+        const int blocks = static_cast<int>((E + 255) / 256);
+        wosac_bernoulli_reduce_kernel<<<blocks, 256, 0, stream>>>(
+            sc_c.data_ptr<bool>(), rc_c.data_ptr<bool>(),
+            so_c.data_ptr<bool>(), ro_c.data_ptr<bool>(),
+            out_p, E, R_use, R_effective
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return out_mat;
+    }
 
     auto sim_ls = torch::empty({E, R_use, T}, f64opts);
     auto sim_la = torch::empty({E, R_use, T}, f64opts);
@@ -1995,9 +2056,6 @@ torch::Tensor wosac_kin_disp_hist_reduce_cuda(
     auto ev_spd_v = torch::empty({E, T}, bopts);
     auto ev_acc_v = torch::empty({E, T}, bopts);
     auto ev_ttc_v = torch::empty({E, T}, bopts);
-
-    auto stream = at::cuda::getCurrentCUDAStream();
-    double* out_p = out_mat.data_ptr<double>();
 
     // 1. Kinematics + validity masks
     {
@@ -2091,10 +2149,27 @@ torch::Tensor wosac_h2d_copy_cuda(
     auto pin1 = torch::empty({static_cast<int64_t>(chunk_sz)}, pin_opts);
     uint8_t* pins[2] = {pin0.data_ptr<uint8_t>(), pin1.data_ptr<uint8_t>()};
 
-    cudaEvent_t ev[2];
-    C10_CUDA_CHECK(cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming));
-    C10_CUDA_CHECK(cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming));
-    bool ev_armed[2] = {false, false};
+    struct ScopedCudaEventPair {
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        bool created[2] = {false, false};
+        bool armed[2] = {false, false};
+        ~ScopedCudaEventPair() {
+            for (int i = 0; i < 2; ++i) {
+                if (armed[i]) {
+                    cudaEventSynchronize(ev[i]);
+                    armed[i] = false;
+                }
+                if (created[i]) {
+                    cudaEventDestroy(ev[i]);
+                    created[i] = false;
+                }
+            }
+        }
+    } ev_guard;
+    C10_CUDA_CHECK(cudaEventCreateWithFlags(&ev_guard.ev[0], cudaEventDisableTiming));
+    ev_guard.created[0] = true;
+    C10_CUDA_CHECK(cudaEventCreateWithFlags(&ev_guard.ev[1], cudaEventDisableTiming));
+    ev_guard.created[1] = true;
     auto stream = at::cuda::getCurrentCUDAStream();
     const int n_thr = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(4, num_workers)));
 
@@ -2119,19 +2194,25 @@ torch::Tensor wosac_h2d_copy_cuda(
     int slot = 0;
     for (size_t off = 0; off < total_bytes; off += chunk_sz) {
         const size_t cnt = std::min(chunk_sz, total_bytes - off);
-        if (ev_armed[slot]) {
-            C10_CUDA_CHECK(cudaEventSynchronize(ev[slot]));
-            ev_armed[slot] = false;
+        if (ev_guard.armed[slot]) {
+            C10_CUDA_CHECK(cudaEventSynchronize(ev_guard.ev[slot]));
+            ev_guard.armed[slot] = false;
         }
         mt_memcpy(pins[slot], src_p + off, cnt);
         C10_CUDA_CHECK(cudaMemcpyAsync(dst_p + off, pins[slot], cnt, cudaMemcpyHostToDevice, stream));
-        C10_CUDA_CHECK(cudaEventRecord(ev[slot], stream));
-        ev_armed[slot] = true;
+        C10_CUDA_CHECK(cudaEventRecord(ev_guard.ev[slot], stream));
+        ev_guard.armed[slot] = true;
         slot ^= 1;
     }
     for (int i = 0; i < 2; ++i) {
-        if (ev_armed[i]) C10_CUDA_CHECK(cudaEventSynchronize(ev[i]));
-        C10_CUDA_CHECK(cudaEventDestroy(ev[i]));
+        if (ev_guard.armed[i]) {
+            C10_CUDA_CHECK(cudaEventSynchronize(ev_guard.ev[i]));
+            ev_guard.armed[i] = false;
+        }
+        if (ev_guard.created[i]) {
+            C10_CUDA_CHECK(cudaEventDestroy(ev_guard.ev[i]));
+            ev_guard.created[i] = false;
+        }
     }
     return dst;
 }

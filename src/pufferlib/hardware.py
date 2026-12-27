@@ -670,10 +670,13 @@ def _filter_visible_gpus(
         if idx is not None:
             matched = by_index.get(idx)
         else:
-            for g in physical_gpus:
-                if g.uuid and (g.uuid == tok or g.uuid.startswith(tok)):
-                    matched = g
-                    break
+            exact_matches = [g for g in physical_gpus if g.uuid and g.uuid == tok]
+            if exact_matches:
+                matched = exact_matches[0]
+            elif tok.startswith(("GPU-", "MIG-")):
+                prefix_matches = [g for g in physical_gpus if g.uuid and g.uuid.startswith(tok)]
+                if len(prefix_matches) == 1:
+                    matched = prefix_matches[0]
         if matched is None:
             # CUDA runtime stops enumerating at the first invalid entry
             break
@@ -764,9 +767,9 @@ def _probe_gpus_nvidia_smi() -> list[GpuInfo] | None:
         try:
             phys_idx = int(parts[0])
             uuid = parts[1]
-            name = parts[2]
-            total_mib = float(parts[3])
-            free_mib = float(parts[4])
+            total_mib = float(parts[-2])
+            free_mib = float(parts[-1])
+            name = ", ".join(parts[2:-2])
         except ValueError:
             continue
         gpus.append(

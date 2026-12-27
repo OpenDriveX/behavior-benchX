@@ -157,7 +157,9 @@ class DriveBatch:
 
     def close(self):
         """Clean up resources."""
-        binding.vec_close(self.c_envs)
+        if self.c_envs is not None:
+            binding.vec_close(self.c_envs)
+            self.c_envs = None
 
     @classmethod
     def from_env(cls, env: Drive, num_envs: int, ego_agent_idx: int = 0) -> "DriveBatch":

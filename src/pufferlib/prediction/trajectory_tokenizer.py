@@ -521,13 +521,13 @@ def compute_token_data(
         all_codebooks = load_motion_codebook()
         cb_map = all_codebooks.get("_ro_token", all_codebooks["token"])
         type_to_key = {0: "veh", 1: "ped", 2: "cyc"}
-        T_tokens = (positions.shape[1] - shift) // shift + 1
+        T_tokens = (positions.shape[1] - 1) // shift
 
         token_idx_all = torch.zeros(N, T_tokens, dtype=torch.long)
         token_contour_all = torch.zeros(N, T_tokens, 4, 2)
 
         for t_idx, t_key in type_to_key.items():
-            mask = agent_types == t_idx
+            mask = (agent_types <= 0) if t_idx == 0 else (agent_types == t_idx)
             if not np.any(mask):
                 continue
             cb = cb_map[t_key]

@@ -1625,6 +1625,7 @@ int collision_check(Drive *env, int agent_idx) {
     float hw1 = agent->width * 0.5f;
     float c1 = agent->heading_x;
     float s1 = agent->heading_y;
+    float r1 = sqrtf(hl1 * hl1 + hw1 * hw1);
 
     int num_actors = env->num_actors;
     int active_count = env->active_agent_count;
@@ -1639,12 +1640,15 @@ int collision_check(Drive *env, int agent_idx) {
         Entity *entity = &entities[index];
         if (entity->respawn_timestep != -1)
             continue;
+        float hl2 = entity->length * 0.5f;
+        float hw2 = entity->width * 0.5f;
+        float mr = r1 + sqrtf(hl2 * hl2 + hw2 * hw2) + 1e-3f;
         float dx = entity->x - ax;
         float dy = entity->y - ay;
-        if (dx * dx + dy * dy > 225.0f)
+        if (dx * dx + dy * dy > mr * mr)
             continue;
         if (obb_overlap_cs(ax, ay, hl1, hw1, c1, s1,
-                           entity->x, entity->y, entity->length * 0.5f, entity->width * 0.5f,
+                           entity->x, entity->y, hl2, hw2,
                            entity->heading_x, entity->heading_y)) {
             return index;
         }
@@ -1776,7 +1780,6 @@ BBX_DRIVE_TARGET_AVX512 static int bbx_drive_coll_check_soa_avx512(
     const __m512 vay = _mm512_set1_ps(ay);
     const __m512 vr1 = _mm512_set1_ps(r1);
     const __m512 veps = _mm512_set1_ps(1e-3f);
-    const __m512 v225 = _mm512_set1_ps(225.0f);
     for (int i = 0; i < n; i += 16) {
         int rem = n - i;
         __mmask16 kload = (rem >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
@@ -1784,7 +1787,7 @@ BBX_DRIVE_TARGET_AVX512 static int bbx_drive_coll_check_soa_avx512(
         __m512 vdy = _mm512_sub_ps(_mm512_maskz_loadu_ps(kload, soa->y + i), vay);
         __m512 vr = _mm512_maskz_loadu_ps(kload, soa->r + i);
         __m512 vmr = _mm512_add_ps(_mm512_add_ps(vr1, vr), veps);
-        __m512 vmr2 = _mm512_min_ps(v225, _mm512_mul_ps(vmr, vmr));
+        __m512 vmr2 = _mm512_mul_ps(vmr, vmr);
         __m512 vd2 = _mm512_add_ps(_mm512_mul_ps(vdx, vdx), _mm512_mul_ps(vdy, vdy));
         uint32_t m = (uint32_t)_mm512_mask_cmp_ps_mask(kload, vd2, vmr2, _CMP_LE_OQ);
         while (m) {
@@ -1811,13 +1814,12 @@ BBX_DRIVE_TARGET_AVX2 static int bbx_drive_coll_check_soa_avx2(
     const __m256 vay = _mm256_set1_ps(ay);
     const __m256 vr1 = _mm256_set1_ps(r1);
     const __m256 veps = _mm256_set1_ps(1e-3f);
-    const __m256 v225 = _mm256_set1_ps(225.0f);
     for (int i = 0; i < n; i += 8) {
         __m256 vdx = _mm256_sub_ps(_mm256_loadu_ps(soa->x + i), vax);
         __m256 vdy = _mm256_sub_ps(_mm256_loadu_ps(soa->y + i), vay);
         __m256 vr = _mm256_loadu_ps(soa->r + i);
         __m256 vmr = _mm256_add_ps(_mm256_add_ps(vr1, vr), veps);
-        __m256 vmr2 = _mm256_min_ps(v225, _mm256_mul_ps(vmr, vmr));
+        __m256 vmr2 = _mm256_mul_ps(vmr, vmr);
         __m256 vd2 = _mm256_add_ps(_mm256_mul_ps(vdx, vdx), _mm256_mul_ps(vdy, vdy));
         uint32_t m = (uint32_t)_mm256_movemask_ps(_mm256_cmp_ps(vd2, vmr2, _CMP_LE_OQ));
         int rem = n - i;
@@ -1852,27 +1854,52 @@ static inline int collision_check_soa(const PackedCollSoA *soa, Drive *env, int 
     float s1 = agent->heading_y;
     float r1 = sqrtf(hl1 * hl1 + hw1 * hw1);
     int n = soa->count;
+    int hit = -1;
 #if BBX_HAVE_X86_SIMD
     if (bbx_drive_has_avx512() && n >= 16) {
-        return bbx_drive_coll_check_soa_avx512(soa, agent_idx, ax, ay, hl1, hw1, c1, s1, r1);
-    }
-    if (bbx_drive_has_avx2() && n >= 8) {
-        return bbx_drive_coll_check_soa_avx2(soa, agent_idx, ax, ay, hl1, hw1, c1, s1, r1);
-    }
+        hit = bbx_drive_coll_check_soa_avx512(soa, agent_idx, ax, ay, hl1, hw1, c1, s1, r1);
+    } else if (bbx_drive_has_avx2() && n >= 8) {
+        hit = bbx_drive_coll_check_soa_avx2(soa, agent_idx, ax, ay, hl1, hw1, c1, s1, r1);
+    } else
 #endif
-    for (int i = 0; i < n; i++) {
-        int index = soa->idx[i];
-        if (index == agent_idx) continue;
-        float dx = soa->x[i] - ax;
-        float dy = soa->y[i] - ay;
-        float mr = r1 + soa->r[i] + 1e-3f;
-        float mr2 = mr * mr;
-        if (mr2 > 225.0f) mr2 = 225.0f;
-        if (dx * dx + dy * dy > mr2) continue;
-        if (obb_overlap_cs(ax, ay, hl1, hw1, c1, s1,
-                           soa->x[i], soa->y[i], soa->hl[i], soa->hw[i],
-                           soa->hx[i], soa->hy[i])) {
-            return index;
+    {
+        for (int i = 0; i < n; i++) {
+            int index = soa->idx[i];
+            if (index == agent_idx) continue;
+            float dx = soa->x[i] - ax;
+            float dy = soa->y[i] - ay;
+            float mr = r1 + soa->r[i] + 1e-3f;
+            float mr2 = mr * mr;
+            if (dx * dx + dy * dy > mr2) continue;
+            if (obb_overlap_cs(ax, ay, hl1, hw1, c1, s1,
+                               soa->x[i], soa->y[i], soa->hl[i], soa->hw[i],
+                               soa->hx[i], soa->hy[i])) {
+                hit = index;
+                break;
+            }
+        }
+    }
+    if (hit != -1) return hit;
+
+    // Exact overflow fallback when scene has > MAX_AGENTS actors
+    if (n >= MAX_AGENTS && env->num_actors > MAX_AGENTS) {
+        int act_cnt = env->active_agent_count;
+        for (int j = MAX_AGENTS; j < env->num_actors; j++) {
+            int idx = (j < act_cnt) ? env->active_agent_indices[j] : env->static_agent_indices[j - act_cnt];
+            if (idx == -1 || idx == agent_idx) continue;
+            Entity *other = &env->entities[idx];
+            if (other->respawn_timestep != -1) continue;
+            float hl2 = other->length * 0.5f;
+            float hw2 = other->width * 0.5f;
+            float mr = r1 + sqrtf(hl2 * hl2 + hw2 * hw2) + 1e-3f;
+            float dx = other->x - ax;
+            float dy = other->y - ay;
+            if (dx * dx + dy * dy > mr * mr) continue;
+            if (obb_overlap_cs(ax, ay, hl1, hw1, c1, s1,
+                               other->x, other->y, hl2, hw2,
+                               other->heading_x, other->heading_y)) {
+                return idx;
+            }
         }
     }
     return -1;
@@ -1900,7 +1927,6 @@ static inline int collision_check_packed(
         float dy = actors[i].y - ay;
         float mr = r1 + actors[i].r + 1e-3f;
         float mr2 = mr * mr;
-        if (mr2 > 225.0f) mr2 = 225.0f;
         if (dx * dx + dy * dy > mr2)
             continue;
         if (obb_overlap_cs(ax, ay, hl1, hw1, c1, s1,
@@ -3811,6 +3837,24 @@ typedef struct MapCacheShard {
 static MapCacheShard g_map_cache_shards[MAP_CACHE_SHARDS];
 static pthread_once_t g_map_cache_once = PTHREAD_ONCE_INIT;
 
+static void _map_cache_atfork_prepare(void) {
+    for (int s = 0; s < MAP_CACHE_SHARDS; s++) {
+        if (g_map_cache_shards[s].inited) pthread_mutex_lock(&g_map_cache_shards[s].mutex);
+    }
+}
+
+static void _map_cache_atfork_parent(void) {
+    for (int s = MAP_CACHE_SHARDS - 1; s >= 0; s--) {
+        if (g_map_cache_shards[s].inited) pthread_mutex_unlock(&g_map_cache_shards[s].mutex);
+    }
+}
+
+static void _map_cache_atfork_child(void) {
+    for (int s = 0; s < MAP_CACHE_SHARDS; s++) {
+        if (g_map_cache_shards[s].inited) pthread_mutex_init(&g_map_cache_shards[s].mutex, NULL);
+    }
+}
+
 static void _map_cache_init_all(void) {
     for (int s = 0; s < MAP_CACHE_SHARDS; s++) {
         pthread_mutex_init(&g_map_cache_shards[s].mutex, NULL);
@@ -3820,6 +3864,7 @@ static void _map_cache_init_all(void) {
         g_map_cache_shards[s].used = 0;
         g_map_cache_shards[s].clock = 0;
     }
+    pthread_atfork(_map_cache_atfork_prepare, _map_cache_atfork_parent, _map_cache_atfork_child);
 }
 
 static inline void _map_cache_unlink_locked(MapCacheShard *sh, int slot) {
@@ -4279,8 +4324,10 @@ static void _bbx_pool_dispatch(int n, int num_workers, bbx_pfor_fn fn, bbx_pfor_
         }
     }
 
-    // Main thread acts as worker_id = 0
+    // Main thread acts as worker_id = 0; mark thread-local flag to prevent nested pool self-deadlock
+    g_bbx_in_pool_worker = 1;
     _bbx_pool_run_worker(0);
+    g_bbx_in_pool_worker = 0;
 
     // Brief spin wait before condvar sleep for microsecond-scale completion
     if (__atomic_load_n(&g_bbx_pool.remaining, __ATOMIC_ACQUIRE) > 0) {
@@ -4528,8 +4575,12 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         } else { // discrete
             // Interpret action as a single integer: a = accel_idx * num_steer + steer_idx
             int *action_array = (int *)env->actions;
-            int num_steer = sizeof(STEERING_VALUES) / sizeof(STEERING_VALUES[0]);
+            int num_accel = (int)(sizeof(ACCELERATION_VALUES) / sizeof(ACCELERATION_VALUES[0]));
+            int num_steer = (int)(sizeof(STEERING_VALUES) / sizeof(STEERING_VALUES[0]));
+            int max_action = num_accel * num_steer - 1;
             int action_val = action_array[action_idx];
+            if (action_val < 0) action_val = 0;
+            else if (action_val > max_action) action_val = max_action;
             int acceleration_index = action_val / num_steer;
             int steering_index = action_val % num_steer;
             acceleration = ACCELERATION_VALUES[acceleration_index];
@@ -4567,7 +4618,8 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
             float beta = tanh(.5 * tanf(steering));
 
             // New heading
-            float yaw_rate = (signed_speed * cosf(beta) * tanf(steering)) / agent->length;
+            float eff_len = (agent->length > 1e-3f) ? agent->length : 1.0f;
+            float yaw_rate = (signed_speed * cosf(beta) * tanf(steering)) / eff_len;
 
             // New velocity
             float new_vx = signed_speed * cosf(heading + beta);
@@ -4609,8 +4661,12 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         } else { // discrete
             // Interpret action as a single integer: a = long_idx * num_lat + lat_idx
             int *action_array = (int *)env->actions;
-            int num_lat = sizeof(JERK_LAT) / sizeof(JERK_LAT[0]);
+            int num_long = (int)(sizeof(JERK_LONG) / sizeof(JERK_LONG[0]));
+            int num_lat = (int)(sizeof(JERK_LAT) / sizeof(JERK_LAT[0]));
+            int max_action = num_long * num_lat - 1;
             int action_val = action_array[action_idx];
+            if (action_val < 0) action_val = 0;
+            else if (action_val > max_action) action_val = max_action;
             int a_long_idx = action_val / num_lat;
             int a_lat_idx = action_val % num_lat;
             a_long = JERK_LONG[a_long_idx];
@@ -4647,14 +4703,15 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         }
 
         // Calculate new steering angle
+        float wb = (agent->wheelbase > 1e-3f) ? agent->wheelbase : 2.5f;
         float signed_curvature = a_lat_new / fmaxf(v_new * v_new, 1e-5f);
         signed_curvature = copysignf(fmaxf(fabsf(signed_curvature), 1e-5f), signed_curvature);
-        float steering_angle = atanf(signed_curvature * agent->wheelbase);
+        float steering_angle = atanf(signed_curvature * wb);
         float delta_steer = clip(steering_angle - agent->steering_angle, -0.6f * env->dt, 0.6f * env->dt);
         float new_steering_angle = clip(agent->steering_angle + delta_steer, -0.55f, 0.55f);
 
         // Update curvature and accel to account for limited steering
-        signed_curvature = tanf(new_steering_angle) / agent->wheelbase;
+        signed_curvature = tanf(new_steering_angle) / wb;
         a_lat_new = v_new * v_new * signed_curvature;
 
         // Calculate resulting movement using bicycle dynamics
@@ -5361,22 +5418,63 @@ void compute_observations(Drive *env) {
     (void)use_avx2;
 
     // Pack valid actor state once in O(num_actors) into L1-resident contiguous arrays
-    // so the O(N^2) distance scan & partner feature writes avoid 2KB-stride Entity loads.
-    float actor_x[MAX_AGENTS];
-    float actor_y[MAX_AGENTS];
-    float actor_hx[MAX_AGENTS];
-    float actor_hy[MAX_AGENTS];
-    float actor_w_norm[MAX_AGENTS];
-    float actor_l_norm[MAX_AGENTS];
-    float actor_speed_norm[MAX_AGENTS];
-    float actor_type_f[MAX_AGENTS];
-    int actor_indices[MAX_AGENTS];
-    int active_actor_slot[MAX_AGENTS];
+    // (stack fast-path for <= MAX_AGENTS, exact heap fallback when num_actors > MAX_AGENTS).
+    float actor_x_stk[MAX_AGENTS];
+    float actor_y_stk[MAX_AGENTS];
+    float actor_hx_stk[MAX_AGENTS];
+    float actor_hy_stk[MAX_AGENTS];
+    float actor_w_norm_stk[MAX_AGENTS];
+    float actor_l_norm_stk[MAX_AGENTS];
+    float actor_speed_norm_stk[MAX_AGENTS];
+    float actor_type_f_stk[MAX_AGENTS];
+    int actor_indices_stk[MAX_AGENTS];
+    int active_actor_slot_stk[MAX_AGENTS];
+    int cand_slot_stk[MAX_AGENTS];
+    float cand_dist_stk[MAX_AGENTS];
+
+    const int act_cnt = env->active_agent_count;
+    const int cap_actors = (env->num_actors > MAX_AGENTS) ? env->num_actors : MAX_AGENTS;
+    void *actor_heap = NULL;
+    float *actor_x = actor_x_stk;
+    float *actor_y = actor_y_stk;
+    float *actor_hx = actor_hx_stk;
+    float *actor_hy = actor_hy_stk;
+    float *actor_w_norm = actor_w_norm_stk;
+    float *actor_l_norm = actor_l_norm_stk;
+    float *actor_speed_norm = actor_speed_norm_stk;
+    float *actor_type_f = actor_type_f_stk;
+    int *actor_indices = actor_indices_stk;
+    int *active_actor_slot = active_actor_slot_stk;
+    int *cand_slot = cand_slot_stk;
+    float *cand_dist = cand_dist_stk;
+    int actor_cap_eff = MAX_AGENTS;
+    if (env->num_actors > MAX_AGENTS) {
+        size_t ncap = (size_t)cap_actors;
+        size_t bytes = ncap * (9 * sizeof(float) + 3 * sizeof(int));
+        actor_heap = malloc(bytes);
+        if (actor_heap) {
+            float *fp = (float *)actor_heap;
+            actor_x = fp; fp += ncap;
+            actor_y = fp; fp += ncap;
+            actor_hx = fp; fp += ncap;
+            actor_hy = fp; fp += ncap;
+            actor_w_norm = fp; fp += ncap;
+            actor_l_norm = fp; fp += ncap;
+            actor_speed_norm = fp; fp += ncap;
+            actor_type_f = fp; fp += ncap;
+            cand_dist = fp; fp += ncap;
+            int *ip = (int *)fp;
+            actor_indices = ip; ip += ncap;
+            active_actor_slot = ip; ip += ncap;
+            cand_slot = ip;
+            actor_cap_eff = cap_actors;
+        }
+    }
+
     int valid_actor_count = 0;
     float actor_min_x = INFINITY, actor_max_x = -INFINITY;
     float actor_min_y = INFINITY, actor_max_y = -INFINITY;
-    const int act_cnt = env->active_agent_count;
-    for (int j = 0; j < env->num_actors && j < MAX_AGENTS; j++) {
+    for (int j = 0; j < env->num_actors && j < actor_cap_eff; j++) {
         if (j < act_cnt) active_actor_slot[j] = -1;
         int index = (j < act_cnt)
                         ? env->active_agent_indices[j]
@@ -5384,7 +5482,7 @@ void compute_observations(Drive *env) {
         if (index == -1) continue;
         Entity *e = &env->entities[index];
         if (e->type > 3) {
-            for (int r = j + 1; r < act_cnt && r < MAX_AGENTS; r++) active_actor_slot[r] = -1;
+            for (int r = j + 1; r < act_cnt && r < actor_cap_eff; r++) active_actor_slot[r] = -1;
             break;
         }
         if (e->x == INVALID_POSITION || e->removed || e->respawn_timestep != -1) continue;
@@ -5422,6 +5520,7 @@ void compute_observations(Drive *env) {
         }
         if (early_zero) {
             memset(&observations[target_i][0], 0, (size_t)max_obs * sizeof(float));
+            if (actor_heap) free(actor_heap);
             return;
         }
         i_start = target_i;
@@ -5464,7 +5563,7 @@ void compute_observations(Drive *env) {
         float cos_heading = ego_entity->heading_x;
         float sin_heading = ego_entity->heading_y;
         float ego_speed_norm;
-        if (i < MAX_AGENTS && active_actor_slot[i] >= 0) {
+        if (i < actor_cap_eff && active_actor_slot[i] >= 0) {
             ego_speed_norm = actor_speed_norm[active_actor_slot[i]];
         } else {
             float speed_magnitude = sqrtf(ego_entity->vx * ego_entity->vx + ego_entity->vy * ego_entity->vy);
@@ -5503,8 +5602,6 @@ void compute_observations(Drive *env) {
         // Collect candidate partners with distances, then sort top max_obs_partners by distance
         int obs_idx = ego_dim;
         int num_candidates = 0;
-        int cand_slot[MAX_AGENTS];
-        float cand_dist[MAX_AGENTS];
 
         if (ego_entity->respawn_timestep == -1 && valid_actor_count > 0 &&
             !(ex0 < actor_min_x - 50.01f || ex0 > actor_max_x + 50.01f ||
@@ -5730,6 +5827,9 @@ void compute_observations(Drive *env) {
         _mm_sfence();
     }
 #endif
+    if (actor_heap) {
+        free(actor_heap);
+    }
 }
 
 void sample_new_goal(Drive *env, int agent_idx) {
@@ -5984,6 +6084,10 @@ struct EntitySnapshot {
     float vx, vy, vz;
     float heading, heading_x, heading_y;
     int collision_state;
+    int collided_with_index;
+    float collision_x, collision_y;
+    float collision_other_x, collision_other_y;
+    int active_agent;
     int valid;
     int respawn_timestep;
     int respawn_count;
@@ -6001,6 +6105,7 @@ struct EntitySnapshot {
     float metrics_array[5];
     float goal_position_x;
     float goal_position_y;
+    float goal_position_z;
     int movement_mode;
     int current_lane_idx;
 
@@ -6071,6 +6176,12 @@ static DriveSnapshot* create_snapshot_ex(Drive* env, int save_obs) {
         es->heading_x = e->heading_x;
         es->heading_y = e->heading_y;
         es->collision_state = e->collision_state;
+        es->collided_with_index = e->collided_with_index;
+        es->collision_x = e->collision_x;
+        es->collision_y = e->collision_y;
+        es->collision_other_x = e->collision_other_x;
+        es->collision_other_y = e->collision_other_y;
+        es->active_agent = e->active_agent;
         es->valid = e->valid;
         es->respawn_timestep = e->respawn_timestep;
         es->respawn_count = e->respawn_count;
@@ -6097,6 +6208,7 @@ static DriveSnapshot* create_snapshot_ex(Drive* env, int save_obs) {
         es->creward_goal_speed         = e->creward_goal_speed;
         es->goal_position_x = e->goal_position_x;
         es->goal_position_y = e->goal_position_y;
+        es->goal_position_z = e->goal_position_z;
         es->movement_mode = e->movement_mode;
         es->current_lane_idx = e->current_lane_idx;
         es->idm_target_velocity = e->idm_target_velocity;
@@ -6174,6 +6286,12 @@ static void snapshot_refresh_no_obs(DriveSnapshot* snapshot, Drive* env) {
         es->heading_x = e->heading_x;
         es->heading_y = e->heading_y;
         es->collision_state = e->collision_state;
+        es->collided_with_index = e->collided_with_index;
+        es->collision_x = e->collision_x;
+        es->collision_y = e->collision_y;
+        es->collision_other_x = e->collision_other_x;
+        es->collision_other_y = e->collision_other_y;
+        es->active_agent = e->active_agent;
         es->valid = e->valid;
         es->respawn_timestep = e->respawn_timestep;
         es->respawn_count = e->respawn_count;
@@ -6200,6 +6318,7 @@ static void snapshot_refresh_no_obs(DriveSnapshot* snapshot, Drive* env) {
         es->creward_goal_speed         = e->creward_goal_speed;
         es->goal_position_x = e->goal_position_x;
         es->goal_position_y = e->goal_position_y;
+        es->goal_position_z = e->goal_position_z;
         es->movement_mode = e->movement_mode;
         es->current_lane_idx = e->current_lane_idx;
         es->idm_target_velocity = e->idm_target_velocity;
@@ -6255,6 +6374,12 @@ static void restore_snapshot_ex(Drive* env, DriveSnapshot* snapshot, int restore
         e->heading_x = es->heading_x;
         e->heading_y = es->heading_y;
         e->collision_state = es->collision_state;
+        e->collided_with_index = es->collided_with_index;
+        e->collision_x = es->collision_x;
+        e->collision_y = es->collision_y;
+        e->collision_other_x = es->collision_other_x;
+        e->collision_other_y = es->collision_other_y;
+        e->active_agent = es->active_agent;
         e->valid = es->valid;
         e->respawn_timestep = es->respawn_timestep;
         e->respawn_count = es->respawn_count;
@@ -6281,6 +6406,7 @@ static void restore_snapshot_ex(Drive* env, DriveSnapshot* snapshot, int restore
         e->creward_goal_speed         = es->creward_goal_speed;
         e->goal_position_x = es->goal_position_x;
         e->goal_position_y = es->goal_position_y;
+        e->goal_position_z = es->goal_position_z;
         e->movement_mode = es->movement_mode;
         e->current_lane_idx = es->current_lane_idx;
         e->idm_target_velocity = es->idm_target_velocity;
@@ -6305,24 +6431,36 @@ static void restore_snapshot_ex(Drive* env, DriveSnapshot* snapshot, int restore
         memcpy(e->metrics_array, es->metrics_array, 5 * sizeof(float));
     }
 
+    int act_restore = env->active_agent_count;
+    if (act_restore > snapshot->active_agent_count) act_restore = snapshot->active_agent_count;
+
     // Restore logs
-    if (snapshot->logs && env->logs && env->active_agent_count > 0) {
-        memcpy(env->logs, snapshot->logs, (size_t)env->active_agent_count * sizeof(Log));
+    if (snapshot->logs && env->logs && act_restore > 0) {
+        memcpy(env->logs, snapshot->logs, (size_t)act_restore * sizeof(Log));
     }
 
     // Restore observations
     if (restore_obs && snapshot->observations && env->observations && snapshot->obs_size > 0) {
-        memcpy(env->observations, snapshot->observations, (size_t)snapshot->obs_size * sizeof(float));
+        int ego_dim = (env->dynamics_model == JERK || env->emit_jerk_ego_obs) ? EGO_FEATURES_JERK : EGO_FEATURES_CLASSIC;
+        int gs_extra = env->include_global_state ? GLOBAL_STATE_FEATURES : 0;
+        int creward_dim = env->reward_conditioning ? CREWARD_FEATURES : 0;
+        int obs_per_agent = ego_dim + PARTNER_FEATURES * env->max_obs_partners
+            + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS + creward_dim + gs_extra;
+        int env_obs_size = env->active_agent_count * obs_per_agent;
+        int copy_obs = (snapshot->obs_size < env_obs_size) ? snapshot->obs_size : env_obs_size;
+        if (copy_obs > 0) {
+            memcpy(env->observations, snapshot->observations, (size_t)copy_obs * sizeof(float));
+        }
     }
 
     // Restore rewards
-    if (snapshot->rewards && env->rewards && env->active_agent_count > 0) {
-        memcpy(env->rewards, snapshot->rewards, (size_t)env->active_agent_count * sizeof(float));
+    if (snapshot->rewards && env->rewards && act_restore > 0) {
+        memcpy(env->rewards, snapshot->rewards, (size_t)act_restore * sizeof(float));
     }
 
     // Restore terminals
-    if (snapshot->terminals && env->terminals && env->active_agent_count > 0) {
-        memcpy(env->terminals, snapshot->terminals, (size_t)env->active_agent_count * sizeof(unsigned char));
+    if (snapshot->terminals && env->terminals && act_restore > 0) {
+        memcpy(env->terminals, snapshot->terminals, (size_t)act_restore * sizeof(unsigned char));
     }
 }
 
@@ -8609,6 +8747,7 @@ void c_step(Drive *env) {
                 int agent_idx = env->active_agent_indices[i];
                 Entity *cur = &env->entities[agent_idx];
                 cur->collision_state = 0;
+                cur->metrics_array[REACHED_GOAL_IDX] = 0.0f;
                 if (cur->removed == 1 || cur->stopped == 1) {
                     env->terminals[i] = 1;
                     continue;
@@ -8740,6 +8879,9 @@ void c_step(Drive *env) {
             cur->metrics_array[REACHED_GOAL_IDX] = 0.0f;
             int need_coll = (env->collision_behavior == STOP_AGENT || env->collision_behavior == REMOVE_AGENT);
             int need_offr = (env->offroad_behavior == STOP_AGENT || env->offroad_behavior == REMOVE_AGENT);
+            if (need_offr) {
+                map_asset_ensure_grid(env);
+            }
             int collided = 0;
             if (need_coll || need_offr) {
                 if (collision_check_soa(&coll_soa, env, agent_idx) != -1) {

@@ -670,7 +670,7 @@ class WaymoBinaryDataset(Dataset):
                 vel_np[valid_rows] = vel_np[r_idx, fill_idx]
 
                 two_pi = 2.0 * math.pi
-                dh_all = np.abs(head_np[valid_rows, 1:] - head_np[valid_rows, :-1]).astype(np.float64)
+                dh_all = np.fmod(np.abs(head_np[valid_rows, 1:] - head_np[valid_rows, :-1]).astype(np.float64), two_pi)
                 dh_all = np.minimum(dh_all, two_pi - dh_all)
                 jump_mask = (dh_all > 1.0).any(axis=1)
                 for row_i in valid_rows[jump_mask]:
@@ -682,7 +682,7 @@ class WaymoBinaryDataset(Dataset):
                     for t_idx in vt[1:]:
                         ti = int(t_idx)
                         cur_h = float(h_row[ti])
-                        hdiff = abs(float(np.float32(cur_h) - np.float32(prev_h)))
+                        hdiff = math.fmod(abs(float(np.float32(cur_h) - np.float32(prev_h))), two_pi)
                         hdiff = min(hdiff, two_pi - hdiff)
                         if hdiff > 1.0:
                             h_row[ti] = prev_h
