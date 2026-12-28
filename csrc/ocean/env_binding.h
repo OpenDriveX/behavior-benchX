@@ -990,6 +990,24 @@ static PyObject *vec_get_road_edge_counts(PyObject *self, PyObject *args) {
     return Py_BuildValue("(ii)", total_polylines, total_points);
 }
 
+static PyObject *vec_get_road_edge_counts_per_env(PyObject *self, PyObject *args) {
+    VecEnv *vec = unpack_vecenv(args);
+    if (!vec)
+        return NULL;
+
+    npy_intp dims[1] = {(npy_intp)vec->num_envs};
+    PyObject *out = PyArray_SimpleNew(1, dims, NPY_INT32);
+    if (!out)
+        return NULL;
+    int32_t *dst = (int32_t *)PyArray_DATA((PyArrayObject *)out);
+    for (int i = 0; i < vec->num_envs; i++) {
+        int np = 0, tp = 0;
+        c_get_road_edge_counts((Drive *)vec->envs[i], &np, &tp);
+        dst[i] = (int32_t)np;
+    }
+    return out;
+}
+
 #ifdef BBX_DRIVE_PARALLEL_FOR
 typedef struct BbxVecRoadEdgesCtx {
     Drive **envs;
@@ -1200,6 +1218,8 @@ static PyMethodDef methods[] = {
      "Get ground truth trajectories from vectorized env"},
     {"vec_get_road_edge_counts", vec_get_road_edge_counts, METH_VARARGS,
      "Get road edge polyline counts from vectorized env"},
+    {"vec_get_road_edge_counts_per_env", vec_get_road_edge_counts_per_env, METH_VARARGS,
+     "Get per-sub-environment road edge polyline counts from vectorized env"},
     {"vec_get_road_edge_polylines", vec_get_road_edge_polylines, METH_VARARGS,
      "Get road edge polylines from vectorized env"},
     {"vec_get_all_road_counts", vec_get_all_road_counts, METH_VARARGS,

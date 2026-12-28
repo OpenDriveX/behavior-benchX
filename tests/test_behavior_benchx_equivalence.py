@@ -1925,6 +1925,136 @@ def test_wosac_duplicate_scenario_id_warning_no_mutation(caplog):
     assert caplog.text == ""
 
 
+def test_wosac_disambiguate_duplicate_scenario_ids_matches_single_map_eval(tmp_path: Path, monkeypatch):
+    """Verify disambiguate_duplicate_scenario_ids separates colliding header scenario_id=0 maps identically to single-map eval."""
+    from pufferlib.evaluation.config import ActionConfig
+    from pufferlib.ocean.benchmark import eval_realism
+    from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator
+    from pufferlib.ocean.drive.drive import Drive, save_map_binary
+
+    def _make_map(shift_x: float, speed: float) -> dict:
+        t = np.arange(91, dtype=np.float32) * 0.1
+        return {
+            "metadata": {
+                "sdc_track_index": 0,
+                "tracks_to_predict": [{"track_index": 0}, {"track_index": 1}],
+            },
+            "objects": [
+                {
+                    "id": 10,
+                    "type": "vehicle",
+                    "position": [{"x": float(shift_x + speed * ti), "y": 0.0, "z": 0.0} for ti in t],
+                    "velocity": [{"x": float(speed), "y": 0.0, "z": 0.0} for _ in t],
+                    "heading": [0.0] * 91,
+                    "valid": [1] * 91,
+                    "length": 4.5,
+                    "width": 2.0,
+                    "height": 1.5,
+                    "goalPosition": {"x": float(shift_x + speed * 9.0), "y": 0.0, "z": 0.0},
+                    "mark_as_expert": False,
+                },
+                {
+                    "id": 20,
+                    "type": "vehicle",
+                    "position": [{"x": float(shift_x + 15.0 + speed * 0.9 * ti), "y": 3.5, "z": 0.0} for ti in t],
+                    "velocity": [{"x": float(speed * 0.9), "y": 0.0, "z": 0.0} for _ in t],
+                    "heading": [0.0] * 91,
+                    "valid": [1] * 91,
+                    "length": 4.5,
+                    "width": 2.0,
+                    "height": 1.5,
+                    "goalPosition": {"x": float(shift_x + 15.0 + speed * 8.1), "y": 3.5, "z": 0.0},
+                    "mark_as_expert": False,
+                },
+            ],
+            "roads": [
+                {
+                    "id": 99,
+                    "type": "lane",
+                    "geometry": [{"x": float(shift_x + k * 5.0), "y": 0.0, "z": 0.0} for k in range(25)],
+                    "exit_lanes": [],
+                },
+                {
+                    "id": 100,
+                    "type": "road_edge",
+                    "geometry": [{"x": float(shift_x - 10.0), "y": -5.0, "z": 0.0}, {"x": float(shift_x + 120.0), "y": -5.0, "z": 0.0}],
+                },
+                {
+                    "id": 101,
+                    "type": "road_edge",
+                    "geometry": [{"x": float(shift_x - 10.0), "y": 8.5, "z": 0.0}, {"x": float(shift_x + 120.0), "y": 8.5, "z": 0.0}],
+                },
+            ],
+        }
+
+    # 1. Colliding split: all 3 maps store unique_map_id = 0 (like upstream pufferinter / interactive1k)
+    dup_dir = tmp_path / "pufferinter"
+    dup_dir.mkdir(parents=True)
+    # 2. Clean split: distinct unique_map_ids = 1000, 1001, 1002 (must remain untouched no-op)
+    ok_dir = tmp_path / "pufferrandom"
+    ok_dir.mkdir(parents=True)
+    for idx, (sx, spd) in enumerate([(0.0, 5.0), (50.0, 7.0), (100.0, 4.0)]):
+        mdata = _make_map(sx, spd)
+        save_map_binary(mdata, str(dup_dir / f"map_{idx:06d}.bin"), unique_map_id=0, trajectory_length=91)
+        save_map_binary(mdata, str(ok_dir / f"map_{idx:06d}.bin"), unique_map_id=1000 + idx, trajectory_length=91)
+
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(tmp_path))
+    realism_ini = os.path.join(eval_realism._CONFIG_DIR, "realism.ini")
+    ev = WOSACEvaluator({"eval": {"wosac_init_steps": 10, "wosac_num_rollouts": 4, "num_workers": 1}, "train": {"device": "cpu"}})
+    common_kw = dict(
+        control_mode="control_wosac",
+        init_mode="create_all_valid",
+        init_steps=10,
+        episode_length=91,
+        action_type="continuous",
+        goal_behavior=2,
+        collision_behavior=0,
+        offroad_behavior=0,
+        max_controlled_agents=-1,
+        ini_file=realism_ini,
+    )
+
+    # Reference: evaluate each colliding map individually
+    single_scores = {}
+    for mid in range(3):
+        env_s = Drive(num_maps=1, num_agents=20, split="pufferinter", map_id=mid, use_all_maps=False, **common_kw)
+        try:
+            gt_s, sim_s, sv_s, st_s, re_s = eval_realism._evaluate_batch(env_s, "idm", {}, ActionConfig(), 4, 81, 91)
+            df_s = eval_realism._compute_and_collect(ev, gt_s, sim_s, sv_s, st_s, re_s, 4)
+            single_scores[mid] = df_s.iloc[0]
+        finally:
+            env_s.close()
+
+    # Batched colliding split WITH disambiguation -> must match per-map single evaluation identically
+    env_b = Drive(num_maps=3, num_agents=60, split="pufferinter", use_all_maps=True, **common_kw)
+    try:
+        gt_b, sim_b, sv_b, st_b, re_b = eval_realism._evaluate_batch(env_b, "idm", {}, ActionConfig(), 4, 81, 91)
+        assert sorted(set(gt_b["scenario_id"].reshape(-1).tolist())) == [0]
+        changed = eval_realism.disambiguate_duplicate_scenario_ids(env_b, gt_b, re_b)
+        assert changed is True
+        assert sorted(set(gt_b["scenario_id"].reshape(-1).tolist())) == [0, 1, 2]
+        assert sorted(set(re_b["scenario_id"].reshape(-1).tolist())) == [0, 1, 2]
+        df_b = eval_realism._compute_and_collect(ev, gt_b, sim_b, sv_b, st_b, re_b, 4)
+        assert len(df_b) == 3
+        for mid in range(3):
+            for col in ("realism_meta_score", "ade", "min_ade", "likelihood_distance_to_road_edge", "likelihood_distance_to_nearest_object"):
+                assert abs(float(df_b.loc[mid, col]) - float(single_scores[mid][col])) < 1e-6
+    finally:
+        env_b.close()
+
+    # Clean distinct-ID split -> strict no-op, preserves original IDs [1000, 1001, 1002]
+    env_ok = Drive(num_maps=3, num_agents=60, split="pufferrandom", use_all_maps=True, **common_kw)
+    try:
+        gt_ok, _, _, _, re_ok = eval_realism._evaluate_batch(env_ok, "idm", {}, ActionConfig(), 2, 81, 91)
+        gt_before = gt_ok["scenario_id"].copy()
+        re_before = re_ok["scenario_id"].copy()
+        assert eval_realism.disambiguate_duplicate_scenario_ids(env_ok, gt_ok, re_ok) is False
+        assert np.array_equal(gt_ok["scenario_id"], gt_before)
+        assert np.array_equal(re_ok["scenario_id"], re_before)
+    finally:
+        env_ok.close()
+
+
 def test_eval_realism_ppo_family_refactor_bit_exact(tmp_path: Path):
     """Verify deduplicated _run_ppo_family_rollouts matches inline discrete PPO stepping bit-for-bit."""
     import pufferlib.pytorch

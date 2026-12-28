@@ -834,6 +834,10 @@ class Drive(pufferlib.PufferEnv):
 
         return trajectories
 
+    def get_road_edge_counts_per_env(self):
+        """Return 1D int32 array of ROAD_EDGE polyline counts per loaded sub-environment."""
+        return binding.vec_get_road_edge_counts_per_env(self.c_envs)
+
     def get_road_edge_polylines(self):
         """Get road edge polylines for all scenarios.
 

@@ -1157,6 +1157,7 @@ def collect_custom_policy_rollouts(
     sim_steps: int = 81,
     *,
     requires_observations: bool | None = None,
+    disambiguate_scenario_ids: bool = True,
 ):
     """Collect multi-rollout WOSAC trajectories for an external custom policy.
 
@@ -1330,6 +1331,9 @@ def collect_custom_policy_rollouts(
                         obs, _, _, _, _ = env.step(actions)
 
                     map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
+
+        if disambiguate_scenario_ids:
+            disambiguate_duplicate_scenario_ids(env, gt, road_edges)
 
         return gt, map_sim, map_sim_valid, agent_state, road_edges
     finally:
@@ -1775,6 +1779,111 @@ def _warn_duplicate_scenario_ids(gt, num_envs: int) -> bool:
     return False
 
 
+def disambiguate_duplicate_scenario_ids(env, gt: dict, road_edges: dict) -> bool:
+    """Reassign per-map scenario_ids when distinct loaded maps share colliding header IDs.
+
+    Upstream ``pufferinter`` (``interactive1k``) binary maps store ``scenario_id = 0`` in
+    every file header. Without disambiguation, ``WOSACEvaluator`` groups by
+    ``np.unique(scenario_id)``, merging all loaded maps into one bogus scenario and
+    triggering ``O(N^2)`` interaction memory growth (24 GiB OOM at ~50 maps in upstream).
+
+    When loaded maps already carry distinct per-env ``scenario_id`` values (e.g.
+    ``random1k``, ``training``, ``validation``), this function is a strict no-op and
+    returns ``False``. Otherwise it assigns each sub-environment a unique deterministic
+    ID (``env.map_ids[i]`` when unique, else ``i``) consistently across both ``gt`` and
+    ``road_edges`` so batch evaluation matches single-map evaluation identically.
+    """
+    num_envs = int(getattr(env, "num_envs", 0))
+    if num_envs <= 1 or not isinstance(gt, dict) or "scenario_id" not in gt:
+        return False
+
+    agent_offsets = getattr(env, "agent_offsets", None)
+    if agent_offsets is None or len(agent_offsets) != num_envs + 1:
+        _warn_duplicate_scenario_ids(gt, num_envs)
+        return False
+
+    gt_sids = np.asarray(gt["scenario_id"])
+    gt_sids_1d = gt_sids.reshape(-1)
+    if gt_sids_1d.size != int(agent_offsets[-1]):
+        _warn_duplicate_scenario_ids(gt, num_envs)
+        return False
+
+    seen_sids: set[int] = set()
+    has_collision = False
+    for i in range(num_envs):
+        a0 = int(agent_offsets[i])
+        a1 = int(agent_offsets[i + 1])
+        if a1 <= a0:
+            continue
+        env_sids = np.unique(gt_sids_1d[a0:a1])
+        for sid in env_sids.tolist():
+            sid_i = int(sid)
+            if sid_i in seen_sids:
+                has_collision = True
+                break
+            seen_sids.add(sid_i)
+        if has_collision:
+            break
+
+    if not has_collision:
+        return False
+
+    if not isinstance(road_edges, dict) or "scenario_id" not in road_edges:
+        _warn_duplicate_scenario_ids(gt, num_envs)
+        return False
+    get_re_counts = getattr(env, "get_road_edge_counts_per_env", None)
+    if not callable(get_re_counts):
+        _warn_duplicate_scenario_ids(gt, num_envs)
+        return False
+
+    re_counts = np.asarray(get_re_counts(), dtype=np.int64).reshape(-1)
+    re_sids = np.asarray(road_edges["scenario_id"])
+    re_sids_1d = re_sids.reshape(-1)
+    if re_counts.size != num_envs or int(re_counts.sum()) != re_sids_1d.size:
+        _warn_duplicate_scenario_ids(gt, num_envs)
+        return False
+
+    raw_map_ids = getattr(env, "map_ids", None)
+    if (
+        raw_map_ids is not None
+        and len(raw_map_ids) == num_envs
+        and len({int(m) for m in raw_map_ids}) == num_envs
+    ):
+        assigned_ids = [int(m) for m in raw_map_ids]
+    else:
+        assigned_ids = list(range(num_envs))
+
+    new_gt_sids = np.array(gt_sids, copy=True)
+    new_gt_1d = new_gt_sids.reshape(-1)
+    new_re_sids = np.array(re_sids, copy=True)
+    new_re_1d = new_re_sids.reshape(-1)
+
+    re_off = 0
+    for i in range(num_envs):
+        sid_i = assigned_ids[i]
+        a0 = int(agent_offsets[i])
+        a1 = int(agent_offsets[i + 1])
+        if a1 > a0:
+            new_gt_1d[a0:a1] = sid_i
+        re_n = int(re_counts[i])
+        if re_n > 0:
+            new_re_1d[re_off : re_off + re_n] = sid_i
+            re_off += re_n
+
+    gt["scenario_id"] = new_gt_sids
+    road_edges["scenario_id"] = new_re_sids
+
+    log.warning(
+        "Disambiguated colliding header scenario_ids across %d loaded maps (only %d unique "
+        "header value(s)) into unique per-map scenario_ids so unrelated maps are evaluated "
+        "independently. Pass --realism.disambiguate-duplicate-scenario-ids False to preserve "
+        "legacy upstream cross-map merging.",
+        num_envs,
+        int(np.unique(gt_sids_1d).size),
+    )
+    return True
+
+
 def _compute_and_collect(evaluator, gt, sim, sim_valid, agent_state, road_edges, num_rollouts):
     """Apply sim_valid masking to GT, compute WOSAC metrics, return DataFrame."""
     n_excluded = None
@@ -2150,6 +2259,9 @@ def main():
     viz = str(realism_cfg.get("viz", "False")).lower() in ("true", "1", "yes")
     viz_maps = int(realism_cfg.get("viz_maps", 5))
     eval_mode = str(realism_cfg.get("eval_mode", "closed_loop"))
+    disambiguate_dup_sids = str(
+        realism_cfg.get("disambiguate_duplicate_scenario_ids", "True")
+    ).lower() in ("true", "1", "yes")
 
     # For open_loop prediction: use init_steps=0 so GT covers full 91 steps (0-90).
     # The model expects steps 0-10 as history, not steps 10-20.
@@ -2337,7 +2449,10 @@ def main():
         log.error("Unknown eval_mode: %s (expected: closed_loop, open_loop, ground_truth)", eval_mode)
         sys.exit(1)
 
-    _warn_duplicate_scenario_ids(gt, env.num_envs)
+    if disambiguate_dup_sids:
+        disambiguate_duplicate_scenario_ids(env, gt, road_edges)
+    else:
+        _warn_duplicate_scenario_ids(gt, env.num_envs)
     results = _compute_and_collect(
         evaluator, gt, sim, sim_valid, agent_state, road_edges, num_rollouts,
     )
