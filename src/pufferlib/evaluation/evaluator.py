@@ -519,10 +519,11 @@ class Evaluator:
             return self.ego_planner_factory(
                 env, self.config.action_config, other_planner, ego_agent_idx
             )
-        cfg, p_type, wpath = spec
+        cfg, p_type, wpath, sub_sig = spec
         cache_key = (
             p_type,
             wpath,
+            sub_sig,
             getattr(env, "dynamics_model", "classic"),
             bool(getattr(env, "emit_jerk_ego_obs", False)),
             bool(getattr(env, "reward_conditioning", False)),
@@ -563,10 +564,11 @@ class Evaluator:
         spec = extract_shareable_registry_spec(self.other_planner_factory, "traffic")
         if spec is None:
             return self.other_planner_factory(env, self.config.action_config, ego_agent_idx)
-        cfg, t_type, wpath = spec
+        cfg, t_type, wpath, sub_sig = spec
         cache_key = (
             t_type,
             wpath,
+            sub_sig,
             getattr(env, "dynamics_model", "classic"),
             bool(getattr(env, "emit_jerk_ego_obs", False)),
             bool(getattr(env, "reward_conditioning", False)),
@@ -1873,6 +1875,7 @@ class Evaluator:
                             step_i, act_list, sub_views, other_selectors, is_discrete, self._assign_other_actions
                         ):
                             return
+                        traffic_adapter.sync_state_to_planners(other_planners, act_list)
                         traffic_adapter = None
                     for ii in act_list:
                         om_i = other_selectors[ii]
@@ -1934,13 +1937,14 @@ class Evaluator:
                                 active_mask[fi] = 0
                                 failed_slots.add(fi)
                                 sub_views[fi].actions.fill(neutral_fill)
+                            for i in sa_slots:
+                                sub_views[i].tick = step_idx
                             if not other_is_c_native:
                                 _step_other_traffic(step_idx, sa_slots)
                             for k_sa, i in enumerate(sa_slots):
                                 if i in failed_slots:
                                     continue
                                 sv = sub_views[i]
-                                sv.tick = step_idx
                                 sv.actions[ego_action_list[i]] = ego_acts_b[k_sa]
                                 plan_time_ms[i] += per_env_ms
                             if not active_mask.any():
@@ -1954,6 +1958,7 @@ class Evaluator:
                     elif policy_adapter is not None:
                         pa_res = policy_adapter.step(step_idx, active_indices, ego_obs_buf)
                         if pa_res is None:
+                            policy_adapter.sync_state_to_planners(ego_planners, active_indices)
                             policy_adapter = None
                             ego_obs_buf = None
                             _ego_obs_pin_ref = None

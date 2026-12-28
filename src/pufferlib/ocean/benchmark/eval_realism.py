@@ -734,12 +734,17 @@ def _run_ppo_family_rollouts(
         cont_actions_buf = np.empty((total_agents, 2), dtype=np.float32)
 
     is_cuda = ppo_device.type == "cuda"
+    multi_chunk = total_agents > ppo_batch_size
+    n_pin_slots = 2 if multi_chunk else 1
     ob_dev_buf = None
-    ob_pin_buf = None
-    ob_pin_np = None
+    ob_pin_bufs = None
+    ob_pin_nps = None
+    ob_pin_events = None
+    ob_pin_used = [False] * n_pin_slots
+    ob_pin_slot = 0
 
     def _to_policy_device(obs_slice: np.ndarray) -> torch.Tensor:
-        nonlocal ob_dev_buf, ob_pin_buf, ob_pin_np
+        nonlocal ob_dev_buf, ob_pin_bufs, ob_pin_nps, ob_pin_events, ob_pin_used, ob_pin_slot
         if not is_cuda:
             if (
                 isinstance(obs_slice, np.ndarray)
@@ -755,15 +760,32 @@ def _run_ppo_family_rollouts(
             if ob_dev_buf is None or ob_dev_buf.shape != (max_rows, feat_dim):
                 ob_dev_buf = torch.empty((max_rows, feat_dim), dtype=torch.float32, device=ppo_device)
                 try:
-                    ob_pin_buf = torch.empty((max_rows, feat_dim), dtype=torch.float32, pin_memory=True)
-                    ob_pin_np = ob_pin_buf.numpy()
+                    ob_pin_bufs = [
+                        torch.empty((max_rows, feat_dim), dtype=torch.float32, pin_memory=True)
+                        for _ in range(n_pin_slots)
+                    ]
+                    ob_pin_nps = [b.numpy() for b in ob_pin_bufs]
+                    ob_pin_events = (
+                        [torch.cuda.Event() for _ in range(n_pin_slots)] if multi_chunk else None
+                    )
+                    ob_pin_used = [False] * n_pin_slots
+                    ob_pin_slot = 0
                 except Exception:
-                    ob_pin_buf = None
-                    ob_pin_np = None
-            if ob_pin_buf is not None and n_rows <= ob_dev_buf.shape[0]:
-                ob_pin_np[:n_rows] = obs_slice
+                    ob_pin_bufs = None
+                    ob_pin_nps = None
+                    ob_pin_events = None
+            if ob_pin_bufs is not None and n_rows <= ob_dev_buf.shape[0]:
+                slot = ob_pin_slot
+                if multi_chunk:
+                    ob_pin_slot = (slot + 1) % n_pin_slots
+                    if ob_pin_used[slot]:
+                        ob_pin_events[slot].synchronize()
+                ob_pin_nps[slot][:n_rows] = obs_slice
                 dst = ob_dev_buf[:n_rows]
-                dst.copy_(ob_pin_buf[:n_rows], non_blocking=True)
+                dst.copy_(ob_pin_bufs[slot][:n_rows], non_blocking=True)
+                if multi_chunk:
+                    ob_pin_events[slot].record()
+                    ob_pin_used[slot] = True
                 return dst
             if n_rows <= ob_dev_buf.shape[0]:
                 src = (
@@ -779,7 +801,7 @@ def _run_ppo_family_rollouts(
     info_logging = log.isEnabledFor(logging.INFO)
     thread_ctx = (
         scoped_wavefront_torch_threads(commit_nw)
-        if not is_cuda and commit_nw > 1
+        if not is_cuda
         else contextlib.nullcontext()
     )
     with thread_ctx:

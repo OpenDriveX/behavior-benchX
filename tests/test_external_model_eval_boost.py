@@ -897,8 +897,10 @@ def test_wavefront_traffic_policy_adapter_parity_and_fallback(tmp_path: Path, mo
     for a, b in zip(ev_ct_s.all_metrics, ev_ct_w.all_metrics):
         assert abs(a.final_goal_distance - b.final_goal_distance) <= 1e-5
 
-    # 7c. Shared custom traffic that rejects combined batch (>6 agents) falls back on step 0 cleanly
+    # 7c. Opt-in custom traffic that rejects combined batch (>6 agents) falls back on step 0 cleanly
     class _MaxSixTraffic(BasePlanner):
+        supports_batch_obs = True
+
         def __init__(self):
             super().__init__(horizon=1, action_dim=2, action_lb=np.array([-1.0, -1.0]), action_ub=np.array([1.0, 1.0]))
 
@@ -929,6 +931,38 @@ def test_wavefront_traffic_policy_adapter_parity_and_fallback(tmp_path: Path, mo
     ev_fb_w.run([0, 1, 2, 3], ego_agent_indices=ego_map)
     for a, b in zip(ev_fb_s.all_metrics, ev_fb_w.all_metrics):
         _assert_metrics_close(a, b, tol=1e-6)
+
+    # 7d. Shared custom traffic WITHOUT supports_batch_obs=True must NEVER be cross-map batched
+    # (protects stateful controllers that expect per-map agent counts even when one map ends early).
+    class _StatefulSharedTraffic(BasePlanner):
+        supports_batch_obs = False
+
+        def __init__(self):
+            super().__init__(horizon=1, action_dim=2, action_lb=np.array([-1.0, -1.0]), action_ub=np.array([1.0, 1.0]))
+            self.seen_sizes = []
+
+        @property
+        def population_size(self) -> int:
+            return 1
+
+        def plot(self, ax, state, axis_limits=None):
+            pass
+
+        def plan(self, current_step=0, obs=None, extract_trajectories=False):
+            n = int(obs.shape[0])
+            self.seen_sizes.append(n)
+            # Combined batch across maps 1+2+3 would be 4+6+3 = 13 > 6
+            assert n <= 6, f"Non-opt-in shared traffic was erroneously cross-map batched (n={n})"
+            return np.zeros((n, 2), dtype=np.float32)
+
+    st_traf = _StatefulSharedTraffic()
+    ev_st_w = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=4, episode_length=15, num_workers=1, batch_size=4, output_dir=str(tmp_path / "tst_w")),
+        lambda env, ac, op, ei: _CustomBatchObsPlanner(ego_mlp, batch_capable=False),
+        lambda env, ac, ei: st_traf,
+    )
+    ev_st_w.run([0, 1, 2, 3], ego_agent_indices=ego_map)
+    assert len(ev_st_w.all_metrics) == 4 and len(st_traf.seen_sizes) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -1337,5 +1371,223 @@ def test_cuda_wavefront_and_wosac_pinned_staging_parity(tmp_path: Path, monkeypa
         traj_cu = wev.collect_simulated_trajectories({"train": {"device": "cuda", "use_rnn": False}}, env_w, _CudaWosacPolicy())
         assert traj_cu["x"].shape == (env_w.num_agents, 2, 8)
         assert np.all(np.isfinite(traj_cu["x"]))
+
+        # 4. Multi-chunk _run_ppo_family_rollouts on CUDA (total_agents > ppo_batch_size):
+        # verify zero pinned-memory H2D data race across 4 chunks/step x 20 steps.
+        from pufferlib.ocean.benchmark.eval_realism import _run_ppo_family_rollouts
+
+        tot_ag, f_dim, ch_sz = 2048, 512, 512
+
+        class _ChunkTagEnv:
+            num_agents = tot_ag
+            num_envs = 1
+            num_workers = 1
+            resample_frequency = 0
+            placeholder_agents = False
+            dynamics_model = "classic"
+            max_partner_objects = 31
+            partner_features = 8
+            max_road_objects = 128
+            road_features = 7
+            num_obs = f_dim
+
+            def __init__(self):
+                self.observations = np.zeros((tot_ag, f_dim), dtype=np.float32)
+                for c in range(4):
+                    self.observations[c * ch_sz : (c + 1) * ch_sz, :] = float(c + 1)
+
+            def reset(self):
+                return self.observations, {}
+
+            def step(self, _actions):
+                return self.observations, np.zeros(tot_ag), np.zeros(tot_ag), np.zeros(tot_ag), {}
+
+            def get_global_agent_state(self):
+                z = np.zeros(tot_ag, dtype=np.float32)
+                return {"x": z, "y": z, "z": z, "heading": z, "id": np.arange(tot_ag, dtype=np.int32)}
+
+        class _ChunkVerifyWrapper(nn.Module):
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+                self.W = nn.Parameter(torch.randn(f_dim, f_dim) * 0.001)
+                self.checks = []
+                self.idx = 0
+
+            def load_state_dict(self, *a, **k):
+                return type("_R", (), {"missing_keys": []})()
+
+            def forward_eval(self, ob, state):
+                vmin, vmax = ob.min(), ob.max()
+                x = ob
+                for _ in range(3):
+                    x = x @ self.W
+                self.checks.append((self.idx % 4 + 1, vmin, vmax))
+                self.idx += 1
+                return torch.zeros((ob.shape[0], 91), device=ob.device), torch.zeros((ob.shape[0], 1), device=ob.device)
+
+        holder = []
+
+        def _mk_wrap(*a, **k):
+            w = _ChunkVerifyWrapper()
+            holder.append(w)
+            return w
+
+        msim = {k: np.zeros((tot_ag, 1, 20), np.float32 if k != "id" else np.int32) for k in ("x", "y", "z", "heading", "id")}
+        mval = np.ones((tot_ag, 1, 20), dtype=bool)
+        with mock.patch("pufferlib.models.LSTMWrapper", side_effect=_mk_wrap), mock.patch(
+            "pufferlib.checkpoints.load_weights_state_dict", return_value={}
+        ):
+            _run_ppo_family_rollouts(
+                _ChunkTagEnv(), "ppo", {"device": "cuda:0", "batch_size": ch_sz, "temperature": 1.0, "weights_path": "d"},
+                1, 20, tot_ag, msim, mval, viz=False, viz_maps=0, output_dir=str(tmp_path),
+            )
+        assert len(holder[0].checks) == 80
+        for exp, vmin, vmax in holder[0].checks:
+            assert float(vmin.item()) == exp and float(vmax.item()) == exp
     finally:
         env_w.close()
+
+
+# ---------------------------------------------------------------------------
+# 13. Regression tests for review fixes (C numpy types, BbxEntityList, adapters, actor-only)
+# ---------------------------------------------------------------------------
+
+
+def test_review_fixes_lane_numpy_types_entity_list_and_adapters(tmp_path: Path, monkeypatch):
+    """Cover numpy scalar lane types, BbxEntityList post-object-read fast path, TorchPolicyBatchPlanner
+    aux-tuple/bf16/nested-tensor inputs, mid-episode fallback isolation, and forward_actor_only parity."""
+    # 1. NumPy scalar "type" fields in C lane helpers
+    lanes_np = [
+        {"type": np.int64(4), "traj_x": np.array([0.0, 100.0]), "traj_y": np.array([0.0, 0.0])},
+        {"type": np.int32(4), "traj_x": np.array([0.0, 100.0]), "traj_y": np.array([3.5, 3.5])},
+    ]
+    assert ego_crossed_lane_divider([(50.0, 1.75)], 2.0, lanes_np) is True
+    assert _nearest_lane_heading(50.0, 1.75, lanes_np) == 0.0
+    lanes_f32 = [{"type": np.float32(4.0), "traj_x": [0.0, 10.0], "traj_y": [0.0, 10.0]}]
+    assert abs(_nearest_lane_heading(5.0, 5.0, lanes_f32) - math.pi / 4.0) < 1e-12
+
+    # 2. BbxEntityList keeps asset fast path after object slots are accessed, and still reflects lane edits
+    maps = [_make_map(i, n_agents=6, n_lanes=12, traj_len=20) for i in range(2)]
+    root = _write_split(tmp_path, maps)
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(root))
+    env = Drive(
+        data_root=str(root), split="validation", num_maps=1, map_id=0, use_all_maps=False,
+        action_type="continuous", dynamics_model="jerk", reward_conditioning=True,
+        control_mode="control_evaluation", episode_length=20, num_agents=32,
+    )
+    try:
+        obs, _ = env.reset()
+        st = env.get_state()[0]
+        entities = st["entities"]
+        for k in range(6):
+            _ = entities[k]  # read objects just like find_colliding_entity
+        ref_mat = list(entities)
+        lanes_only = [e for e in ref_mat if e["type"] == 4]
+        qx = float(lanes_only[0]["traj_x"][1])
+        qy = 0.5 * (float(lanes_only[0]["traj_y"][1]) + float(lanes_only[1]["traj_y"][1]))
+        assert binding.nearest_lane_heading(qx, qy, entities) == binding.nearest_lane_heading(qx, qy, ref_mat)
+        assert binding.check_ego_crossed_lane_divider([(qx, qy)], 2.0, entities) is True
+        # Mutate a road lane dict and verify C observes the mutation
+        entities[6]["traj_x"] = [0.0, 100.0]
+        entities[6]["traj_y"] = [0.0, 100.0]
+        assert abs(binding.nearest_lane_heading(50.0, 50.0, entities) - math.pi / 4.0) < 1e-12
+
+        # 3. DriveConditionedPaper.forward_actor_only is 0-ULP bit-exact vs forward()[0]
+        cp = ConditionedPaperPlanner(env, 0, np.array([-1.0, -1.0]), np.array([1.0, 1.0]), ConditionedPaperConfig(device="cpu"))
+        obs_t = torch.from_numpy(np.ascontiguousarray(obs, dtype=np.float32))
+        with torch.inference_mode():
+            ref_act, _ = cp.policy(obs_t)
+            fast_act = cp.policy.forward_actor_only(obs_t)
+            for r, f in zip(ref_act, fast_act):
+                assert torch.equal(r, f)
+    finally:
+        env.close()
+
+    # 4. TorchPolicyBatchPlanner edge cases: (actions, aux_tensor), bf16 partial active_mask, dict/Tensor transform
+    class _AuxModel(nn.Module):
+        def forward(self, x, h):
+            return torch.zeros(x.shape[0], 2, device=x.device), torch.ones(x.shape[0], 1, device=x.device)
+
+    bp_aux = TorchPolicyBatchPlanner(_AuxModel(), device="cpu", init_state_fn=lambda B, d: torch.zeros(B, 8, device=d))
+    bp_aux.reset_batch(None, [0, 1], np.array([0, 0]))
+    bp_aux.plan_batch(0, np.array([True, True]), obs=np.zeros((2, 10), dtype=np.float32))
+    assert bp_aux._hidden_state.shape == (2, 8)
+    bp_aux.plan_batch(1, np.array([True, False]), obs=np.zeros((2, 10), dtype=np.float32))
+    assert bp_aux._hidden_state.shape == (2, 8)
+
+    class _LinStateModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(10, 8)
+            self.proj = nn.Linear(8, 8)
+            self.head = nn.Linear(8, 2)
+
+        def forward(self, x, h):
+            h2 = self.proj(self.lin(x) + h)
+            return self.head(h2), h2
+
+    bp_bf16 = TorchPolicyBatchPlanner(
+        _LinStateModel(), device="cpu",
+        init_state_fn=lambda B, d: torch.zeros(B, 8, device=d, dtype=torch.float32),
+        autocast_dtype=torch.bfloat16,
+    )
+    bp_bf16.reset_batch(None, [0, 1], np.array([0, 0]))
+    bp_bf16.plan_batch(0, np.array([True, False]), obs=np.zeros((2, 10), dtype=np.float32))
+    bp_bf16.plan_batch(1, np.array([True, True]), obs=np.zeros((2, 10), dtype=np.float32))
+    assert bp_bf16._hidden_state.dtype == torch.float32
+
+    bp_dict = TorchPolicyBatchPlanner(
+        lambda d: d["x"][:, :2], device="cpu",
+        obs_transform=lambda x, idx, step: {"x": torch.from_numpy(x)},
+    )
+    bp_dict.reset_batch(None, [0, 1], np.array([0, 0]))
+    out_d = bp_dict.plan_batch(0, np.array([True, True]), obs=np.ones((2, 10), dtype=np.float32))
+    assert np.allclose(out_d, 1.0)
+
+    if torch.cuda.is_available():
+        dev = torch.device("cuda:0")
+        bp_cu_t = TorchPolicyBatchPlanner(
+            nn.Linear(10, 2).to(dev), device=dev,
+            obs_transform=lambda x, idx, step: torch.from_numpy(x).to(dev),
+        )
+        bp_cu_t.reset_batch(None, [0, 1], np.array([0, 0]))
+        out_cu = bp_cu_t.plan_batch(0, np.array([True, True]), obs=np.zeros((2, 10), dtype=np.float32))
+        assert out_cu.shape == (2, 2)
+
+    # 5. Mid-episode (step > 0) exception in WavefrontEgoPolicyAdapter isolates only the failing slot
+    class _FailMap0Step3(BasePlanner):
+        supports_batch_obs = True
+
+        def __init__(self, map_id: int):
+            super().__init__(horizon=1, action_dim=2, action_lb=np.array([-1.0, -1.0]), action_ub=np.array([1.0, 1.0]))
+            self.fail_me = map_id == 0
+
+        @property
+        def population_size(self) -> int:
+            return 1
+
+        def plot(self, ax, state, axis_limits=None):
+            pass
+
+        def plan(self, current_step=0, obs=None, extract_trajectories=False):
+            if current_step == 3 and (obs.ndim == 2 or self.fail_me):
+                raise RuntimeError("step-3 failure on map 0")
+            return np.zeros((obs.shape[0], 2), dtype=np.float32) if obs.ndim == 2 else np.zeros((2,), dtype=np.float32)
+
+    ev_iso = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=2, episode_length=10, batch_size=2, num_workers=1, output_dir=str(tmp_path / "iso")),
+        lambda e, ac, op, ei: _FailMap0Step3(int(e.map_ids[0])),
+        lambda e, ac, ei: None,
+    )
+    ev_iso.run([0, 1])
+    assert len(ev_iso.all_metrics) == 1 and ev_iso.all_metrics[0].map_id == 1
+
+    # 6. Registry cache rejects partials with bound keywords and invalidates on sub-config change
+    from pufferlib.evaluation._wavefront_adapters import extract_shareable_registry_spec
+
+    cfg_a = {"eval": {"episode_length": 10}, "planner": {"type": "ppo", "ppo": {"weights_path": "x.pt", "device": "cpu"}}}
+    assert extract_shareable_registry_spec(functools.partial(create_ego_planner, cfg_a, ego_agent_idx=0), "planner") is None
+    sp_cpu = extract_shareable_registry_spec(functools.partial(create_ego_planner, cfg_a), "planner")
+    cfg_b = {"eval": {"episode_length": 10}, "planner": {"type": "ppo", "ppo": {"weights_path": "x.pt", "device": "cuda"}}}
+    sp_cuda = extract_shareable_registry_spec(functools.partial(create_ego_planner, cfg_b), "planner")
+    assert sp_cpu is not None and sp_cuda is not None and sp_cpu[3] != sp_cuda[3]

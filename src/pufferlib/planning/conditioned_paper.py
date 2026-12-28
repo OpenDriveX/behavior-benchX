@@ -197,7 +197,11 @@ class ConditionedPaperPlanner(BasePlanner):
             obs_t = self._obs_buffer
 
         with torch.inference_mode():
-            action, _value = self.policy(obs_t)
+            actor_fn = getattr(self.policy, "forward_actor_only", None)
+            if callable(actor_fn):
+                action = actor_fn(obs_t)
+            else:
+                action, _value = self.policy(obs_t)
 
         # Discrete action: model returns tuple (logits,) where logits is (B, 12).
         if isinstance(action, (list, tuple)):

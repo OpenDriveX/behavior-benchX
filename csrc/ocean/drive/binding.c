@@ -11042,6 +11042,59 @@ static inline void bbx_nearest_heading_polyline_f64(
     }
 }
 
+static inline int bbx_is_road_lane_type(PyObject* v_type, PyObject* py_road_lane) {
+    if (!v_type) return 0;
+    if (PyLong_Check(v_type)) {
+        long tv = PyLong_AsLong(v_type);
+        if (tv == -1 && PyErr_Occurred()) {
+            PyErr_Clear();
+            return 0;
+        }
+        return (tv == ROAD_LANE) ? 1 : 0;
+    }
+    if (PyFloat_Check(v_type)) {
+        return (PyFloat_AS_DOUBLE(v_type) == (double)ROAD_LANE) ? 1 : 0;
+    }
+    return PyObject_RichCompareBool(v_type, py_road_lane, Py_EQ);
+}
+
+static int bbx_entity_list_can_use_asset_lanes(
+    const BbxLazyList* ll,
+    PyObject* k_type,
+    PyObject* py_road_lane) {
+    if (!ll || ll->materialized || ll->asset_owner == NULL) return 0;
+    if (ll->length != ll->asset_owner->num_entities) return 0;
+    if (ll->slots == NULL) {
+        for (int k = 0; k < ll->inline_cnt; k++) {
+            int idx = ll->inline_idx[k];
+            PyObject* v = ll->inline_val[k];
+            if (!v) continue;
+            if (idx >= ll->num_objects) return 0;
+            if (!PyDict_Check(v)) return 0;
+            int is_lane = bbx_is_road_lane_type(PyDict_GetItem(v, k_type), py_road_lane);
+            if (is_lane != 0) {
+                if (is_lane < 0) PyErr_Clear();
+                return 0;
+            }
+        }
+        return 1;
+    }
+    for (int i = ll->num_objects; i < ll->length; i++) {
+        if (ll->slots[i] != NULL) return 0;
+    }
+    for (int i = 0; i < ll->num_objects; i++) {
+        PyObject* v = ll->slots[i];
+        if (!v) continue;
+        if (!PyDict_Check(v)) return 0;
+        int is_lane = bbx_is_road_lane_type(PyDict_GetItem(v, k_type), py_road_lane);
+        if (is_lane != 0) {
+            if (is_lane < 0) PyErr_Clear();
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static PyObject* check_ego_crossed_lane_divider(PyObject* self, PyObject* args) {
     (void)self;
     PyObject* pos_obj = NULL;
@@ -11089,11 +11142,11 @@ static PyObject* check_ego_crossed_lane_divider(PyObject* self, PyObject* args) 
     int n_fin = 0;
     for (Py_ssize_t i = 0; i < n_pos; i++) {
         PyObject* pt = PySequence_Fast(pitems[i], "each position must be a (x, y) sequence");
-        if (!pt || PySequence_Fast_GET_SIZE(pt) < 2) {
+        if (!pt || PySequence_Fast_GET_SIZE(pt) != 2) {
             Py_XDECREF(pt);
             if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
             Py_DECREF(pos_seq);
-            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "position must have at least 2 elements");
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "position must have exactly 2 elements");
             return NULL;
         }
         double x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(pt, 0));
@@ -11126,10 +11179,19 @@ static PyObject* check_ego_crossed_lane_divider(PyObject* self, PyObject* args) 
     ey_min -= threshold;
     ey_max += threshold;
 
-    // Fast path 1: unmaterialized untouched BbxEntityList backed directly by MapAsset
+    PyObject* k_type = PyUnicode_InternFromString("type");
+    PyObject* py_road_lane = PyLong_FromLong(ROAD_LANE);
+    if (!k_type || !py_road_lane) {
+        Py_XDECREF(k_type);
+        Py_XDECREF(py_road_lane);
+        if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
+        return NULL;
+    }
+
+    // Fast path 1: unmaterialized BbxEntityList backed directly by MapAsset (even after object slots were read)
     if (Py_IS_TYPE(entities_obj, &BbxEntityListType)) {
         BbxLazyList* ll = (BbxLazyList*)entities_obj;
-        if (!ll->materialized && ll->inline_cnt == 0 && ll->slots == NULL && ll->asset_owner != NULL) {
+        if (bbx_entity_list_can_use_asset_lanes(ll, k_type, py_road_lane)) {
             const MapAsset* asset = ll->asset_owner;
             int hit = 0;
             const int use_pre_aabb = (asset->all_lanes_ge2 && asset->lane_ent_indices != NULL && asset->lane_aabb != NULL);
@@ -11168,6 +11230,8 @@ static PyObject* check_ego_crossed_lane_divider(PyObject* self, PyObject* args) 
                 }
                 if (hit) break;
             }
+            Py_DECREF(k_type);
+            Py_DECREF(py_road_lane);
             if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
             if (hit) Py_RETURN_TRUE;
             Py_RETURN_FALSE;
@@ -11176,14 +11240,16 @@ static PyObject* check_ego_crossed_lane_divider(PyObject* self, PyObject* args) 
 
     PyObject* ent_seq = PySequence_Fast(entities_obj, "entities must be a sequence");
     if (!ent_seq) {
+        Py_DECREF(k_type);
+        Py_DECREF(py_road_lane);
         if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
         return NULL;
     }
-    PyObject* k_type = PyUnicode_InternFromString("type");
     PyObject* k_tx = PyUnicode_InternFromString("traj_x");
     PyObject* k_ty = PyUnicode_InternFromString("traj_y");
-    if (!k_type || !k_tx || !k_ty) {
-        Py_XDECREF(k_type); Py_XDECREF(k_tx); Py_XDECREF(k_ty);
+    if (!k_tx || !k_ty) {
+        Py_DECREF(k_type); Py_DECREF(py_road_lane);
+        Py_XDECREF(k_tx); Py_XDECREF(k_ty);
         Py_DECREF(ent_seq);
         if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
         return NULL;
@@ -11196,25 +11262,14 @@ static PyObject* check_ego_crossed_lane_divider(PyObject* self, PyObject* args) 
     for (Py_ssize_t i = 0; i < n_ent; i++) {
         PyObject* e = eitems[i];
         if (!PyDict_Check(e)) {
-            Py_DECREF(k_type); Py_DECREF(k_tx); Py_DECREF(k_ty);
+            Py_DECREF(k_type); Py_DECREF(py_road_lane); Py_DECREF(k_tx); Py_DECREF(k_ty);
             Py_DECREF(ent_seq);
             if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
             Py_RETURN_NONE; // Non-dict custom mapping -> let Python fallback handle it
         }
-        PyObject* v_type = PyDict_GetItem(e, k_type);
-        if (!v_type) continue;
-        if (PyLong_Check(v_type)) {
-            long tv = PyLong_AsLong(v_type);
-            if (tv == -1 && PyErr_Occurred()) {
-                PyErr_Clear();
-                continue;
-            }
-            if (tv != ROAD_LANE) continue;
-        } else if (PyFloat_Check(v_type)) {
-            if (PyFloat_AS_DOUBLE(v_type) != (double)ROAD_LANE) continue;
-        } else {
-            continue;
-        }
+        int is_lane = bbx_is_road_lane_type(PyDict_GetItem(e, k_type), py_road_lane);
+        if (is_lane < 0) { err = 1; break; }
+        if (is_lane == 0) continue;
         PyObject* tx_obj = PyDict_GetItem(e, k_tx);
         PyObject* ty_obj = PyDict_GetItem(e, k_ty);
         if (!tx_obj || !ty_obj || tx_obj == Py_None || ty_obj == Py_None) continue;
@@ -11250,6 +11305,7 @@ static PyObject* check_ego_crossed_lane_divider(PyObject* self, PyObject* args) 
     }
 
     Py_DECREF(k_type);
+    Py_DECREF(py_road_lane);
     Py_DECREF(k_tx);
     Py_DECREF(k_ty);
     Py_DECREF(ent_seq);
@@ -11274,9 +11330,17 @@ static PyObject* nearest_lane_heading(PyObject* self, PyObject* args) {
     double best_heading = 0.0;
     int found = 0;
 
+    PyObject* k_type = PyUnicode_InternFromString("type");
+    PyObject* py_road_lane = PyLong_FromLong(ROAD_LANE);
+    if (!k_type || !py_road_lane) {
+        Py_XDECREF(k_type);
+        Py_XDECREF(py_road_lane);
+        return NULL;
+    }
+
     if (Py_IS_TYPE(entities_obj, &BbxEntityListType)) {
         BbxLazyList* ll = (BbxLazyList*)entities_obj;
-        if (!ll->materialized && ll->inline_cnt == 0 && ll->slots == NULL && ll->asset_owner != NULL) {
+        if (bbx_entity_list_can_use_asset_lanes(ll, k_type, py_road_lane)) {
             const MapAsset* asset = ll->asset_owner;
             const int use_pre_aabb = (asset->all_lanes_ge2 && asset->lane_ent_indices != NULL && asset->lane_aabb != NULL);
             const int n_iter = use_pre_aabb ? asset->num_lanes : (asset->num_entities - asset->num_objects);
@@ -11305,18 +11369,24 @@ static PyObject* nearest_lane_heading(PyObject* self, PyObject* args) {
                 }
                 bbx_nearest_heading_polyline_f64(x, y, &vx, &vy, vx.len, &best_dist_sq, &best_heading, &found);
             }
+            Py_DECREF(k_type);
+            Py_DECREF(py_road_lane);
             if (!found) Py_RETURN_NONE;
             return PyFloat_FromDouble(best_heading);
         }
     }
 
     PyObject* ent_seq = PySequence_Fast(entities_obj, "entities must be a sequence");
-    if (!ent_seq) return NULL;
-    PyObject* k_type = PyUnicode_InternFromString("type");
+    if (!ent_seq) {
+        Py_DECREF(k_type);
+        Py_DECREF(py_road_lane);
+        return NULL;
+    }
     PyObject* k_tx = PyUnicode_InternFromString("traj_x");
     PyObject* k_ty = PyUnicode_InternFromString("traj_y");
-    if (!k_type || !k_tx || !k_ty) {
-        Py_XDECREF(k_type); Py_XDECREF(k_tx); Py_XDECREF(k_ty);
+    if (!k_tx || !k_ty) {
+        Py_DECREF(k_type); Py_DECREF(py_road_lane);
+        Py_XDECREF(k_tx); Py_XDECREF(k_ty);
         Py_DECREF(ent_seq);
         return NULL;
     }
@@ -11327,24 +11397,13 @@ static PyObject* nearest_lane_heading(PyObject* self, PyObject* args) {
     for (Py_ssize_t i = 0; i < n_ent; i++) {
         PyObject* e = eitems[i];
         if (!PyDict_Check(e)) {
-            Py_DECREF(k_type); Py_DECREF(k_tx); Py_DECREF(k_ty);
+            Py_DECREF(k_type); Py_DECREF(py_road_lane); Py_DECREF(k_tx); Py_DECREF(k_ty);
             Py_DECREF(ent_seq);
             return Py_BuildValue("(iO)", -1, Py_None); // Signal non-dict fallback
         }
-        PyObject* v_type = PyDict_GetItem(e, k_type);
-        if (!v_type) continue;
-        if (PyLong_Check(v_type)) {
-            long tv = PyLong_AsLong(v_type);
-            if (tv == -1 && PyErr_Occurred()) {
-                PyErr_Clear();
-                continue;
-            }
-            if (tv != ROAD_LANE) continue;
-        } else if (PyFloat_Check(v_type)) {
-            if (PyFloat_AS_DOUBLE(v_type) != (double)ROAD_LANE) continue;
-        } else {
-            continue;
-        }
+        int is_lane = bbx_is_road_lane_type(PyDict_GetItem(e, k_type), py_road_lane);
+        if (is_lane < 0) { err = 1; break; }
+        if (is_lane == 0) continue;
         PyObject* tx_obj = PyDict_GetItem(e, k_tx);
         PyObject* ty_obj = PyDict_GetItem(e, k_ty);
         if (!tx_obj || !ty_obj || tx_obj == Py_None || ty_obj == Py_None) continue;
@@ -11374,6 +11433,7 @@ static PyObject* nearest_lane_heading(PyObject* self, PyObject* args) {
     }
 
     Py_DECREF(k_type);
+    Py_DECREF(py_road_lane);
     Py_DECREF(k_tx);
     Py_DECREF(k_ty);
     Py_DECREF(ent_seq);

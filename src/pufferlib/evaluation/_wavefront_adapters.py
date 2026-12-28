@@ -113,11 +113,13 @@ def unwrap_classic_obs_view(planner: Any) -> tuple[Any, Any]:
     return planner, None
 
 
-def extract_shareable_registry_spec(factory: Any, section: str) -> Optional[tuple[dict, str, str]]:
-    """Return ``(cfg, planner_type, weights_path)`` if ``factory`` is a shareable registry neural partial."""
+def extract_shareable_registry_spec(
+    factory: Any, section: str
+) -> Optional[tuple[dict, str, str, tuple[tuple[str, str], ...]]]:
+    """Return ``(cfg, planner_type, weights_path, sub_sig)`` if ``factory`` is a shareable registry partial."""
     if not isinstance(factory, functools.partial):
         return None
-    if not (factory.args and isinstance(factory.args[0], dict)):
+    if factory.keywords or len(factory.args) != 1 or not isinstance(factory.args[0], dict):
         return None
     from pufferlib.planning.registry import (
         _CONDITIONED_VARIANTS,
@@ -140,7 +142,20 @@ def extract_shareable_registry_spec(factory: Any, section: str) -> Optional[tupl
     weights_path = str(sub.get("weights_path", "") or "").strip()
     if not weights_path:
         return None
-    return cfg, str(p_type), weights_path
+    sub_sig = tuple(
+        (k, repr(sub.get(k)))
+        for k in (
+            "device",
+            "input_size",
+            "hidden_size",
+            "policy_action_type",
+            "policy_class_name",
+            "transition_loss_coef",
+            "reward_conditioning",
+        )
+        if k in sub
+    )
+    return cfg, str(p_type), weights_path, sub_sig
 
 
 def _decode_builtin_policy_actions(
@@ -219,10 +234,14 @@ def _is_uniform_builtin_policy(inners: List[Any]) -> Optional[str]:
         if kind == "recurrent":
             if int(c.hidden_size) != int(cfg0.hidden_size):
                 return None
+            import torch
+
             if not (
                 np.array_equal(p.action_lb, p0.action_lb)
                 and np.array_equal(p.action_ub, p0.action_ub)
                 and p._num_steer == p0._num_steer
+                and torch.equal(p._accel_lut, p0._accel_lut)
+                and torch.equal(p._steer_lut, p0._steer_lut)
             ):
                 return None
         else:
@@ -374,20 +393,18 @@ class WavefrontEgoPolicyAdapter:
                     elif arr.size == k:
                         act_k = arr.reshape(k).astype(np.int32, copy=False)
                     else:
-                        if step_idx == 0:
-                            return None
-                        raise ValueError(f"Batched custom discrete actions shape mismatch: {arr.shape} vs ({k},)")
+                        return None
                 else:
                     if arr.ndim != 2 or arr.shape != (k, 2):
-                        if step_idx == 0:
-                            return None
-                        raise ValueError(f"Batched custom continuous actions shape mismatch: {arr.shape} vs ({k}, 2)")
+                        return None
                     act_k = np.ascontiguousarray(arr, dtype=np.float32)
             except Exception:
-                if step_idx == 0:
-                    log.debug("Custom batch-obs ego plan() rejected batched input on step 0; falling back", exc_info=True)
-                    return None
-                raise
+                log.debug(
+                    "Custom batch-obs ego plan() failed on step %d; falling back to per-slot",
+                    step_idx,
+                    exc_info=True,
+                )
+                return None
         else:
             import torch
 
@@ -411,7 +428,11 @@ class WavefrontEgoPolicyAdapter:
                             self._c_buf.index_copy_(0, idx_t, state["lstm_c"])
                         cont_k = _decode_builtin_policy_actions(self.p0, action_logits, torch)
                     else:
-                        action, _ = self.p0.policy(obs_t)
+                        actor_fn = getattr(self.p0.policy, "forward_actor_only", None)
+                        if callable(actor_fn):
+                            action = actor_fn(obs_t)
+                        else:
+                            action, _ = self.p0.policy(obs_t)
                         logits = action[0] if isinstance(action, (list, tuple)) else action
                         if self.p0.config.stochastic:
                             probs = torch.softmax(logits, dim=-1)
@@ -428,10 +449,12 @@ class WavefrontEgoPolicyAdapter:
 
                 act_k = self.converter.to_index_batch(cont_k) if self.is_discrete else cont_k
             except Exception:
-                if step_idx == 0:
-                    log.debug("Built-in batched ego policy failed on step 0; falling back to per-slot", exc_info=True)
-                    return None
-                raise
+                log.debug(
+                    "Built-in batched ego policy failed on step %d; falling back to per-slot",
+                    step_idx,
+                    exc_info=True,
+                )
+                return None
 
         if all_active:
             self._out_buf[:] = act_k
@@ -439,6 +462,18 @@ class WavefrontEgoPolicyAdapter:
             self._out_buf[active_indices] = act_k
         per_env_ms = (time.perf_counter() - t0) * 1000.0 / float(k)
         return self._out_buf, per_env_ms
+
+    def sync_state_to_planners(self, ego_planners: List[Any], active_indices: List[int]) -> None:
+        """Copy per-slot recurrent hidden states back to individual planners on mid-episode fallback."""
+        if self.kind != "recurrent" or self._h_buf is None or self._c_buf is None:
+            return
+        for i in active_indices:
+            p = ego_planners[i]
+            if p is None:
+                continue
+            inner, _ = unwrap_classic_obs_view(p)
+            inner.lstm_h = self._h_buf[i : i + 1].clone()
+            inner.lstm_c = self._c_buf[i : i + 1].clone()
 
 
 class WavefrontTrafficPolicyAdapter:
@@ -503,7 +538,6 @@ class WavefrontTrafficPolicyAdapter:
         if kind is None:
             p0 = inners[0]
             t0 = type(p0)
-            all_same_inst = all(p is p0 for p in inners[1:])
             all_opt_in = bool(getattr(p0, "supports_batch_obs", False)) and all(
                 (p is p0)
                 or (
@@ -513,7 +547,7 @@ class WavefrontTrafficPolicyAdapter:
                 )
                 for p in inners[1:]
             )
-            if all_same_inst or all_opt_in:
+            if all_opt_in:
                 kind = "custom_batch_obs"
         if kind is None:
             return None
@@ -577,21 +611,19 @@ class WavefrontTrafficPolicyAdapter:
                 arr = np.asarray(raw_acts)
                 if is_discrete:
                     if arr.size != pos:
-                        if step_idx == 0:
-                            return False
-                        raise ValueError(f"Batched custom traffic discrete shape {arr.shape} != ({pos},)")
+                        return False
                     acts_all = arr.reshape(pos)
                 else:
                     if arr.ndim != 2 or arr.shape[0] != pos:
-                        if step_idx == 0:
-                            return False
-                        raise ValueError(f"Batched custom traffic continuous shape {arr.shape} vs ({pos}, 2)")
+                        return False
                     acts_all = arr
             except Exception:
-                if step_idx == 0:
-                    log.debug("Custom traffic plan() rejected combined wavefront batch on step 0; falling back", exc_info=True)
-                    return False
-                raise
+                log.debug(
+                    "Custom traffic plan() failed on combined wavefront batch at step %d; falling back",
+                    step_idx,
+                    exc_info=True,
+                )
+                return False
         else:
             import torch
 
@@ -616,7 +648,11 @@ class WavefrontTrafficPolicyAdapter:
                             self._c_buf.index_copy_(0, idx_t, state["lstm_c"])
                         acts_all = _decode_builtin_policy_actions(self.p0, action_logits, torch)
                     else:
-                        action, _ = self.p0.policy(obs_t)
+                        actor_fn = getattr(self.p0.policy, "forward_actor_only", None)
+                        if callable(actor_fn):
+                            action = actor_fn(obs_t)
+                        else:
+                            action, _ = self.p0.policy(obs_t)
                         logits = action[0] if isinstance(action, (list, tuple)) else action
                         if self.p0.config.stochastic:
                             probs = torch.softmax(logits, dim=-1)
@@ -631,11 +667,27 @@ class WavefrontTrafficPolicyAdapter:
                         else:
                             acts_all = self.p0._decode_classic_actions_np(idx.cpu().numpy(), obs_batch)
             except Exception:
-                if step_idx == 0:
-                    log.debug("Built-in batched traffic policy failed on step 0; falling back to per-slot", exc_info=True)
-                    return False
-                raise
+                log.debug(
+                    "Built-in batched traffic policy failed on step %d; falling back to per-slot",
+                    step_idx,
+                    exc_info=True,
+                )
+                return False
 
         for i, p0_i, p1_i in spans_local:
             assign_fn(sub_views[i], other_selectors[i], acts_all[p0_i:p1_i], is_discrete)
         return True
+
+    def sync_state_to_planners(self, other_planners: List[Any], active_indices: List[int]) -> None:
+        """Copy per-slot recurrent hidden states back to individual traffic planners on fallback."""
+        if self.kind != "recurrent" or self._h_buf is None or self._c_buf is None:
+            return
+        for i in active_indices:
+            span = self.slot_spans.get(i)
+            p = other_planners[i]
+            if span is None or p is None:
+                continue
+            s0, s1 = span
+            inner, _ = unwrap_classic_obs_view(p)
+            inner.lstm_h = self._h_buf[s0:s1].clone()
+            inner.lstm_c = self._c_buf[s0:s1].clone()

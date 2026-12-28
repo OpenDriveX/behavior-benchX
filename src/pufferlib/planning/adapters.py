@@ -126,6 +126,55 @@ def _select_nested_state(state: Any, idx_t: Any, batch_dim: int = 0) -> Any:
     return state
 
 
+def _state_structure_matches(dst: Any, cand: Any, active_k: int, batch_dim: int = 0) -> bool:
+    """Return True iff ``cand`` matches ``dst``'s nested structure and non-batch tensor shapes."""
+    import torch
+
+    if dst is None:
+        return cand is None
+    if isinstance(dst, torch.Tensor):
+        if not isinstance(cand, torch.Tensor) or cand.ndim != dst.ndim:
+            return False
+        bd = batch_dim if batch_dim >= 0 else dst.ndim + batch_dim
+        if bd < 0 or bd >= dst.ndim:
+            return False
+        if cand.shape[bd] != active_k:
+            return False
+        return all(cand.shape[j] == dst.shape[j] for j in range(dst.ndim) if j != bd)
+    if isinstance(dst, (tuple, list)):
+        return (
+            isinstance(cand, (tuple, list))
+            and len(cand) == len(dst)
+            and all(_state_structure_matches(d, c, active_k, batch_dim) for d, c in zip(dst, cand))
+        )
+    if isinstance(dst, dict):
+        return (
+            isinstance(cand, dict)
+            and len(cand) == len(dst)
+            and all(k in cand and _state_structure_matches(dst[k], cand[k], active_k, batch_dim) for k in dst)
+        )
+    return type(cand) is type(dst)
+
+
+def _match_state_dtype(dst: Any, src: Any) -> Any:
+    """Cast updated recurrent state leaves back to ``dst``'s dtype/device (e.g. under autocast)."""
+    import torch
+
+    if dst is None or src is None:
+        return src
+    if isinstance(dst, torch.Tensor) and isinstance(src, torch.Tensor):
+        if src.dtype != dst.dtype or src.device != dst.device:
+            return src.to(dtype=dst.dtype, device=dst.device)
+        return src
+    if isinstance(dst, tuple) and isinstance(src, (tuple, list)):
+        return tuple(_match_state_dtype(d, s) for d, s in zip(dst, src))
+    if isinstance(dst, list) and isinstance(src, (tuple, list)):
+        return [_match_state_dtype(d, s) for d, s in zip(dst, src)]
+    if isinstance(dst, dict) and isinstance(src, dict):
+        return {k: _match_state_dtype(dst[k], src[k]) if k in src else dst[k] for k in dst}
+    return src
+
+
 def _scatter_nested_state(dst: Any, src: Any, idx_t: Any, batch_dim: int = 0) -> None:
     """Scatter updated active-slot slices back into persistent recurrent state in place."""
     import torch
@@ -133,6 +182,8 @@ def _scatter_nested_state(dst: Any, src: Any, idx_t: Any, batch_dim: int = 0) ->
     if dst is None or src is None:
         return
     if isinstance(dst, torch.Tensor) and isinstance(src, torch.Tensor):
+        if src.dtype != dst.dtype or src.device != dst.device:
+            src = src.to(dtype=dst.dtype, device=dst.device)
         dst.index_copy_(batch_dim, idx_t, src)
         return
     if isinstance(dst, (tuple, list)) and isinstance(src, (tuple, list)):
@@ -227,8 +278,33 @@ class TorchPolicyBatchPlanner(BatchPlanner):
         else:
             self._out_buf = np.zeros((self._batch_size, 2), dtype=np.float32)
 
-    def _to_device_tensor(self, arr: np.ndarray):
+    def _to_device_tensor_nested(self, obj: Any) -> Any:
         import torch
+
+        if isinstance(obj, torch.Tensor):
+            return obj if obj.device == self.device else obj.to(self.device)
+        if isinstance(obj, dict):
+            return {k: self._to_device_tensor_nested(v) for k, v in obj.items()}
+        if isinstance(obj, tuple):
+            return tuple(self._to_device_tensor_nested(v) for v in obj)
+        if isinstance(obj, list) and obj and isinstance(obj[0], (torch.Tensor, dict, np.ndarray)):
+            return [self._to_device_tensor_nested(v) for v in obj]
+        if isinstance(obj, np.ndarray):
+            t = torch.from_numpy(np.ascontiguousarray(obj))
+            if t.is_floating_point() and t.dtype != torch.float32:
+                t = t.to(dtype=torch.float32)
+            return t if self.device.type != "cuda" else t.to(self.device)
+        return obj
+
+    def _to_device_tensor(self, arr: Any):
+        import torch
+
+        if isinstance(arr, torch.Tensor):
+            return arr if arr.device == self.device else arr.to(self.device)
+        if isinstance(arr, (dict, tuple)) or (
+            isinstance(arr, list) and arr and isinstance(arr[0], (torch.Tensor, dict))
+        ):
+            return self._to_device_tensor_nested(arr)
 
         arr_c = np.ascontiguousarray(arr, dtype=np.float32)
         if self.device.type != "cuda":
@@ -266,7 +342,8 @@ class TorchPolicyBatchPlanner(BatchPlanner):
         if active_idx.size == 0:
             return out
 
-        all_active = int(active_idx.size) == B
+        k_active = int(active_idx.size)
+        all_active = k_active == B
         if self.requires_observations:
             if obs is None:
                 raise ValueError("TorchPolicyBatchPlanner requires obs when requires_observations=True")
@@ -295,23 +372,26 @@ class TorchPolicyBatchPlanner(BatchPlanner):
                     if (
                         isinstance(raw_out, tuple)
                         and len(raw_out) == 2
-                        and type(raw_out[1]) is type(self._hidden_state)
+                        and _state_structure_matches(
+                            self._hidden_state, raw_out[1], k_active, self.state_batch_dim
+                        )
                     ):
-                        act_out, self._hidden_state = raw_out
+                        act_out, next_h = raw_out
+                        self._hidden_state = _match_state_dtype(self._hidden_state, next_h)
                     elif isinstance(raw_out, tuple) and len(raw_out) >= 1:
                         act_out = raw_out[0]
                     else:
                         act_out = raw_out
                 else:
-                    idx_t = torch.from_numpy(active_idx.astype(np.int64, copy=False)).to(
-                        self.device, non_blocking=(self.device.type == "cuda")
-                    )
+                    idx_t = torch.as_tensor(active_idx, dtype=torch.long, device=self.device)
                     sub_h = _select_nested_state(self._hidden_state, idx_t, self.state_batch_dim)
                     raw_out = self.model(in_t, sub_h)
                     if (
                         isinstance(raw_out, tuple)
                         and len(raw_out) == 2
-                        and type(raw_out[1]) is type(self._hidden_state)
+                        and _state_structure_matches(
+                            self._hidden_state, raw_out[1], k_active, self.state_batch_dim
+                        )
                     ):
                         act_out, next_h = raw_out
                         _scatter_nested_state(self._hidden_state, next_h, idx_t, self.state_batch_dim)
@@ -340,11 +420,13 @@ class TorchPolicyBatchPlanner(BatchPlanner):
                     act_out,
                     dtype=np.int32 if self.action_type == "discrete" else np.float32,
                 )
+                if self.action_type != "discrete" and self.clip_actions is not None:
+                    act_np = np.clip(act_np, float(self.clip_actions[0]), float(self.clip_actions[1]))
 
         if all_active:
             out[:] = act_np.reshape(out.shape)
         else:
-            out[active_idx] = act_np.reshape((active_idx.size,) + out.shape[1:])
+            out[active_idx] = act_np.reshape((k_active,) + out.shape[1:])
         return out
 
     def close_batch(self) -> None:

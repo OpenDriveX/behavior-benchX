@@ -483,6 +483,15 @@ class _DrivePaperBase(_DrivePolicyMixin, nn.Module):
         actor_h, critic_h = torch.split(flat_hidden, self.hidden_size, dim=1)
         return self._decode_from_actor_critic_hidden(actor_h, critic_h)
 
+    def forward_actor_only(self, observations):
+        """Evaluate only the actor tower and action head (bit-exact vs ``forward(...)[0]``)."""
+        parsed = self._parse_obs(observations, include_creward=self._conditioned)
+        actor_h = self._tower_forward(self.actor_tower, parsed)
+        if self.is_continuous:
+            loc, scale = torch.split(self.actor(actor_h), self.atn_dim, dim=1)
+            return torch.distributions.Normal(loc, F.softplus(scale) + 1e-4)
+        return torch.split(self.actor(actor_h), self.atn_dim, dim=1)
+
 
 class DriveConditionedPaper(_DrivePaperBase):
     """Paper-exact Gigaflow MLP architecture with reward conditioning."""
