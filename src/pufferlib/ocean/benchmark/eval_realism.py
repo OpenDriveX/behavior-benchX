@@ -784,7 +784,7 @@ def _run_ppo_family_rollouts(
                 dst = ob_dev_buf[:n_rows]
                 dst.copy_(ob_pin_bufs[slot][:n_rows], non_blocking=True)
                 if multi_chunk:
-                    ob_pin_events[slot].record()
+                    ob_pin_events[slot].record(torch.cuda.current_stream(ppo_device))
                     ob_pin_used[slot] = True
                 return dst
             if n_rows <= ob_dev_buf.shape[0]:

@@ -257,7 +257,10 @@ class TorchPolicyBatchPlanner(BatchPlanner):
         self.clip_actions = clip_actions
 
         self._hidden_state: Any = None
-        self._pinned_in: Any = None
+        self._pinned_in_bufs: Optional[list[Any]] = None
+        self._pinned_in_events: Optional[list[Any]] = None
+        self._pinned_in_used: list[bool] = [False, False]
+        self._pinned_in_slot: int = 0
         self._dev_in: Any = None
         self._out_buf: Optional[np.ndarray] = None
         self._batch_size: int = 0
@@ -266,6 +269,7 @@ class TorchPolicyBatchPlanner(BatchPlanner):
         self._ego_action_indices: Optional[np.ndarray] = None
 
     def reset_batch(self, env, map_ids: list[int], ego_action_indices: np.ndarray) -> None:
+        self._sync_pinned_in()
         self._batch_size = len(map_ids)
         self._map_ids = list(map_ids)
         self._ego_action_indices = np.asarray(ego_action_indices, dtype=np.int32)
@@ -296,6 +300,14 @@ class TorchPolicyBatchPlanner(BatchPlanner):
             return t if self.device.type != "cuda" else t.to(self.device)
         return obj
 
+    def _sync_pinned_in(self) -> None:
+        if self._pinned_in_events is None:
+            return
+        for slot, ev in enumerate(self._pinned_in_events):
+            if self._pinned_in_used[slot]:
+                ev.synchronize()
+                self._pinned_in_used[slot] = False
+
     def _to_device_tensor(self, arr: Any):
         import torch
 
@@ -310,14 +322,33 @@ class TorchPolicyBatchPlanner(BatchPlanner):
         if self.device.type != "cuda":
             return torch.from_numpy(arr_c)
         shape = arr_c.shape
-        if self._pinned_in is None or self._pinned_in.shape[1:] != shape[1:] or self._pinned_in.shape[0] < shape[0]:
+        if not shape:
+            return torch.as_tensor(arr_c, dtype=torch.float32, device=self.device)
+        if (
+            self._pinned_in_bufs is None
+            or self._pinned_in_bufs[0].shape[1:] != shape[1:]
+            or self._pinned_in_bufs[0].shape[0] < shape[0]
+        ):
+            self._sync_pinned_in()
             cap_b = max(shape[0], self._batch_size, 1)
-            self._pinned_in = torch.empty((cap_b, *shape[1:]), dtype=torch.float32, pin_memory=True)
+            self._pinned_in_bufs = [
+                torch.empty((cap_b, *shape[1:]), dtype=torch.float32, pin_memory=True)
+                for _ in range(2)
+            ]
+            self._pinned_in_events = [torch.cuda.Event() for _ in range(2)]
+            self._pinned_in_used = [False, False]
+            self._pinned_in_slot = 0
             self._dev_in = torch.empty((cap_b, *shape[1:]), dtype=torch.float32, device=self.device)
-        host_slice = self._pinned_in[: shape[0]]
+        slot = self._pinned_in_slot
+        self._pinned_in_slot = 1 - slot
+        if self._pinned_in_used[slot]:
+            self._pinned_in_events[slot].synchronize()
+        host_slice = self._pinned_in_bufs[slot][: shape[0]]
         host_slice.copy_(torch.from_numpy(arr_c))
         dev_slice = self._dev_in[: shape[0]]
         dev_slice.copy_(host_slice, non_blocking=True)
+        self._pinned_in_events[slot].record(torch.cuda.current_stream(self.device))
+        self._pinned_in_used[slot] = True
         return dev_slice
 
     def plan_batch(
@@ -430,5 +461,6 @@ class TorchPolicyBatchPlanner(BatchPlanner):
         return out
 
     def close_batch(self) -> None:
+        self._sync_pinned_in()
         self._hidden_state = None
         self._roadgraphs = None

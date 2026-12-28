@@ -324,25 +324,37 @@ def _detect_unshared_torch_module_bytes(p0: Any, p1: Any) -> int:
 class ActionConverter:
     """Handles conversion between continuous and discrete action spaces."""
 
-    def __init__(self, config: ActionConfig):
+    def __init__(self, config: ActionConfig, dynamics_model: str = "classic"):
         self.config = config
+        self.dynamics_model = str(dynamics_model)
+        if (
+            self.dynamics_model == "jerk"
+            and len(config.accel_values) == 7
+            and len(config.steer_values) == 13
+        ):
+            # Normalized 4x3 JERK grid matching drive.h JERK_LONG=[-15,-4,0,4], JERK_LAT=[-4,0,4].
+            self._accel_values = np.array([-1.0, -4.0 / 15.0, 0.0, 1.0], dtype=np.float32)
+            self._steer_values = np.array([-1.0, 0.0, 1.0], dtype=np.float32)
+        else:
+            self._accel_values = np.asarray(config.accel_values, dtype=np.float32)
+            self._steer_values = np.asarray(config.steer_values, dtype=np.float32)
         self._neutral_idx = self.to_index(config.neutral_action)
 
     def to_index(self, action: np.ndarray) -> int:
         """Convert single continuous action to discrete index."""
-        accel_idx = int(np.argmin(np.abs(self.config.accel_values - action[0])))
-        steer_idx = int(np.argmin(np.abs(self.config.steer_values - action[1])))
-        return accel_idx * len(self.config.steer_values) + steer_idx
+        accel_idx = int(np.argmin(np.abs(self._accel_values - action[0])))
+        steer_idx = int(np.argmin(np.abs(self._steer_values - action[1])))
+        return accel_idx * len(self._steer_values) + steer_idx
 
     def to_index_batch(self, actions: np.ndarray) -> np.ndarray:
         """Convert batch of continuous actions to discrete indices."""
         accel_idx = np.argmin(
-            np.abs(self.config.accel_values[None, :] - actions[:, 0:1]), axis=1
+            np.abs(self._accel_values[None, :] - actions[:, 0:1]), axis=1
         )
         steer_idx = np.argmin(
-            np.abs(self.config.steer_values[None, :] - actions[:, 1:2]), axis=1
+            np.abs(self._steer_values[None, :] - actions[:, 1:2]), axis=1
         )
-        return (accel_idx * len(self.config.steer_values) + steer_idx).astype(np.int32)
+        return (accel_idx * len(self._steer_values) + steer_idx).astype(np.int32)
 
     @property
     def neutral_index(self) -> int:
@@ -494,7 +506,9 @@ class Evaluator:
         self.config = config
         self.ego_planner_factory = ego_planner_factory
         self.other_planner_factory = other_planner_factory
-        self.converter = ActionConverter(config.action_config)
+        self.converter = ActionConverter(
+            config.action_config, dynamics_model=self._effective_dynamics_model()
+        )
         self.all_metrics: List[MapMetrics] = []
         self._total_maps = 0  # set in run()
         self._start_time = 0.0
@@ -1376,12 +1390,44 @@ class Evaluator:
             return t_type, (t_sec.get(t_type, {}) or {})
         return None
 
+    def _effective_action_type(self) -> str:
+        overrides = self.config.env_reward_overrides or {}
+        return str(overrides.get("action_type", self.config.action_type))
+
+    def _effective_dynamics_model(self) -> str:
+        overrides = self.config.env_reward_overrides or {}
+        return str(overrides.get("dynamics_model", self.config.dynamics_model))
+
     def _discrete_neutral_index(self) -> int:
         """Return neutral discrete action index for current dynamics model."""
-        if self.config.dynamics_model == "jerk":
+        if self._effective_dynamics_model() == "jerk":
             # JERK_LONG=[-15, -4, 0, 4] (idx 2 = 0), JERK_LAT=[-4, 0, 4] (idx 1 = 0)
             return 2 * 3 + 1
         return self.converter.neutral_index
+
+    def _ego_action_to_discrete_index(self, raw_act: Any) -> int:
+        """Convert a single ego planner action (scalar discrete or 2D continuous) to discrete index."""
+        arr_a = np.asarray(raw_act)
+        if arr_a.ndim == 0 or arr_a.size == 1:
+            return int(arr_a.reshape(-1)[0])
+        return int(self.converter.to_index(arr_a.reshape(-1)))
+
+    def _convert_other_actions(
+        self, other_act: Any, target_shape: tuple[int, ...], is_discrete: bool
+    ) -> np.ndarray:
+        """Normalize traffic planner output to match env action buffer slice shape/dtype."""
+        if not is_discrete:
+            if isinstance(other_act, np.ndarray) and other_act.ndim == 2:
+                return other_act
+            return np.atleast_2d(other_act)
+        arr = np.asarray(other_act)
+        n_other = int(target_shape[0])
+        if arr.size == n_other:
+            return arr.astype(np.int32, copy=False).reshape(target_shape)
+        arr2 = np.atleast_2d(arr.astype(np.float32, copy=False))
+        if arr2.ndim == 2 and arr2.shape == (n_other, 2):
+            return self.converter.to_index_batch(arr2).reshape(target_shape)
+        return arr.astype(np.int32, copy=False).reshape(target_shape)
 
     @staticmethod
     def _safe_close_planner(planner: Any) -> None:
@@ -1458,14 +1504,8 @@ class Evaluator:
             batch_env, ego_planners, valid_slots, ego_action_indices
         )
 
-    @staticmethod
-    def _assign_other_actions(sv: Any, om: Any, other_act: Any, is_discrete: bool) -> None:
-        if is_discrete:
-            sv.actions[om] = np.asarray(other_act, dtype=np.int32).reshape(sv.actions[om].shape)
-        elif isinstance(other_act, np.ndarray) and other_act.ndim == 2:
-            sv.actions[om] = other_act
-        else:
-            sv.actions[om] = np.atleast_2d(other_act)
+    def _assign_other_actions(self, sv: Any, om: Any, other_act: Any, is_discrete: bool) -> None:
+        sv.actions[om] = self._convert_other_actions(other_act, sv.actions[om].shape, is_discrete)
 
     @staticmethod
     def _check_unshared_fallback(
@@ -1530,7 +1570,7 @@ class Evaluator:
         if is_batched:
             self.resolved_num_workers = eff_cw
         should_end_on_done = 1 if self.config.goal_behavior >= 2 else 0
-        is_discrete = self.config.action_type == "discrete"
+        is_discrete = self._effective_action_type() == "discrete"
         neutral_disc_idx = self._discrete_neutral_index() if is_discrete else 0
         neutral_fill = neutral_disc_idx if is_discrete else 0.0
         component_names = Drive.REWARD_COMPONENT_NAMES
@@ -1807,6 +1847,7 @@ class Evaluator:
                         batch_env.num_obs,
                         is_discrete,
                         _detect_unshared_torch_module_bytes,
+                        converter=self.converter,
                     )
 
                 if is_batched and hasattr(batch_planner, "reset_batch") and callable(batch_planner.reset_batch):
@@ -1987,8 +2028,7 @@ class Evaluator:
                                 raw_act = ego_planners[i].plan(current_step=step_idx, obs=ego_obs_views[i], extract_trajectories=False)
                                 plan_time_ms[i] += (_perf_counter() - t0) * 1000.0
                                 if is_discrete:
-                                    arr_a = np.asarray(raw_act)
-                                    sv.actions[ego_a] = int(arr_a.reshape(-1)[0]) if (arr_a.ndim == 0 or arr_a.size == 1) else int(self.converter.to_index(arr_a))
+                                    sv.actions[ego_a] = self._ego_action_to_discrete_index(raw_act)
                                 else:
                                     sv.actions[ego_a] = raw_act
                                 ego_ok_slots.append(i)
@@ -2478,12 +2518,19 @@ class Evaluator:
                 n_objs = binding.vec_get_num_objects(env.c_envs)
                 pre_obj_buf = np.empty((max(1, n_objs), 8), dtype=np.float32)
 
-            final_actions = np.zeros((num_agents, 2), dtype=np.float32)
+            is_discrete = (
+                getattr(env, "_action_type_flag", 1 if self._effective_action_type() != "discrete" else 0) == 0
+            )
+            neutral_disc_idx = self._discrete_neutral_index() if is_discrete else 0
+            if is_discrete:
+                final_actions = np.full(env.actions.shape, neutral_disc_idx, dtype=env.actions.dtype)
+            else:
+                final_actions = np.zeros((num_agents, 2), dtype=np.float32)
             other_mask = None
             skip_other_obs_and_plan = False
             if len(planners) > 1 and num_agents > 1:
                 other_plan_fn = getattr(type(planners[1]), "plan", None)
-                if other_plan_fn in (IDMPlanner.plan, ConstantVelocityPlanner.plan):
+                if other_plan_fn in _C_NATIVE_TRAFFIC_PLANS:
                     skip_other_obs_and_plan = True
                 else:
                     other_mask = np.ones(num_agents, dtype=bool)
@@ -2581,9 +2628,13 @@ class Evaluator:
                     )
 
                 # Plan
-                final_actions.fill(0.0)
+                final_actions.fill(neutral_disc_idx if is_discrete else 0.0)
                 t0 = time.perf_counter()
-                final_actions[ego_agent_idx, :] = planners[0].plan(current_step=step_idx, obs=obs[ego_agent_idx], extract_trajectories=extract_trajs)
+                raw_ego_act = planners[0].plan(current_step=step_idx, obs=obs[ego_agent_idx], extract_trajectories=extract_trajs)
+                if is_discrete:
+                    final_actions[ego_agent_idx] = self._ego_action_to_discrete_index(raw_ego_act)
+                else:
+                    final_actions[ego_agent_idx, :] = raw_ego_act
                 planning_time_ms = (time.perf_counter() - t0) * 1000
                 metrics.planning_time_ms += planning_time_ms
 
@@ -2603,9 +2654,10 @@ class Evaluator:
                 # Other agents — pass all non-ego observations as batch
                 if other_mask is not None:
                     other_obs = obs[other_mask]  # (num_agents-1, obs_dim)
-                    other_actions = planners[1].plan(current_step=step_idx, obs=other_obs)  # (num_agents-1, 2) or (2,)
-                    other_actions = np.atleast_2d(other_actions)
-                    final_actions[other_mask, :] = other_actions
+                    other_actions = planners[1].plan(current_step=step_idx, obs=other_obs)  # (num_agents-1, 2) or (2,) or discrete
+                    final_actions[other_mask] = self._convert_other_actions(
+                        other_actions, final_actions[other_mask].shape, is_discrete
+                    )
 
                 # Counterfactual step (hybrid planner: step copy with other planner)
                 ego_planner = planners[0]
@@ -2623,7 +2675,10 @@ class Evaluator:
                     )
 
                     cf_actions = final_actions.copy()
-                    cf_actions[ego_agent_idx, :] = ego_planner.last_counterfactual_action
+                    if is_discrete:
+                        cf_actions[ego_agent_idx] = self._ego_action_to_discrete_index(ego_planner.last_counterfactual_action)
+                    else:
+                        cf_actions[ego_agent_idx, :] = ego_planner.last_counterfactual_action
                     _, cf_rewards_arr, _, _, _ = env.step(cf_actions)
                     cf_reward = float(cf_rewards_arr[ego_agent_idx])
 
@@ -2989,7 +3044,14 @@ class Evaluator:
             vy = ego.get("vy", 0.0)
             ego_speed = (vx**2 + vy**2) ** 0.5
 
-        title = f"Map {map_idx} | Step {step_idx + 1} | v={ego_speed:.1f} m/s | a=[{action0[0]:+.2f}, {action0[1]:+.2f}]"
+        act_arr = np.asarray(action0).reshape(-1)
+        if act_arr.size >= 2:
+            act_str = f"[{act_arr[0]:+.2f}, {act_arr[1]:+.2f}]"
+        elif act_arr.size == 1:
+            act_str = f"{int(act_arr[0])}"
+        else:
+            act_str = "[]"
+        title = f"Map {map_idx} | Step {step_idx + 1} | v={ego_speed:.1f} m/s | a={act_str}"
         # Show active planner for hybrid planner
         if hasattr(planner, '_using_pdm'):
             active = "PDM" if planner._using_pdm else "PPO"

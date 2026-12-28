@@ -251,27 +251,35 @@ def _is_uniform_builtin_policy(inners: List[Any]) -> Optional[str]:
 
 
 class _DeviceObsStaging:
-    """Reusable CPU/CUDA input tensor staging with pinned host buffer on CUDA."""
+    """Reusable CPU/CUDA input tensor staging with event-synchronized pinned host buffer on CUDA."""
 
     def __init__(self, device: Any):
         self.device = device
         self.is_cuda = getattr(device, "type", "") == "cuda"
         self._pinned: Any = None
         self._dev_buf: Any = None
+        self._h2d_event: Any = None
+        self._h2d_pending: bool = False
 
     def to_tensor(self, arr: np.ndarray, torch_mod: Any) -> Any:
         arr_c = np.ascontiguousarray(arr, dtype=np.float32)
         if not self.is_cuda:
             return torch_mod.from_numpy(arr_c)
         n, d = arr_c.shape
+        if self._h2d_pending and self._h2d_event is not None:
+            self._h2d_event.synchronize()
+            self._h2d_pending = False
         if self._pinned is None or self._pinned.shape[1] != d or self._pinned.shape[0] < n:
             cap = max(n, 1)
             self._pinned = torch_mod.empty((cap, d), dtype=torch_mod.float32, pin_memory=True)
             self._dev_buf = torch_mod.empty((cap, d), dtype=torch_mod.float32, device=self.device)
+            self._h2d_event = torch_mod.cuda.Event()
         h_slice = self._pinned[:n]
         h_slice.copy_(torch_mod.from_numpy(arr_c))
         d_slice = self._dev_buf[:n]
         d_slice.copy_(h_slice, non_blocking=True)
+        self._h2d_event.record(torch_mod.cuda.current_stream(self.device))
+        self._h2d_pending = True
         return d_slice
 
 
@@ -390,6 +398,8 @@ class WavefrontEgoPolicyAdapter:
                 if self.is_discrete:
                     if arr.ndim == 2 and arr.shape == (k, 2):
                         act_k = self.converter.to_index_batch(arr.astype(np.float32, copy=False))
+                    elif k == 1 and arr.ndim == 1 and arr.shape == (2,):
+                        act_k = self.converter.to_index_batch(arr.reshape(1, 2).astype(np.float32, copy=False))
                     elif arr.size == k:
                         act_k = arr.reshape(k).astype(np.int32, copy=False)
                     else:
@@ -488,12 +498,14 @@ class WavefrontTrafficPolicyAdapter:
         slot_spans: dict[int, tuple[int, int]],
         total_other: int,
         obs_dim: int,
+        converter: Any = None,
     ):
         self.kind = kind  # "recurrent", "conditioned_paper", "custom_batch_obs"
         self.p0 = p0
         self.classic_wrapper = classic_wrapper
         self.slot_spans = slot_spans
         self.total_other = total_other
+        self.converter = converter
         self.device = getattr(p0, "device", None)
         self._staging = _DeviceObsStaging(self.device) if self.device is not None else None
         self._obs_pack = np.empty((total_other, obs_dim), dtype=np.float32)
@@ -516,6 +528,7 @@ class WavefrontTrafficPolicyAdapter:
         obs_dim: int,
         is_discrete: bool,
         unshared_bytes_fn: Any,
+        converter: Any = None,
     ) -> Optional["WavefrontTrafficPolicyAdapter"]:
         if obs_dim <= 0:
             return None
@@ -532,7 +545,7 @@ class WavefrontTrafficPolicyAdapter:
             return None
 
         builtin_kind = _is_uniform_builtin_policy(inners)
-        if builtin_kind is not None and is_discrete:
+        if builtin_kind is not None and is_discrete and converter is None:
             return None
         kind: Optional[str] = builtin_kind
         if kind is None:
@@ -568,6 +581,7 @@ class WavefrontTrafficPolicyAdapter:
             slot_spans=slot_spans,
             total_other=cur,
             obs_dim=obs_dim,
+            converter=converter,
         )
 
     def step(
@@ -610,9 +624,14 @@ class WavefrontTrafficPolicyAdapter:
                 raw_acts = self.p0.plan(current_step=step_idx, obs=obs_batch)
                 arr = np.asarray(raw_acts)
                 if is_discrete:
-                    if arr.size != pos:
+                    if arr.size == pos:
+                        acts_all = arr.reshape(pos).astype(np.int32, copy=False)
+                    elif arr.ndim == 2 and arr.shape == (pos, 2) and self.converter is not None:
+                        acts_all = self.converter.to_index_batch(arr.astype(np.float32, copy=False))
+                    elif pos == 1 and arr.ndim == 1 and arr.shape == (2,) and self.converter is not None:
+                        acts_all = self.converter.to_index_batch(arr.reshape(1, 2).astype(np.float32, copy=False))
+                    else:
                         return False
-                    acts_all = arr.reshape(pos)
                 else:
                     if arr.ndim != 2 or arr.shape[0] != pos:
                         return False
@@ -666,6 +685,8 @@ class WavefrontTrafficPolicyAdapter:
                             ).cpu().numpy().astype(np.float32, copy=False)
                         else:
                             acts_all = self.p0._decode_classic_actions_np(idx.cpu().numpy(), obs_batch)
+                if is_discrete:
+                    acts_all = self.converter.to_index_batch(acts_all)
             except Exception:
                 log.debug(
                     "Built-in batched traffic policy failed on step %d; falling back to per-slot",

@@ -1591,3 +1591,290 @@ def test_review_fixes_lane_numpy_types_entity_list_and_adapters(tmp_path: Path, 
     cfg_b = {"eval": {"episode_length": 10}, "planner": {"type": "ppo", "ppo": {"weights_path": "x.pt", "device": "cuda"}}}
     sp_cuda = extract_shareable_registry_spec(functools.partial(create_ego_planner, cfg_b), "planner")
     assert sp_cpu is not None and sp_cuda is not None and sp_cpu[3] != sp_cuda[3]
+
+
+# ---------------------------------------------------------------------------
+# 14. Regression tests: CUDA TorchPolicyBatchPlanner pinned-mem race & seq/wf discrete parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_torch_policy_batch_planner_pinned_mem_no_race():
+    """Verify TorchPolicyBatchPlanner has zero pinned-memory H2D race when action_transform does not sync."""
+    B, D = 128, 1024
+    dev = torch.device("cuda:0")
+    W = torch.randn(D, D, device=dev) * 0.001
+    checks: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+
+    class _SlowTagModel(nn.Module):
+        def __init__(self, mat: torch.Tensor):
+            super().__init__()
+            self.register_buffer("W", mat)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            checks.append((x.shape[0], x.min(), x.max()))
+            y = x
+            if x.shape[1] == self.W.shape[0]:
+                for _ in range(12):
+                    y = y @ self.W
+            return y[:, :2]
+
+    model = _SlowTagModel(W).to(dev).eval()
+
+    # 1. action_transform returns a CPU numpy array without triggering any host-device sync
+    bp_np = TorchPolicyBatchPlanner(
+        model,
+        device=dev,
+        action_transform=lambda _out: np.zeros((_out.shape[0], 2), dtype=np.float32),
+    )
+    bp_np.reset_batch(None, list(range(B)), np.zeros(B, dtype=np.int32))
+    full_mask = np.ones(B, dtype=bool)
+    partial_mask = np.zeros(B, dtype=bool)
+    partial_mask[:64] = True
+    for step in range(30):
+        m = full_mask if step % 3 != 2 else partial_mask
+        obs = np.full((B, D), float(step + 1), dtype=np.float32)
+        out = bp_np.plan_batch(step, m, obs=obs)
+        assert out.shape == (B, 2)
+    bp_np.close_batch()
+    torch.cuda.synchronize(dev)
+
+    assert len(checks) == 30
+    for step, (n_seen, vmin, vmax) in enumerate(checks):
+        expected_n = B if step % 3 != 2 else 64
+        assert n_seen == expected_n
+        assert float(vmin.item()) == float(step + 1)
+        assert float(vmax.item()) == float(step + 1)
+
+    # 2. action_transform returns a CPU torch.Tensor (no CUDA sync) + shape reallocation mid-run
+    checks.clear()
+    bp_cpu_t = TorchPolicyBatchPlanner(
+        model,
+        device=dev,
+        obs_transform=lambda x, idx, step: x if step < 8 else x[:, :512],
+        action_transform=lambda _out: torch.zeros((_out.shape[0], 2), dtype=torch.float32),
+    )
+    bp_cpu_t.reset_batch(None, list(range(B)), np.zeros(B, dtype=np.int32))
+    for step in range(16):
+        obs = np.full((B, D), float(100 + step), dtype=np.float32)
+        bp_cpu_t.plan_batch(step, full_mask, obs=obs)
+    # Also verify reset_batch drains any pending H2D events safely before another batch
+    bp_cpu_t.reset_batch(None, list(range(B)), np.zeros(B, dtype=np.int32))
+    bp_cpu_t.plan_batch(16, full_mask, obs=np.full((B, D), 116.0, dtype=np.float32))
+    bp_cpu_t.close_batch()
+    torch.cuda.synchronize(dev)
+
+    assert len(checks) == 17
+    for step, (_, vmin, vmax) in enumerate(checks):
+        assert float(vmin.item()) == float(100 + step)
+        assert float(vmax.item()) == float(100 + step)
+
+
+def test_sequential_vs_wavefront_discrete_action_parity(tmp_path: Path, monkeypatch):
+    """Evaluator._evaluate_map (batch_size=1) matches wavefront (batch_size>1) bit-exact under action_type='discrete'."""
+    from pufferlib.evaluation import _wavefront_adapters as wf_mod
+
+    maps = [
+        _make_map(0, n_agents=1, n_lanes=8, traj_len=25),  # solo ego
+        _make_map(1, n_agents=3, n_lanes=8, traj_len=25),  # n_other == 2 edge case!
+        _make_map(2, n_agents=6, n_lanes=8, traj_len=25, collision_setup="front"),
+        _make_map(3, n_agents=6, n_lanes=8, traj_len=25, spacing=13.0),
+    ]
+    root = _write_split(tmp_path, maps)
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(root))
+
+    env_c = Drive(
+        data_root=str(root), split="validation", num_maps=1, map_id=2, use_all_maps=False,
+        action_type="continuous", dynamics_model="classic", control_mode="control_evaluation",
+        episode_length=25, num_agents=32,
+    )
+    obs_dim = env_c.num_obs
+    torch.manual_seed(17)
+    ppo = PPOPlanner(env_c, 0, np.array([-1.0, -1.0]), np.array([1.0, 1.0]), PPOConfig(device="cpu", weights_path=""))
+    ppo_ckpt = str(tmp_path / "ppo_disc_parity.pt")
+    torch.save({"model_state_dict": ppo.policy.state_dict()}, ppo_ckpt)
+    env_c.close()
+
+    env_j = Drive(
+        data_root=str(root), split="validation", num_maps=1, map_id=2, use_all_maps=False,
+        action_type="continuous", dynamics_model="jerk", reward_conditioning=True,
+        control_mode="control_evaluation", episode_length=25, num_agents=32,
+    )
+    torch.manual_seed(29)
+    cp = ConditionedPaperPlanner(
+        env_j, 0, np.array([-1.0, -1.0]), np.array([1.0, 1.0]), ConditionedPaperConfig(device="cpu", weights_path="")
+    )
+    cp_ckpt = str(tmp_path / "cp_disc_parity.pt")
+    torch.save({"model_state_dict": cp.policy.state_dict()}, cp_ckpt)
+    env_j.close()
+
+    idm_cfg = {"eval": {"episode_length": 25}, "traffic": {"type": "idm", "idm": {"target_velocity": 12.0}}}
+    cv_cfg = {"eval": {"episode_length": 25}, "traffic": {"type": "constant_velocity"}}
+    ppo_ego_cfg = {"eval": {"episode_length": 25}, "planner": {"type": "ppo", "ppo": {"weights_path": ppo_ckpt, "device": "cpu"}}}
+    ppo_traf_cfg = {"eval": {"episode_length": 25}, "traffic": {"type": "ppo", "ppo": {"weights_path": ppo_ckpt, "device": "cpu"}}}
+    cp_ego_cfg = {"eval": {"episode_length": 25}, "planner": {"type": "conditioned_paper", "conditioned_paper": {"weights_path": cp_ckpt, "device": "cpu"}}}
+    other_idm = functools.partial(create_traffic_controller, idm_cfg)
+    other_cv = functools.partial(create_traffic_controller, cv_cfg)
+    ego_map = {0: 0, 1: 0, 2: 0, 3: 2}
+
+    # 1. Built-in PPOPlanner (returns continuous (2,)) + IDM traffic: batch_size=1 vs batch_size=4
+    ev_ppo_s = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=4, episode_length=25, action_type="discrete", num_workers=1, batch_size=1, output_dir=str(tmp_path / "dp_ppo_s")),
+        functools.partial(create_ego_planner, ppo_ego_cfg), other_idm,
+    )
+    ev_ppo_w = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=4, episode_length=25, action_type="discrete", num_workers=1, batch_size=4, output_dir=str(tmp_path / "dp_ppo_w")),
+        functools.partial(create_ego_planner, ppo_ego_cfg), other_idm,
+    )
+    ev_ppo_s.run([0, 1, 2, 3], ego_agent_indices=ego_map)
+    ev_ppo_w.run([0, 1, 2, 3], ego_agent_indices=ego_map)
+    assert len(ev_ppo_s.all_metrics) == 4 and len(ev_ppo_w.all_metrics) == 4
+    for a, b in zip(ev_ppo_s.all_metrics, ev_ppo_w.all_metrics):
+        _assert_metrics_close(a, b, tol=1e-5)
+
+    # 2. PPO ego + PPO traffic (returns continuous (n_other, 2)): batch_size=1 vs batch_size=4 (batched & fallback)
+    ev_pt_s = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=4, episode_length=25, action_type="discrete", num_workers=1, batch_size=1, output_dir=str(tmp_path / "dp_pt_s")),
+        functools.partial(create_ego_planner, ppo_ego_cfg),
+        functools.partial(create_traffic_controller, ppo_traf_cfg),
+    )
+    ev_pt_w = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=4, episode_length=25, action_type="discrete", num_workers=1, batch_size=4, output_dir=str(tmp_path / "dp_pt_w")),
+        functools.partial(create_ego_planner, ppo_ego_cfg),
+        functools.partial(create_traffic_controller, ppo_traf_cfg),
+    )
+    ev_pt_fb = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=4, episode_length=25, action_type="discrete", num_workers=1, batch_size=4, output_dir=str(tmp_path / "dp_pt_fb")),
+        functools.partial(create_ego_planner, ppo_ego_cfg),
+        functools.partial(create_traffic_controller, ppo_traf_cfg),
+    )
+    ev_pt_s.run([0, 1, 2, 3], ego_agent_indices=ego_map)
+    ev_pt_w.run([0, 1, 2, 3], ego_agent_indices=ego_map)
+    with mock.patch.object(wf_mod.WavefrontTrafficPolicyAdapter, "try_create", return_value=None):
+        ev_pt_fb.run([0, 1, 2, 3], ego_agent_indices=ego_map)
+    assert len(ev_pt_s.all_metrics) == 4 and len(ev_pt_w.all_metrics) == 4 and len(ev_pt_fb.all_metrics) == 4
+    for a, b, c in zip(ev_pt_s.all_metrics, ev_pt_w.all_metrics, ev_pt_fb.all_metrics):
+        _assert_metrics_close(a, b, tol=1e-5)
+        _assert_metrics_close(a, c, tol=1e-5)
+
+    # 3. Custom discrete ego + custom discrete traffic (including n_other == 2 shape (2,) edge case!)
+    torch.manual_seed(53)
+    mlp_d = _TinyMLP(obs_dim, out_dim=91).eval()
+
+    class _CustomDiscTraffic(BasePlanner):
+        supports_batch_obs = True
+
+        def __init__(self):
+            super().__init__(horizon=1, action_dim=2, action_lb=np.array([-1.0, -1.0]), action_ub=np.array([1.0, 1.0]))
+
+        @property
+        def population_size(self) -> int:
+            return 1
+
+        def plot(self, ax, state, axis_limits=None):
+            pass
+
+        def plan(self, current_step=0, obs=None, extract_trajectories=False):
+            n = int(np.atleast_2d(obs).shape[0])
+            return np.full((n,), 45, dtype=np.int32)
+
+    ev_cd_s = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=4, episode_length=25, action_type="discrete", num_workers=1, batch_size=1, output_dir=str(tmp_path / "dp_cd_s")),
+        lambda e, ac, op, ei: _CustomBatchObsPlanner(mlp_d, batch_capable=True, discrete=True),
+        lambda e, ac, ei: _CustomDiscTraffic(),
+    )
+    ev_cd_w = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=4, episode_length=25, action_type="discrete", num_workers=1, batch_size=4, output_dir=str(tmp_path / "dp_cd_w")),
+        lambda e, ac, op, ei: _CustomBatchObsPlanner(mlp_d, batch_capable=True, discrete=True),
+        lambda e, ac, ei: _CustomDiscTraffic(),
+    )
+    ev_cd_s.run([0, 1, 2, 3], ego_agent_indices=ego_map)
+    ev_cd_w.run([0, 1, 2, 3], ego_agent_indices=ego_map)
+    assert len(ev_cd_s.all_metrics) == 4 and len(ev_cd_w.all_metrics) == 4
+    for a, b in zip(ev_cd_s.all_metrics, ev_cd_w.all_metrics):
+        _assert_metrics_close(a, b, tol=1e-5)
+
+    # 4. ConditionedPaperPlanner in dynamics_model='jerk' + action_type='discrete' (batch_size=1 vs 4)
+    ev_cp_s = Evaluator(
+        EvaluatorConfig(
+            split="validation", num_maps=4, episode_length=25, action_type="discrete",
+            dynamics_model="jerk", reward_conditioning=True, creward_deterministic=True,
+            num_workers=1, batch_size=1, output_dir=str(tmp_path / "dp_cp_s"),
+        ),
+        functools.partial(create_ego_planner, cp_ego_cfg), other_idm,
+    )
+    ev_cp_w = Evaluator(
+        EvaluatorConfig(
+            split="validation", num_maps=4, episode_length=25, action_type="discrete",
+            dynamics_model="jerk", reward_conditioning=True, creward_deterministic=True,
+            num_workers=1, batch_size=4, output_dir=str(tmp_path / "dp_cp_w"),
+        ),
+        functools.partial(create_ego_planner, cp_ego_cfg), other_idm,
+    )
+    ev_cp_s.run([0, 1, 2, 3])
+    ev_cp_w.run([0, 1, 2, 3])
+    assert len(ev_cp_s.all_metrics) == 4 and len(ev_cp_w.all_metrics) == 4
+    for a, b in zip(ev_cp_s.all_metrics, ev_cp_w.all_metrics):
+        _assert_metrics_close(a, b, tol=1e-5)
+
+    # 5. ConstantVelocity non-ego traffic under action_type='discrete' (classic & jerk) + env_reward_overrides
+    for dyn, neutral_idx in (("classic", 45), ("jerk", 7)):
+        class _ProbeNeutralEgo(BasePlanner):
+            requires_observations = False
+
+            def __init__(self, env, idx_val):
+                super().__init__(horizon=1, action_dim=2, action_lb=np.array([-1.0, -1.0]), action_ub=np.array([1.0, 1.0]))
+                self._env = env
+                self._idx_val = idx_val
+                self.agent1_speeds: list[float] = []
+
+            @property
+            def population_size(self) -> int:
+                return 1
+
+            def plot(self, ax, state, axis_limits=None):
+                pass
+
+            def plan(self, current_step=0, obs=None, extract_trajectories=False):
+                if current_step in (0, 8):
+                    st = self._env.get_state()[0]
+                    act_ids = st["active_agent_indices"]
+                    if len(act_ids) > 1:
+                        a1 = st["entities"][act_ids[1]]
+                        self.agent1_speeds.append(math.hypot(float(a1["vx"]), float(a1["vy"])))
+                return self._idx_val
+
+        probed: list[_ProbeNeutralEgo] = []
+
+        def _mk_probe(env, ac, op, ei, _idx=neutral_idx):
+            p = _ProbeNeutralEgo(env, _idx)
+            probed.append(p)
+            return p
+
+        ev_cv_s = Evaluator(
+            EvaluatorConfig(
+                split="validation", num_maps=2, episode_length=12, action_type="continuous",
+                dynamics_model=dyn, goal_behavior=3, num_workers=1, batch_size=1,
+                env_reward_overrides={"action_type": "discrete"},
+                output_dir=str(tmp_path / f"dp_cv_s_{dyn}"),
+            ),
+            _mk_probe, other_cv,
+        )
+        ev_cv_w = Evaluator(
+            EvaluatorConfig(
+                split="validation", num_maps=2, episode_length=12, action_type="continuous",
+                dynamics_model=dyn, goal_behavior=3, num_workers=1, batch_size=2,
+                env_reward_overrides={"action_type": "discrete"},
+                output_dir=str(tmp_path / f"dp_cv_w_{dyn}"),
+            ),
+            lambda e, ac, op, ei, _idx=neutral_idx: _ProbeNeutralEgo(e, _idx), other_cv,
+        )
+        ev_cv_s.run([1, 3])
+        ev_cv_w.run([1, 3])
+        assert len(ev_cv_s.all_metrics) == 2 and len(ev_cv_w.all_metrics) == 2
+        for a, b in zip(ev_cv_s.all_metrics, ev_cv_w.all_metrics):
+            _assert_metrics_close(a, b, tol=1e-5)
+        # Non-ego CV agent1 in batch_size=1 must maintain constant speed (NOT brake via index 0!)
+        for p in probed:
+            assert len(p.agent1_speeds) == 2
+            assert abs(p.agent1_speeds[1] - p.agent1_speeds[0]) < 1e-3
