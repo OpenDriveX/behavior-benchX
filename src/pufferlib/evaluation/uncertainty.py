@@ -121,6 +121,7 @@ class PolicyEnsemble:
 
         self.members = []
         self.lstm_states = []
+        self._obs_buffers = {}
 
         for path in weight_paths:
             member_config = PPOConfig(
@@ -147,6 +148,16 @@ class PolicyEnsemble:
 
         log.info("Created policy ensemble with %d members", len(self.members))
 
+    def _get_obs_tensor(self, obs_2d: np.ndarray, device: torch.device) -> torch.Tensor:
+        if device.type == "cpu":
+            return torch.from_numpy(np.ascontiguousarray(obs_2d, dtype=np.float32))
+        buf = self._obs_buffers.get(device)
+        if buf is None or buf.shape != obs_2d.shape:
+            buf = torch.empty(obs_2d.shape, dtype=torch.float32, device=device)
+            self._obs_buffers[device] = buf
+        buf.copy_(torch.as_tensor(obs_2d, dtype=torch.float32))
+        return buf
+
     def forward_all(self, obs: np.ndarray) -> List:
         """Forward observation through all ensemble members.
 
@@ -156,29 +167,34 @@ class PolicyEnsemble:
         Returns:
             List of logits from each ensemble member.
         """
+        if not self.members:
+            return []
+        obs_2d = np.atleast_2d(obs)
+        batch_size = obs_2d.shape[0]
+        obs_by_dev = {}
         logits_list = []
-        for member in self.members:
-            single = obs.ndim == 1
-            obs_2d = np.atleast_2d(obs)
-            batch_size = obs_2d.shape[0]
+        with torch.inference_mode():
+            for member in self.members:
+                dev = member.device
+                obs_tensor = obs_by_dev.get(dev)
+                if obs_tensor is None:
+                    obs_tensor = self._get_obs_tensor(obs_2d, dev)
+                    obs_by_dev[dev] = obs_tensor
 
-            obs_tensor = torch.from_numpy(obs_2d).float().to(member.device)
+                if member.lstm_h is None or member.lstm_h.shape[0] != batch_size:
+                    member.lstm_h = torch.zeros(
+                        batch_size, member.config.hidden_size, device=dev
+                    )
+                    member.lstm_c = torch.zeros(
+                        batch_size, member.config.hidden_size, device=dev
+                    )
+                state = {"lstm_h": member.lstm_h, "lstm_c": member.lstm_c}
 
-            if member.lstm_h is None or member.lstm_h.shape[0] != batch_size:
-                member.lstm_h = torch.zeros(
-                    batch_size, member.config.hidden_size, device=member.device
-                )
-                member.lstm_c = torch.zeros(
-                    batch_size, member.config.hidden_size, device=member.device
-                )
-            state = {"lstm_h": member.lstm_h, "lstm_c": member.lstm_c}
-
-            with torch.no_grad():
                 logits, _ = member.policy.forward_eval(obs_tensor, state)
 
-            member.lstm_h = state["lstm_h"]
-            member.lstm_c = state["lstm_c"]
-            logits_list.append(logits)
+                member.lstm_h = state["lstm_h"]
+                member.lstm_c = state["lstm_c"]
+                logits_list.append(logits)
 
         return logits_list
 
@@ -192,31 +208,43 @@ class PolicyEnsemble:
             Tuple of (logits_list, values) where values is a list of scalar
             value predictions from each ensemble member.
         """
+        if not self.members:
+            return [], []
+        obs_2d = np.atleast_2d(obs)
+        batch_size = obs_2d.shape[0]
+        obs_by_dev = {}
         logits_list = []
-        values = []
-        for member in self.members:
-            single = obs.ndim == 1
-            obs_2d = np.atleast_2d(obs)
-            batch_size = obs_2d.shape[0]
+        val_tensors = []
+        with torch.inference_mode():
+            for member in self.members:
+                dev = member.device
+                obs_tensor = obs_by_dev.get(dev)
+                if obs_tensor is None:
+                    obs_tensor = self._get_obs_tensor(obs_2d, dev)
+                    obs_by_dev[dev] = obs_tensor
 
-            obs_tensor = torch.from_numpy(obs_2d).float().to(member.device)
+                if member.lstm_h is None or member.lstm_h.shape[0] != batch_size:
+                    member.lstm_h = torch.zeros(
+                        batch_size, member.config.hidden_size, device=dev
+                    )
+                    member.lstm_c = torch.zeros(
+                        batch_size, member.config.hidden_size, device=dev
+                    )
+                state = {"lstm_h": member.lstm_h, "lstm_c": member.lstm_c}
 
-            if member.lstm_h is None or member.lstm_h.shape[0] != batch_size:
-                member.lstm_h = torch.zeros(
-                    batch_size, member.config.hidden_size, device=member.device
-                )
-                member.lstm_c = torch.zeros(
-                    batch_size, member.config.hidden_size, device=member.device
-                )
-            state = {"lstm_h": member.lstm_h, "lstm_c": member.lstm_c}
-
-            with torch.no_grad():
                 logits, value = member.policy.forward_eval(obs_tensor, state)
 
-            member.lstm_h = state["lstm_h"]
-            member.lstm_c = state["lstm_c"]
-            logits_list.append(logits)
-            values.append(value.mean().item())
+                member.lstm_h = state["lstm_h"]
+                member.lstm_c = state["lstm_c"]
+                logits_list.append(logits)
+                val_tensors.append(value.mean())
+
+        # Single D2H sync when all members share one device (typical GPU ensemble case)
+        first_dev = val_tensors[0].device
+        if all(t.device == first_dev for t in val_tensors):
+            values = [float(v) for v in torch.stack(val_tensors).cpu().tolist()]
+        else:
+            values = [float(t.item()) for t in val_tensors]
 
         return logits_list, values
 

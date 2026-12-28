@@ -5364,6 +5364,27 @@ void compute_observations(Drive *env) {
     (void)use_avx512;
     (void)use_avx2;
 
+    const int act_cnt = env->active_agent_count;
+    int i_start = 0;
+    int i_end = act_cnt;
+    const int ego_only = (env->obs_ego_only_idx >= 0 && env->obs_ego_only_idx < act_cnt);
+    if (ego_only) {
+        int target_i = env->obs_ego_only_idx;
+        int early_zero = 0;
+        for (int p = 0; p < target_i; p++) {
+            if (env->entities[env->active_agent_indices[p]].type > 3) {
+                early_zero = 1;
+                break;
+            }
+        }
+        if (early_zero || env->entities[env->active_agent_indices[target_i]].type > 3) {
+            memset(&observations[target_i][0], 0, (size_t)max_obs * sizeof(float));
+            return;
+        }
+        i_start = target_i;
+        i_end = target_i + 1;
+    }
+
     // Pack valid actor state once in O(num_actors) into L1-resident contiguous arrays
     // (stack fast-path for <= MAX_AGENTS, exact heap fallback when num_actors > MAX_AGENTS).
     float actor_x_stk[MAX_AGENTS];
@@ -5379,7 +5400,6 @@ void compute_observations(Drive *env) {
     int cand_slot_stk[MAX_AGENTS];
     float cand_dist_stk[MAX_AGENTS];
 
-    const int act_cnt = env->active_agent_count;
     const int cap_actors = (env->num_actors > MAX_AGENTS) ? env->num_actors : MAX_AGENTS;
     void *actor_heap = NULL;
     float *actor_x = actor_x_stk;
@@ -5421,57 +5441,83 @@ void compute_observations(Drive *env) {
     int valid_actor_count = 0;
     float actor_min_x = INFINITY, actor_max_x = -INFINITY;
     float actor_min_y = INFINITY, actor_max_y = -INFINITY;
-    for (int j = 0; j < env->num_actors && j < actor_cap_eff; j++) {
-        if (j < act_cnt) active_actor_slot[j] = -1;
-        int index = (j < act_cnt)
-                        ? env->active_agent_indices[j]
-                        : env->static_agent_indices[j - act_cnt];
-        if (index == -1) continue;
-        Entity *e = &env->entities[index];
-        if (e->type > 3) {
-            for (int r = j + 1; r < act_cnt && r < actor_cap_eff; r++) active_actor_slot[r] = -1;
-            break;
-        }
-        if (e->x == INVALID_POSITION || e->removed || e->respawn_timestep != -1) continue;
-        float smag = sqrtf(e->vx * e->vx + e->vy * e->vy);
-        float vdot = e->vx * e->heading_x + e->vy * e->heading_y;
-        if (j < act_cnt) active_actor_slot[j] = valid_actor_count;
-        float axj = e->x;
-        float ayj = e->y;
-        if (axj < actor_min_x) actor_min_x = axj;
-        if (axj > actor_max_x) actor_max_x = axj;
-        if (ayj < actor_min_y) actor_min_y = ayj;
-        if (ayj > actor_max_y) actor_max_y = ayj;
-        actor_indices[valid_actor_count] = index;
-        actor_x[valid_actor_count] = axj;
-        actor_y[valid_actor_count] = ayj;
-        actor_hx[valid_actor_count] = e->heading_x;
-        actor_hy[valid_actor_count] = e->heading_y;
-        actor_w_norm[valid_actor_count] = e->width / MAX_VEH_WIDTH;
-        actor_l_norm[valid_actor_count] = e->length / MAX_VEH_LEN;
-        actor_speed_norm[valid_actor_count] = copysignf(smag, vdot) / MAX_SPEED;
-        actor_type_f[valid_actor_count] = (float)e->type;
-        valid_actor_count++;
-    }
-
-    int i_start = 0;
-    int i_end = act_cnt;
-    if (env->obs_ego_only_idx >= 0 && env->obs_ego_only_idx < act_cnt) {
-        int target_i = env->obs_ego_only_idx;
-        int early_zero = 0;
-        for (int p = 0; p < target_i; p++) {
-            if (env->entities[env->active_agent_indices[p]].type > 3) {
-                early_zero = 1;
-                break;
+    if (ego_only) {
+        int target_i = i_start;
+        int ego_ent_idx = env->active_agent_indices[target_i];
+        Entity *ego_ent = &env->entities[ego_ent_idx];
+        if (target_i < actor_cap_eff) active_actor_slot[target_i] = -1;
+        if (ego_ent->respawn_timestep == -1) {
+            float ex0 = ego_ent->x;
+            float ey0 = ego_ent->y;
+            for (int j = 0; j < env->num_actors && j < actor_cap_eff; j++) {
+                int index = (j < act_cnt)
+                                ? env->active_agent_indices[j]
+                                : env->static_agent_indices[j - act_cnt];
+                if (index == -1) continue;
+                Entity *e = &env->entities[index];
+                if (e->type > 3) break;
+                if (index == ego_ent_idx || e->x == INVALID_POSITION || e->removed || e->respawn_timestep != -1) {
+                    continue;
+                }
+                float axj = e->x;
+                float ayj = e->y;
+                float dx = axj - ex0;
+                float dy = ayj - ey0;
+                float dist_sq = dx * dx + dy * dy;
+                if (!(dist_sq <= 2500.0f)) continue;
+                float smag = sqrtf(e->vx * e->vx + e->vy * e->vy);
+                float vdot = e->vx * e->heading_x + e->vy * e->heading_y;
+                if (axj < actor_min_x) actor_min_x = axj;
+                if (axj > actor_max_x) actor_max_x = axj;
+                if (ayj < actor_min_y) actor_min_y = ayj;
+                if (ayj > actor_max_y) actor_max_y = ayj;
+                actor_indices[valid_actor_count] = index;
+                actor_x[valid_actor_count] = axj;
+                actor_y[valid_actor_count] = ayj;
+                actor_hx[valid_actor_count] = e->heading_x;
+                actor_hy[valid_actor_count] = e->heading_y;
+                actor_w_norm[valid_actor_count] = e->width / MAX_VEH_WIDTH;
+                actor_l_norm[valid_actor_count] = e->length / MAX_VEH_LEN;
+                actor_speed_norm[valid_actor_count] = copysignf(smag, vdot) / MAX_SPEED;
+                actor_type_f[valid_actor_count] = (float)e->type;
+                cand_slot[valid_actor_count] = valid_actor_count;
+                cand_dist[valid_actor_count] = dist_sq;
+                valid_actor_count++;
             }
         }
-        if (early_zero) {
-            memset(&observations[target_i][0], 0, (size_t)max_obs * sizeof(float));
-            if (actor_heap) free(actor_heap);
-            return;
+    } else {
+        for (int j = 0; j < env->num_actors && j < actor_cap_eff; j++) {
+            if (j < act_cnt) active_actor_slot[j] = -1;
+            int index = (j < act_cnt)
+                            ? env->active_agent_indices[j]
+                            : env->static_agent_indices[j - act_cnt];
+            if (index == -1) continue;
+            Entity *e = &env->entities[index];
+            if (e->type > 3) {
+                for (int r = j + 1; r < act_cnt && r < actor_cap_eff; r++) active_actor_slot[r] = -1;
+                break;
+            }
+            if (e->x == INVALID_POSITION || e->removed || e->respawn_timestep != -1) continue;
+            float smag = sqrtf(e->vx * e->vx + e->vy * e->vy);
+            float vdot = e->vx * e->heading_x + e->vy * e->heading_y;
+            if (j < act_cnt) active_actor_slot[j] = valid_actor_count;
+            float axj = e->x;
+            float ayj = e->y;
+            if (axj < actor_min_x) actor_min_x = axj;
+            if (axj > actor_max_x) actor_max_x = axj;
+            if (ayj < actor_min_y) actor_min_y = ayj;
+            if (ayj > actor_max_y) actor_max_y = ayj;
+            actor_indices[valid_actor_count] = index;
+            actor_x[valid_actor_count] = axj;
+            actor_y[valid_actor_count] = ayj;
+            actor_hx[valid_actor_count] = e->heading_x;
+            actor_hy[valid_actor_count] = e->heading_y;
+            actor_w_norm[valid_actor_count] = e->width / MAX_VEH_WIDTH;
+            actor_l_norm[valid_actor_count] = e->length / MAX_VEH_LEN;
+            actor_speed_norm[valid_actor_count] = copysignf(smag, vdot) / MAX_SPEED;
+            actor_type_f[valid_actor_count] = (float)e->type;
+            valid_actor_count++;
         }
-        i_start = target_i;
-        i_end = target_i + 1;
     }
 
 #if BBX_HAVE_X86_SIMD
@@ -5550,7 +5596,9 @@ void compute_observations(Drive *env) {
         int obs_idx = ego_dim;
         int num_candidates = 0;
 
-        if (ego_entity->respawn_timestep == -1 && valid_actor_count > 0 &&
+        if (ego_only) {
+            num_candidates = valid_actor_count;
+        } else if (ego_entity->respawn_timestep == -1 && valid_actor_count > 0 &&
             !(ex0 < actor_min_x - 50.01f || ex0 > actor_max_x + 50.01f ||
               ey0 < actor_min_y - 50.01f || ey0 > actor_max_y + 50.01f)) {
 #if BBX_HAVE_X86_SIMD

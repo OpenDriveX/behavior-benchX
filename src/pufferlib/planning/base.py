@@ -34,9 +34,16 @@ class BasePlanner(ABC):
     roadgraph models using ``env.get_state()`` or C snapshots) may set class or
     instance attribute ``requires_observations = False`` so the evaluator can skip
     allocating and computing RL observation buffers.
+
+    Stateless or batch-capable custom subclasses whose ``plan(current_step, obs)``
+    accepts a 2D observation array of shape ``(K, obs_dim)`` and returns
+    ``(K, action_dim)`` (or ``(K,)`` for discrete actions) may set
+    ``supports_batch_obs = True`` so multi-map ``Evaluator`` wavefronts automatically
+    batch all active maps into a single forward pass per timestep.
     """
 
     requires_observations: bool = True
+    supports_batch_obs: bool = False
 
     def __init__(
         self,

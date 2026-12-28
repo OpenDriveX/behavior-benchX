@@ -72,7 +72,7 @@ class ConditionedPaperPlanner(BasePlanner):
     jerk-dynamics Drive env.
     """
 
-    def __init__(self, env, agent_idx, action_lb, action_ub, config):
+    def __init__(self, env, agent_idx, action_lb, action_ub, config, policy=None):
         super().__init__(
             horizon=1,
             action_dim=len(action_lb),
@@ -86,26 +86,38 @@ class ConditionedPaperPlanner(BasePlanner):
 
         self.device = torch.device(resolve_device(config.device, workload="ppo_inference"))
 
-        from pufferlib.ocean.torch import DriveConditionedPaper
-        from pufferlib.ocean.drive.drive import Drive
+        if policy is not None:
+            self.policy = policy
+        else:
+            from pufferlib.ocean.torch import DriveConditionedPaper
+            from pufferlib.planning.policy import _make_drive_space_proxy
 
-        # Build a throwaway env matching training exactly so the policy sees
-        # action_space=MultiDiscrete([12]), ego_dim=10, creward_dim=9.
-        policy_env = Drive(
-            episode_length=env.episode_length,
-            action_type="discrete",
-            dynamics_model="jerk",
-            reward_conditioning=True,
-            max_controlled_agents=1,
-            split=env.split,
-        )
-        self.policy = DriveConditionedPaper(
-            policy_env,
-            input_size=config.input_size,
-            hidden_size=config.hidden_size,
-        ).to(self.device)
-        self.policy.eval()
-        policy_env.close()
+            # Lightweight space proxy avoids spinning up a 100-map C Drive env
+            # while matching training exactly: action_space=MultiDiscrete([12]),
+            # dynamics_model="jerk" (ego_dim=10), creward_dim=9.
+            class _JerkMetaEnv:
+                pass
+
+            meta_env = _JerkMetaEnv()
+            meta_env.dynamics_model = "jerk"
+            meta_env.emit_jerk_ego_obs = True
+            meta_env.include_global_state = bool(getattr(env, "include_global_state", False))
+            meta_env.max_partner_objects = getattr(env, "max_partner_objects", 31)
+            meta_env.partner_features = getattr(env, "partner_features", 8)
+            meta_env.max_road_objects = getattr(env, "max_road_objects", 128)
+            meta_env.road_features = getattr(env, "road_features", 7)
+
+            policy_env = _make_drive_space_proxy(
+                meta_env,
+                action_type="discrete",
+                reward_conditioning=True,
+            )
+            self.policy = DriveConditionedPaper(
+                policy_env,
+                input_size=config.input_size,
+                hidden_size=config.hidden_size,
+            ).to(self.device)
+            self.policy.eval()
 
         # Per-idx jerk values (kept on CPU for cheap lookup in plan()).
         jerk_long_per_idx = np.array(
@@ -139,7 +151,7 @@ class ConditionedPaperPlanner(BasePlanner):
 
         self._obs_buffer = None
 
-        if config.weights_path:
+        if policy is None and config.weights_path:
             self._load_weights(config.weights_path)
 
     def _load_weights(self, weights_path):
@@ -171,13 +183,21 @@ class ConditionedPaperPlanner(BasePlanner):
         obs = np.atleast_2d(obs)
         batch_size = obs.shape[0]
 
-        if self._obs_buffer is None or self._obs_buffer.shape[0] != batch_size:
-            self._obs_buffer = torch.empty(
-                batch_size, obs.shape[1], dtype=torch.float32, device=self.device)
-        self._obs_buffer.copy_(torch.as_tensor(obs, dtype=torch.float32))
+        if self.device.type == "cpu":
+            obs_t = torch.from_numpy(np.ascontiguousarray(obs, dtype=np.float32))
+        else:
+            if (
+                self._obs_buffer is None
+                or self._obs_buffer.shape[0] != batch_size
+                or self._obs_buffer.shape[1] != obs.shape[1]
+            ):
+                self._obs_buffer = torch.empty(
+                    batch_size, obs.shape[1], dtype=torch.float32, device=self.device)
+            self._obs_buffer.copy_(torch.as_tensor(obs, dtype=torch.float32))
+            obs_t = self._obs_buffer
 
         with torch.inference_mode():
-            action, _value = self.policy(self._obs_buffer)
+            action, _value = self.policy(obs_t)
 
         # Discrete action: model returns tuple (logits,) where logits is (B, 12).
         if isinstance(action, (list, tuple)):
@@ -199,7 +219,11 @@ class ConditionedPaperPlanner(BasePlanner):
 
         # Classic-env path: decode jerk-idx + current agent state → classic
         # (accel, steer) target executable in one step of classic dynamics.
-        idx_np = idx.cpu().numpy()
+        result = self._decode_classic_actions_np(idx.cpu().numpy(), obs)
+        return result[0] if single else result
+
+    def _decode_classic_actions_np(self, idx_np: np.ndarray, obs: np.ndarray) -> np.ndarray:
+        """Decode discrete jerk indices + jerk-format obs rows into classic (accel, steer)."""
         jerk_long = self._jerk_long_lut_np[idx_np]       # (B,) m/s³
         jerk_lat = self._jerk_lat_lut_np[idx_np]         # (B,) m/s³
 
@@ -211,16 +235,12 @@ class ConditionedPaperPlanner(BasePlanner):
         #   obs[:,8] = a_lat      / JERK_LAT[2]      -> a_lat (m/s²)
         speed = obs[:, 2] * _MAX_SPEED
         length = np.maximum(obs[:, 4] * _MAX_VEH_LEN, 1e-3)
-        # CLASSIC env yaw_rate uses `length`, not the JERK env's wheelbase
-        # (= 0.6 * length). Inverting `a_lat ≈ v²·tan(steer)/length` requires
-        # length here so the classic env actually produces the desired a_lat.
         wheelbase = length
         current_steer = obs[:, 6] * np.pi
         a_long_cur = np.where(obs[:, 7] < 0, obs[:, 7] * -_JERK_LONG[0], obs[:, 7] * _JERK_LONG[3])
         a_lat_cur = obs[:, 8] * _JERK_LAT[2]
 
         # One-step integration of jerk dynamics, matched to drive.h:1994-2008.
-        # Sign-change → hard-stop at 0 (matches C code lines 1998, 2013).
         target_a_long_raw = a_long_cur + jerk_long * _DT
         target_a_long = np.where(a_long_cur * target_a_long_raw < 0, 0.0,
                                  np.clip(target_a_long_raw, *_A_LONG_CLIP))
@@ -228,15 +248,9 @@ class ConditionedPaperPlanner(BasePlanner):
         target_a_lat = np.where(a_lat_cur * target_a_lat_raw < 0, 0.0,
                                 np.clip(target_a_lat_raw, *_A_LAT_CLIP))
 
-        # Classic-env normalization (C classic branch, drive.h:1921-1922):
-        #   accel = action[0] * ACCELERATION_VALUES[6] = action[0] * 4
         accel_norm = np.clip(target_a_long / _MAX_ACCEL_CLASSIC, -1.0, 1.0)
 
-        # Steering: replicate the jerk-env pipeline (drive.h:2032-2036) exactly
-        # so the classic env sees the same rate-limited, clipped steering the
-        # policy implicitly assumes. Raw atan(a_lat·L/v²) without limits
-        # causes violent lateral accel spikes and triggers the comfort threshold.
-        v_new = speed + 0.5 * (target_a_long + a_long_cur) * _DT  # drive.h:2022
+        v_new = speed + 0.5 * (target_a_long + a_long_cur) * _DT
         v_sq = np.maximum(v_new * v_new, 1e-5)
         signed_curvature_des = target_a_lat / v_sq
         target_steer_raw = np.arctan(signed_curvature_des * wheelbase)
@@ -247,9 +261,7 @@ class ConditionedPaperPlanner(BasePlanner):
 
         steer_norm = np.clip(new_steer / _MAX_STEER_CLASSIC, -1.0, 1.0).astype(np.float32)
         accel_norm = accel_norm.astype(np.float32)
-
-        result = np.stack([accel_norm, steer_norm], axis=-1)
-        return result[0] if single else result
+        return np.stack([accel_norm, steer_norm], axis=-1)
 
     def plot(self, ax, state, axis_limits=None):
         pass

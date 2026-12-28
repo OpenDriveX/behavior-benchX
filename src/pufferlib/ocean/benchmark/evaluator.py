@@ -451,31 +451,139 @@ class WOSACEvaluator:
                 driver.report_interval = 0
 
         id_1d = np.empty(num_agents, dtype=np.int32) if has_c_fast else None
+        commit_nw = int(getattr(driver, "num_workers", 1))
         if can_stage:
             stage_x = np.empty((self.sim_steps, num_agents), dtype=np.float32)
             stage_y = np.empty((self.sim_steps, num_agents), dtype=np.float32)
             stage_z = np.empty((self.sim_steps, num_agents), dtype=np.float32)
             stage_h = np.empty((self.sim_steps, num_agents), dtype=np.float32)
-            commit_nw = int(getattr(driver, "num_workers", 1))
             is_cont = bool(getattr(driver, "_action_type_flag", 1) == 1)
 
-        try:
-            for rollout_idx in range(self.num_rollouts):
-                print(f"\rCollecting rollout {rollout_idx + 1}/{self.num_rollouts}...", end="", flush=True)
-                obs, info = puffer_env.reset()
-                state = {}
-                if args["train"]["use_rnn"]:
-                    state = dict(
-                        lstm_h=torch.zeros(num_agents, policy.hidden_size, device=device),
-                        lstm_c=torch.zeros(num_agents, policy.hidden_size, device=device),
-                    )
+        from pufferlib.evaluation._wavefront_adapters import scoped_wavefront_torch_threads
 
-                for time_idx in range(self.sim_steps):
-                    cur_id_buf = id_1d if (rollout_idx == 0 and time_idx == 0) else None
-                    if not can_fused_step:
-                        if can_stage:
-                            _drive_binding.vec_wosac_record_stage_step(
+        dev_obj = torch.device(device)
+        is_cuda = dev_obj.type == "cuda"
+        ob_dev_buf = None
+        ob_pin_buf = None
+        ob_pin_np = None
+
+        def _obs_to_device(obs_arr):
+            nonlocal ob_dev_buf, ob_pin_buf, ob_pin_np
+            if not is_cuda:
+                if (
+                    isinstance(obs_arr, np.ndarray)
+                    and obs_arr.dtype == np.float32
+                    and obs_arr.flags.c_contiguous
+                ):
+                    return torch.from_numpy(obs_arr)
+                return torch.as_tensor(obs_arr)
+            if (
+                isinstance(obs_arr, np.ndarray)
+                and obs_arr.dtype == np.float32
+                and obs_arr.ndim == 2
+            ):
+                if ob_dev_buf is None or ob_dev_buf.shape != obs_arr.shape:
+                    ob_dev_buf = torch.empty(obs_arr.shape, dtype=torch.float32, device=dev_obj)
+                    try:
+                        ob_pin_buf = torch.empty(obs_arr.shape, dtype=torch.float32, pin_memory=True)
+                        ob_pin_np = ob_pin_buf.numpy()
+                    except Exception:
+                        ob_pin_buf = None
+                        ob_pin_np = None
+                if ob_pin_buf is not None:
+                    ob_pin_np[:] = obs_arr
+                    ob_dev_buf.copy_(ob_pin_buf, non_blocking=True)
+                    return ob_dev_buf
+                ob_dev_buf.copy_(torch.from_numpy(np.ascontiguousarray(obs_arr)))
+                return ob_dev_buf
+            return torch.as_tensor(obs_arr).to(dev_obj)
+
+        try:
+            with scoped_wavefront_torch_threads(commit_nw):
+                for rollout_idx in range(self.num_rollouts):
+                    print(f"\rCollecting rollout {rollout_idx + 1}/{self.num_rollouts}...", end="", flush=True)
+                    obs, info = puffer_env.reset()
+                    state = {}
+                    if args["train"]["use_rnn"]:
+                        state = dict(
+                            lstm_h=torch.zeros(num_agents, policy.hidden_size, device=dev_obj),
+                            lstm_c=torch.zeros(num_agents, policy.hidden_size, device=dev_obj),
+                        )
+
+                    for time_idx in range(self.sim_steps):
+                        cur_id_buf = id_1d if (rollout_idx == 0 and time_idx == 0) else None
+                        if not can_fused_step:
+                            if can_stage:
+                                _drive_binding.vec_wosac_record_stage_step(
+                                    driver.c_envs,
+                                    int(time_idx),
+                                    stage_x,
+                                    stage_y,
+                                    stage_z,
+                                    stage_h,
+                                    cur_id_buf,
+                                )
+                                if cur_id_buf is not None:
+                                    out_id = np.empty((num_agents, self.num_rollouts, self.sim_steps), dtype=np.int32)
+                                    if hasattr(_drive_binding, "vec_wosac_fill_id"):
+                                        _drive_binding.vec_wosac_fill_id(id_1d, out_id, commit_nw)
+                                    else:
+                                        out_id[:] = id_1d[:, np.newaxis, np.newaxis]
+                                    trajectories["id"] = out_id
+                            elif has_c_fast:
+                                _drive_binding.vec_record_global_agent_state_step(
+                                    driver.c_envs,
+                                    int(rollout_idx),
+                                    int(time_idx),
+                                    trajectories["x"],
+                                    trajectories["y"],
+                                    trajectories["z"],
+                                    trajectories["heading"],
+                                    cur_id_buf,
+                                )
+                                if cur_id_buf is not None:
+                                    trajectories["id"][:] = cur_id_buf[:, None, None]
+                            else:
+                                agent_state = driver.get_global_agent_state()
+                                trajectories["x"][:, rollout_idx, time_idx] = agent_state["x"]
+                                trajectories["y"][:, rollout_idx, time_idx] = agent_state["y"]
+                                trajectories["z"][:, rollout_idx, time_idx] = agent_state["z"]
+                                trajectories["heading"][:, rollout_idx, time_idx] = agent_state["heading"]
+                                trajectories["id"][:, rollout_idx, time_idx] = agent_state["id"]
+
+                        # Step policy
+                        with torch.inference_mode():
+                            ob_tensor = _obs_to_device(obs)
+                            logits, value = policy.forward_eval(ob_tensor, state)
+                            action = pufferlib.pytorch.sample_logits_action_only(logits)
+                            action_np = action.cpu().numpy().reshape(puffer_env.action_space.shape)
+
+                        if isinstance(logits, torch.distributions.Normal):
+                            action_np = np.clip(action_np, puffer_env.action_space.low, puffer_env.action_space.high)
+
+                        if can_fused_step:
+                            act_arr = None
+                            if isinstance(action_np, np.ndarray) and action_np.flags.c_contiguous:
+                                if (
+                                    is_cont
+                                    and action_np.dtype == np.float32
+                                    and action_np.ndim == 2
+                                    and action_np.shape[0] == num_agents
+                                    and action_np.shape[1] == 2
+                                ):
+                                    act_arr = action_np
+                                elif (
+                                    not is_cont
+                                    and action_np.dtype in (np.int32, np.int64)
+                                    and action_np.ndim == 1
+                                    and action_np.shape[0] == num_agents
+                                ):
+                                    act_arr = action_np
+                            if act_arr is None:
+                                driver.actions[:] = action_np
+                            _drive_binding.vec_wosac_record_and_step(
                                 driver.c_envs,
+                                act_arr,
                                 int(time_idx),
                                 stage_x,
                                 stage_y,
@@ -483,6 +591,10 @@ class WOSACEvaluator:
                                 stage_h,
                                 cur_id_buf,
                             )
+                            driver.tick += 1
+                            if driver_rf > 0 and driver.tick % driver_rf == 0:
+                                driver.truncations[:] = 1.0
+                            obs = driver.observations
                             if cur_id_buf is not None:
                                 out_id = np.empty((num_agents, self.num_rollouts, self.sim_steps), dtype=np.int32)
                                 if hasattr(_drive_binding, "vec_wosac_fill_id"):
@@ -490,95 +602,23 @@ class WOSACEvaluator:
                                 else:
                                     out_id[:] = id_1d[:, np.newaxis, np.newaxis]
                                 trajectories["id"] = out_id
-                        elif has_c_fast:
-                            _drive_binding.vec_record_global_agent_state_step(
-                                driver.c_envs,
-                                int(rollout_idx),
-                                int(time_idx),
-                                trajectories["x"],
-                                trajectories["y"],
-                                trajectories["z"],
-                                trajectories["heading"],
-                                cur_id_buf,
-                            )
-                            if cur_id_buf is not None:
-                                trajectories["id"][:] = cur_id_buf[:, None, None]
                         else:
-                            agent_state = driver.get_global_agent_state()
-                            trajectories["x"][:, rollout_idx, time_idx] = agent_state["x"]
-                            trajectories["y"][:, rollout_idx, time_idx] = agent_state["y"]
-                            trajectories["z"][:, rollout_idx, time_idx] = agent_state["z"]
-                            trajectories["heading"][:, rollout_idx, time_idx] = agent_state["heading"]
-                            trajectories["id"][:, rollout_idx, time_idx] = agent_state["id"]
+                            obs, _, _, _, _ = puffer_env.step(action_np)
 
-                    # Step policy
-                    with torch.inference_mode():
-                        ob_tensor = torch.as_tensor(obs).to(device)
-                        logits, value = policy.forward_eval(ob_tensor, state)
-                        action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
-                        action_np = action.cpu().numpy().reshape(puffer_env.action_space.shape)
-
-                    if isinstance(logits, torch.distributions.Normal):
-                        action_np = np.clip(action_np, puffer_env.action_space.low, puffer_env.action_space.high)
-
-                    if can_fused_step:
-                        act_arr = None
-                        if isinstance(action_np, np.ndarray) and action_np.flags.c_contiguous:
-                            if (
-                                is_cont
-                                and action_np.dtype == np.float32
-                                and action_np.ndim == 2
-                                and action_np.shape[0] == num_agents
-                                and action_np.shape[1] == 2
-                            ):
-                                act_arr = action_np
-                            elif (
-                                not is_cont
-                                and action_np.dtype in (np.int32, np.int64)
-                                and action_np.ndim == 1
-                                and action_np.shape[0] == num_agents
-                            ):
-                                act_arr = action_np
-                        if act_arr is None:
-                            driver.actions[:] = action_np
-                        _drive_binding.vec_wosac_record_and_step(
-                            driver.c_envs,
-                            act_arr,
-                            int(time_idx),
+                    if can_stage:
+                        _drive_binding.vec_wosac_commit_rollout(
                             stage_x,
                             stage_y,
                             stage_z,
                             stage_h,
-                            cur_id_buf,
+                            int(rollout_idx),
+                            trajectories["x"],
+                            trajectories["y"],
+                            trajectories["z"],
+                            trajectories["heading"],
+                            None,
+                            commit_nw,
                         )
-                        driver.tick += 1
-                        if driver_rf > 0 and driver.tick % driver_rf == 0:
-                            driver.truncations[:] = 1.0
-                        obs = driver.observations
-                        if cur_id_buf is not None:
-                            out_id = np.empty((num_agents, self.num_rollouts, self.sim_steps), dtype=np.int32)
-                            if hasattr(_drive_binding, "vec_wosac_fill_id"):
-                                _drive_binding.vec_wosac_fill_id(id_1d, out_id, commit_nw)
-                            else:
-                                out_id[:] = id_1d[:, np.newaxis, np.newaxis]
-                            trajectories["id"] = out_id
-                    else:
-                        obs, _, _, _, _ = puffer_env.step(action_np)
-
-                if can_stage:
-                    _drive_binding.vec_wosac_commit_rollout(
-                        stage_x,
-                        stage_y,
-                        stage_z,
-                        stage_h,
-                        int(rollout_idx),
-                        trajectories["x"],
-                        trajectories["y"],
-                        trajectories["z"],
-                        trajectories["heading"],
-                        None,
-                        commit_nw,
-                    )
             if trajectories["id"] is None:
                 trajectories["id"] = np.zeros((num_agents, self.num_rollouts, self.sim_steps), dtype=np.int32)
         finally:

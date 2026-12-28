@@ -155,6 +155,7 @@ class PPOPlanner(BasePlanner):
         action_lb: np.ndarray,
         action_ub: np.ndarray,
         config: PPOConfig,
+        policy=None,
     ):
         super().__init__(
             horizon=1,  # Policy is reactive, no horizon
@@ -169,32 +170,35 @@ class PPOPlanner(BasePlanner):
 
         self.device = torch.device(resolve_device(config.device, workload="ppo_inference"))
 
-        # Import and create policy with matching architecture
-        from pufferlib.ocean import torch as pt
-        from pufferlib.models import LSTMWrapper
+        if policy is not None:
+            self.policy = policy
+        else:
+            # Import and create policy with matching architecture
+            from pufferlib.ocean import torch as pt
+            from pufferlib.models import LSTMWrapper
 
-        policy_cls = getattr(pt, config.policy_class_name)
+            policy_cls = getattr(pt, config.policy_class_name)
 
-        # Lightweight space proxy avoids spinning up a full 100-map C Drive env just for metadata
-        policy_env = _make_drive_space_proxy(
-            env,
-            action_type=config.policy_action_type,
-            reward_conditioning=bool(config.reward_conditioning),
-        )
+            # Lightweight space proxy avoids spinning up a full 100-map C Drive env just for metadata
+            policy_env = _make_drive_space_proxy(
+                env,
+                action_type=config.policy_action_type,
+                reward_conditioning=bool(config.reward_conditioning),
+            )
 
-        base_policy = policy_cls(
-            policy_env,
-            input_size=config.input_size,
-            hidden_size=config.hidden_size,
-        )
+            base_policy = policy_cls(
+                policy_env,
+                input_size=config.input_size,
+                hidden_size=config.hidden_size,
+            )
 
-        # Wrap with LSTM (matching training architecture)
-        self.policy = LSTMWrapper(
-            policy_env, base_policy,
-            input_size=config.hidden_size,
-            hidden_size=config.hidden_size,
-        ).to(self.device)
-        self.policy.eval()
+            # Wrap with LSTM (matching training architecture)
+            self.policy = LSTMWrapper(
+                policy_env, base_policy,
+                input_size=config.hidden_size,
+                hidden_size=config.hidden_size,
+            ).to(self.device)
+            self.policy.eval()
 
         # LSTM hidden state (initialized on first plan() call)
         self.lstm_h = None
@@ -209,7 +213,7 @@ class PPOPlanner(BasePlanner):
         )
 
         # Load weights
-        if config.weights_path:
+        if policy is None and config.weights_path:
             self._load_weights(config.weights_path)
 
     def _load_weights(self, weights_path: str):
@@ -270,11 +274,19 @@ class PPOPlanner(BasePlanner):
         obs = np.atleast_2d(obs)
         batch_size = obs.shape[0]
 
-        # Reuse pre-allocated GPU buffer (avoids alloc + .float() + .to() per call)
-        if self._obs_buffer is None or self._obs_buffer.shape[0] != batch_size:
-            self._obs_buffer = torch.empty(
-                batch_size, obs.shape[1], dtype=torch.float32, device=self.device)
-        self._obs_buffer.copy_(torch.as_tensor(obs, dtype=torch.float32))
+        if self.device.type == "cpu":
+            obs_t = torch.from_numpy(np.ascontiguousarray(obs, dtype=np.float32))
+        else:
+            # Reuse pre-allocated GPU buffer (avoids alloc + .float() + .to() per call)
+            if (
+                self._obs_buffer is None
+                or self._obs_buffer.shape[0] != batch_size
+                or self._obs_buffer.shape[1] != obs.shape[1]
+            ):
+                self._obs_buffer = torch.empty(
+                    batch_size, obs.shape[1], dtype=torch.float32, device=self.device)
+            self._obs_buffer.copy_(torch.as_tensor(obs, dtype=torch.float32))
+            obs_t = self._obs_buffer
 
         # LSTM state: persistent for both single and batch modes
         if self.lstm_h is None or self.lstm_h.shape[0] != batch_size:
@@ -283,7 +295,7 @@ class PPOPlanner(BasePlanner):
         state = {"lstm_h": self.lstm_h, "lstm_c": self.lstm_c}
 
         with torch.inference_mode():
-            action_logits, value = self.policy.forward_eval(self._obs_buffer, state)
+            action_logits, value = self.policy.forward_eval(obs_t, state)
 
         # Store logits/value lazily (no GPU sync — only materialized when accessed)
         self.last_logits = action_logits
@@ -436,6 +448,7 @@ class WorldModelPlanner(BasePlanner):
         action_lb: np.ndarray,
         action_ub: np.ndarray,
         config: WorldModelConfig,
+        policy=None,
     ):
         super().__init__(
             horizon=1,
@@ -450,28 +463,31 @@ class WorldModelPlanner(BasePlanner):
 
         self.device = torch.device(resolve_device(config.device, workload="neural_inference"))
 
-        from pufferlib.ocean.torch import DriveLatentWorldModel, LatentWorldModelWrapper
+        if policy is not None:
+            self.policy = policy
+        else:
+            from pufferlib.ocean.torch import DriveLatentWorldModel, LatentWorldModelWrapper
 
-        # Lightweight space proxy avoids spinning up a full 100-map C Drive env just for metadata
-        policy_env = _make_drive_space_proxy(
-            env,
-            action_type=config.policy_action_type,
-            reward_conditioning=False,
-        )
+            # Lightweight space proxy avoids spinning up a full 100-map C Drive env just for metadata
+            policy_env = _make_drive_space_proxy(
+                env,
+                action_type=config.policy_action_type,
+                reward_conditioning=False,
+            )
 
-        base_policy = DriveLatentWorldModel(
-            policy_env,
-            input_size=config.input_size,
-            hidden_size=config.hidden_size,
-            transition_loss_coef=config.transition_loss_coef,
-        )
+            base_policy = DriveLatentWorldModel(
+                policy_env,
+                input_size=config.input_size,
+                hidden_size=config.hidden_size,
+                transition_loss_coef=config.transition_loss_coef,
+            )
 
-        self.policy = LatentWorldModelWrapper(
-            policy_env, base_policy,
-            input_size=config.hidden_size,
-            hidden_size=config.hidden_size,
-        ).to(self.device)
-        self.policy.eval()
+            self.policy = LatentWorldModelWrapper(
+                policy_env, base_policy,
+                input_size=config.hidden_size,
+                hidden_size=config.hidden_size,
+            ).to(self.device)
+            self.policy.eval()
 
         # Latent state (stored in lstm_h slot)
         self.lstm_h = None
@@ -483,7 +499,7 @@ class WorldModelPlanner(BasePlanner):
             env, config, self.device
         )
 
-        if config.weights_path:
+        if policy is None and config.weights_path:
             self._load_weights(config.weights_path)
 
     def _load_weights(self, weights_path: str):
@@ -526,10 +542,18 @@ class WorldModelPlanner(BasePlanner):
         obs = np.atleast_2d(obs)
         batch_size = obs.shape[0]
 
-        if self._obs_buffer is None or self._obs_buffer.shape[0] != batch_size:
-            self._obs_buffer = torch.empty(
-                batch_size, obs.shape[1], dtype=torch.float32, device=self.device)
-        self._obs_buffer.copy_(torch.as_tensor(obs, dtype=torch.float32))
+        if self.device.type == "cpu":
+            obs_t = torch.from_numpy(np.ascontiguousarray(obs, dtype=np.float32))
+        else:
+            if (
+                self._obs_buffer is None
+                or self._obs_buffer.shape[0] != batch_size
+                or self._obs_buffer.shape[1] != obs.shape[1]
+            ):
+                self._obs_buffer = torch.empty(
+                    batch_size, obs.shape[1], dtype=torch.float32, device=self.device)
+            self._obs_buffer.copy_(torch.as_tensor(obs, dtype=torch.float32))
+            obs_t = self._obs_buffer
 
         if self.lstm_h is None or self.lstm_h.shape[0] != batch_size:
             self.lstm_h = torch.zeros(batch_size, self.config.hidden_size, device=self.device)
@@ -537,7 +561,7 @@ class WorldModelPlanner(BasePlanner):
         state = {"lstm_h": self.lstm_h, "lstm_c": self.lstm_c}
 
         with torch.inference_mode():
-            action_logits, value = self.policy.forward_eval(self._obs_buffer, state)
+            action_logits, value = self.policy.forward_eval(obs_t, state)
 
         self.last_logits = action_logits
         self._last_value_tensor = value

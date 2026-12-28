@@ -20,6 +20,7 @@ Usage:
 import argparse
 import ast
 import configparser
+import contextlib
 import gc
 import json
 import logging
@@ -711,6 +712,7 @@ def _run_ppo_family_rollouts(
     accel_norm = accel_vals / np.max(np.abs(accel_vals))
     ppo_temperature = float(type_cfg.get("temperature", 1.0))
 
+    from pufferlib.evaluation._wavefront_adapters import scoped_wavefront_torch_threads
     from pufferlib.ocean.drive import binding as _drive_binding
     from pufferlib.ocean.drive.drive import Drive as _DriveCls
 
@@ -726,119 +728,170 @@ def _run_ppo_family_rollouts(
         and not getattr(env, "placeholder_agents", False)
         and (env_rf <= 0 or env_rf >= sim_steps)
     )
+    commit_nw = int(getattr(env, "num_workers", 1))
     if use_staged:
         stage_x, stage_y, stage_z, stage_h = _alloc_stage_arrays(sim_steps, total_agents)
-        commit_nw = int(getattr(env, "num_workers", 1))
         cont_actions_buf = np.empty((total_agents, 2), dtype=np.float32)
 
-    for rollout_idx in range(num_rollouts):
-        obs, _ = env.reset()
-        lstm_state = {
-            "lstm_h": torch.zeros(total_agents, hidden_size, device=ppo_device),
-            "lstm_c": torch.zeros(total_agents, hidden_size, device=ppo_device),
-        }
-        t_rollout = time.perf_counter()
+    is_cuda = ppo_device.type == "cuda"
+    ob_dev_buf = None
+    ob_pin_buf = None
+    ob_pin_np = None
 
-        for step_idx in range(sim_steps):
-            if not use_staged:
-                _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
+    def _to_policy_device(obs_slice: np.ndarray) -> torch.Tensor:
+        nonlocal ob_dev_buf, ob_pin_buf, ob_pin_np
+        if not is_cuda:
+            if (
+                isinstance(obs_slice, np.ndarray)
+                and obs_slice.dtype == np.float32
+                and obs_slice.flags.c_contiguous
+            ):
+                return torch.from_numpy(obs_slice)
+            return torch.as_tensor(obs_slice, dtype=torch.float32)
 
-            with torch.inference_mode():
-                if total_agents <= ppo_batch_size:
-                    ob_tensor = torch.as_tensor(obs[:total_agents]).float().to(ppo_device)
-                    logits, _ = policy.forward_eval(ob_tensor, lstm_state)
-                else:
-                    chunk_logits_list = []
-                    for a0 in range(0, total_agents, ppo_batch_size):
-                        a1 = min(a0 + ppo_batch_size, total_agents)
-                        ob_chunk = torch.as_tensor(obs[a0:a1]).float().to(ppo_device)
-                        chunk_state = {
-                            "lstm_h": lstm_state["lstm_h"][a0:a1],
-                            "lstm_c": lstm_state["lstm_c"][a0:a1],
-                        }
-                        c_logits, _ = policy.forward_eval(ob_chunk, chunk_state)
-                        lstm_state["lstm_h"][a0:a1] = chunk_state["lstm_h"]
-                        lstm_state["lstm_c"][a0:a1] = chunk_state["lstm_c"]
-                        chunk_logits_list.append(c_logits)
-                    if isinstance(chunk_logits_list[0], torch.Tensor):
-                        logits = torch.cat(chunk_logits_list, dim=0)
+        if isinstance(obs_slice, np.ndarray) and obs_slice.ndim == 2:
+            n_rows, feat_dim = obs_slice.shape
+            max_rows = min(total_agents, ppo_batch_size)
+            if ob_dev_buf is None or ob_dev_buf.shape != (max_rows, feat_dim):
+                ob_dev_buf = torch.empty((max_rows, feat_dim), dtype=torch.float32, device=ppo_device)
+                try:
+                    ob_pin_buf = torch.empty((max_rows, feat_dim), dtype=torch.float32, pin_memory=True)
+                    ob_pin_np = ob_pin_buf.numpy()
+                except Exception:
+                    ob_pin_buf = None
+                    ob_pin_np = None
+            if ob_pin_buf is not None and n_rows <= ob_dev_buf.shape[0]:
+                ob_pin_np[:n_rows] = obs_slice
+                dst = ob_dev_buf[:n_rows]
+                dst.copy_(ob_pin_buf[:n_rows], non_blocking=True)
+                return dst
+            if n_rows <= ob_dev_buf.shape[0]:
+                src = (
+                    torch.from_numpy(obs_slice)
+                    if (obs_slice.dtype == np.float32 and obs_slice.flags.c_contiguous)
+                    else torch.as_tensor(obs_slice, dtype=torch.float32)
+                )
+                dst = ob_dev_buf[:n_rows]
+                dst.copy_(src)
+                return dst
+        return torch.as_tensor(obs_slice).float().to(ppo_device)
+
+    info_logging = log.isEnabledFor(logging.INFO)
+    thread_ctx = (
+        scoped_wavefront_torch_threads(commit_nw)
+        if not is_cuda and commit_nw > 1
+        else contextlib.nullcontext()
+    )
+    with thread_ctx:
+        for rollout_idx in range(num_rollouts):
+            obs, _ = env.reset()
+            lstm_state = {
+                "lstm_h": torch.zeros(total_agents, hidden_size, device=ppo_device),
+                "lstm_c": torch.zeros(total_agents, hidden_size, device=ppo_device),
+            }
+            t_rollout = time.perf_counter()
+
+            for step_idx in range(sim_steps):
+                if not use_staged:
+                    _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
+
+                with torch.inference_mode():
+                    if total_agents <= ppo_batch_size:
+                        ob_tensor = _to_policy_device(obs[:total_agents])
+                        logits, _ = policy.forward_eval(ob_tensor, lstm_state)
                     else:
-                        n_heads = len(chunk_logits_list[0])
-                        logits = [
-                            torch.cat([c[h] for c in chunk_logits_list], dim=0)
-                            for h in range(n_heads)
-                        ]
-                if ppo_temperature != 1.0:
-                    if isinstance(logits, torch.Tensor):
-                        logits = logits / ppo_temperature
-                    elif isinstance(logits, (list, tuple)):
-                        logits = [head / ppo_temperature for head in logits]
-                action, _, _ = pufferlib.pytorch.sample_logits(logits)
+                        chunk_logits_list = []
+                        for a0 in range(0, total_agents, ppo_batch_size):
+                            a1 = min(a0 + ppo_batch_size, total_agents)
+                            ob_chunk = _to_policy_device(obs[a0:a1])
+                            chunk_state = {
+                                "lstm_h": lstm_state["lstm_h"][a0:a1],
+                                "lstm_c": lstm_state["lstm_c"][a0:a1],
+                            }
+                            c_logits, _ = policy.forward_eval(ob_chunk, chunk_state)
+                            lstm_state["lstm_h"][a0:a1] = chunk_state["lstm_h"]
+                            lstm_state["lstm_c"][a0:a1] = chunk_state["lstm_c"]
+                            chunk_logits_list.append(c_logits)
+                        if isinstance(chunk_logits_list[0], torch.Tensor):
+                            logits = torch.cat(chunk_logits_list, dim=0)
+                        else:
+                            n_heads = len(chunk_logits_list[0])
+                            logits = [
+                                torch.cat([c[h] for c in chunk_logits_list], dim=0)
+                                for h in range(n_heads)
+                            ]
+                    if ppo_temperature != 1.0:
+                        if isinstance(logits, torch.Tensor):
+                            logits = logits / ppo_temperature
+                        elif isinstance(logits, (list, tuple)):
+                            logits = [head / ppo_temperature for head in logits]
+                    action = pufferlib.pytorch.sample_logits_action_only(logits)
 
-            # Convert discrete action index → continuous (accel, steer)
-            flat_idx = action.cpu().numpy().reshape(-1)[:total_agents]
-            accel_idx = flat_idx // num_steer
-            steer_idx = flat_idx % num_steer
+                # Convert discrete action index → continuous (accel, steer)
+                flat_idx = action.cpu().numpy().reshape(-1)[:total_agents]
+                accel_idx = flat_idx // num_steer
+                steer_idx = flat_idx % num_steer
+                if use_staged:
+                    cont_actions_buf[:, 0] = accel_norm[accel_idx]
+                    cont_actions_buf[:, 1] = steer_vals[steer_idx]
+                    id_buf = state_bufs["id"] if (rollout_idx == 0 and step_idx == 0) else None
+                    _drive_binding.vec_wosac_record_and_step(
+                        env.c_envs,
+                        cont_actions_buf,
+                        int(step_idx),
+                        stage_x,
+                        stage_y,
+                        stage_z,
+                        stage_h,
+                        id_buf,
+                    )
+                    _step_env_tick(env, env_rf)
+                    obs = env.observations
+                    if id_buf is not None:
+                        map_sim["id"][:] = id_buf[:total_agents, None, None]
+                else:
+                    accel = accel_norm[accel_idx]
+                    steer = steer_vals[steer_idx]
+                    cont_actions = np.stack([accel, steer], axis=-1).astype(np.float32)
+                    obs, _, _, _, _ = env.step(cont_actions[:total_agents])
+
+                if viz and viz_maps > 0:
+                    _render_viz_step(env, step_idx, rollout_idx, sim_steps, viz_maps, output_dir)
+
+                if info_logging:
+                    elapsed = time.perf_counter() - t_rollout
+                    avg_step = elapsed / (step_idx + 1)
+                    eta = avg_step * (sim_steps - step_idx - 1)
+                    log.info(
+                        "  Rollout %d/%d  Step %d/%d  (%.1fs elapsed, ETA %.0fs)",
+                        rollout_idx + 1,
+                        num_rollouts,
+                        step_idx + 1,
+                        sim_steps,
+                        elapsed,
+                        eta,
+                    )
+
             if use_staged:
-                cont_actions_buf[:, 0] = accel_norm[accel_idx]
-                cont_actions_buf[:, 1] = steer_vals[steer_idx]
-                id_buf = state_bufs["id"] if (rollout_idx == 0 and step_idx == 0) else None
-                _drive_binding.vec_wosac_record_and_step(
-                    env.c_envs,
-                    cont_actions_buf,
-                    int(step_idx),
+                _drive_binding.vec_wosac_commit_rollout(
                     stage_x,
                     stage_y,
                     stage_z,
                     stage_h,
-                    id_buf,
+                    int(rollout_idx),
+                    map_sim["x"],
+                    map_sim["y"],
+                    map_sim["z"],
+                    map_sim["heading"],
+                    map_sim_valid,
+                    commit_nw,
                 )
-                _step_env_tick(env, env_rf)
-                obs = env.observations
-                if id_buf is not None:
-                    map_sim["id"][:] = id_buf[:total_agents, None, None]
             else:
-                accel = accel_norm[accel_idx]
-                steer = steer_vals[steer_idx]
-                cont_actions = np.stack([accel, steer], axis=-1).astype(np.float32)
-                obs, _, _, _, _ = env.step(cont_actions[:total_agents])
+                # Detect removed agents (x=-10000 means removed/invalid)
+                map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
 
             if viz and viz_maps > 0:
-                _render_viz_step(env, step_idx, rollout_idx, sim_steps, viz_maps, output_dir)
-
-            elapsed = time.perf_counter() - t_rollout
-            avg_step = elapsed / (step_idx + 1)
-            eta = avg_step * (sim_steps - step_idx - 1)
-            log.info(
-                "  Rollout %d/%d  Step %d/%d  (%.1fs elapsed, ETA %.0fs)",
-                rollout_idx + 1,
-                num_rollouts,
-                step_idx + 1,
-                sim_steps,
-                elapsed,
-                eta,
-            )
-
-        if use_staged:
-            _drive_binding.vec_wosac_commit_rollout(
-                stage_x,
-                stage_y,
-                stage_z,
-                stage_h,
-                int(rollout_idx),
-                map_sim["x"],
-                map_sim["y"],
-                map_sim["z"],
-                map_sim["heading"],
-                map_sim_valid,
-                commit_nw,
-            )
-        else:
-            # Detect removed agents (x=-10000 means removed/invalid)
-            map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
-
-        if viz and viz_maps > 0:
-            _save_rollout_gifs(output_dir, rollout_idx, viz_maps, env.num_envs)
+                _save_rollout_gifs(output_dir, rollout_idx, viz_maps, env.num_envs)
 
     del policy
 
@@ -1155,96 +1208,102 @@ def collect_custom_policy_rollouts(
         reset_cb = getattr(policy_fn, "reset", None)
 
         if can_stage:
+            from pufferlib.evaluation._wavefront_adapters import scoped_wavefront_torch_threads
+
             stage_x, stage_y, stage_z, stage_h = _alloc_stage_arrays(sim_steps, total_agents)
             id_1d = np.empty(total_agents, dtype=np.int32)
             commit_nw = int(getattr(env, "num_workers", 1))
             is_cont = bool(getattr(env, "_action_type_flag", 1) == 1)
 
-            for rollout_idx in range(num_rollouts):
-                if rollout_idx > 0:
-                    obs, _ = env.reset()
-                if callable(reset_cb):
-                    reset_cb()
+            with scoped_wavefront_torch_threads(commit_nw):
+                for rollout_idx in range(num_rollouts):
+                    if rollout_idx > 0:
+                        obs, _ = env.reset()
+                    if callable(reset_cb):
+                        reset_cb()
 
-                for step_idx in range(sim_steps):
-                    id_buf = id_1d if (rollout_idx == 0 and step_idx == 0) else None
-                    if can_fused_step:
-                        actions = policy_fn(step_idx, env, None if not requires_observations else obs)
-                        act_arr = None
-                        if isinstance(actions, np.ndarray) and actions.flags.c_contiguous:
-                            if (
-                                is_cont
-                                and actions.dtype == np.float32
-                                and actions.ndim == 2
-                                and actions.shape[0] == total_agents
-                                and actions.shape[1] == 2
-                            ):
-                                act_arr = actions
-                            elif (
-                                not is_cont
-                                and actions.dtype in (np.int32, np.int64)
-                                and actions.ndim == 1
-                                and actions.shape[0] == total_agents
-                            ):
-                                act_arr = actions
-                        if act_arr is None:
-                            env.actions[:] = actions
-                        binding.vec_wosac_record_and_step(
-                            env.c_envs,
-                            act_arr,
-                            int(step_idx),
-                            stage_x,
-                            stage_y,
-                            stage_z,
-                            stage_h,
-                            id_buf,
-                        )
-                        _step_env_tick(env, env_rf)
-                        obs = env.observations
-                    else:
-                        binding.vec_wosac_record_stage_step(
-                            env.c_envs,
-                            int(step_idx),
-                            stage_x,
-                            stage_y,
-                            stage_z,
-                            stage_h,
-                            id_buf,
-                        )
-                        actions = policy_fn(step_idx, env, None if not requires_observations else obs)
-                        obs, _, _, _, _ = env.step(actions)
-                    if id_buf is not None:
-                        map_sim["id"] = _alloc_and_fill_sim_id(id_1d, num_rollouts, sim_steps, commit_nw)
+                    for step_idx in range(sim_steps):
+                        id_buf = id_1d if (rollout_idx == 0 and step_idx == 0) else None
+                        if can_fused_step:
+                            actions = policy_fn(step_idx, env, None if not requires_observations else obs)
+                            act_arr = None
+                            if isinstance(actions, np.ndarray) and actions.flags.c_contiguous:
+                                if (
+                                    is_cont
+                                    and actions.dtype == np.float32
+                                    and actions.ndim == 2
+                                    and actions.shape[0] == total_agents
+                                    and actions.shape[1] == 2
+                                ):
+                                    act_arr = actions
+                                elif (
+                                    not is_cont
+                                    and actions.dtype in (np.int32, np.int64)
+                                    and actions.ndim == 1
+                                    and actions.shape[0] == total_agents
+                                ):
+                                    act_arr = actions
+                            if act_arr is None:
+                                env.actions[:] = actions
+                            binding.vec_wosac_record_and_step(
+                                env.c_envs,
+                                act_arr,
+                                int(step_idx),
+                                stage_x,
+                                stage_y,
+                                stage_z,
+                                stage_h,
+                                id_buf,
+                            )
+                            _step_env_tick(env, env_rf)
+                            obs = env.observations
+                        else:
+                            binding.vec_wosac_record_stage_step(
+                                env.c_envs,
+                                int(step_idx),
+                                stage_x,
+                                stage_y,
+                                stage_z,
+                                stage_h,
+                                id_buf,
+                            )
+                            actions = policy_fn(step_idx, env, None if not requires_observations else obs)
+                            obs, _, _, _, _ = env.step(actions)
+                        if id_buf is not None:
+                            map_sim["id"] = _alloc_and_fill_sim_id(id_1d, num_rollouts, sim_steps, commit_nw)
 
-                binding.vec_wosac_commit_rollout(
-                    stage_x,
-                    stage_y,
-                    stage_z,
-                    stage_h,
-                    int(rollout_idx),
-                    map_sim["x"],
-                    map_sim["y"],
-                    map_sim["z"],
-                    map_sim["heading"],
-                    map_sim_valid,
-                    commit_nw,
-                )
+                    binding.vec_wosac_commit_rollout(
+                        stage_x,
+                        stage_y,
+                        stage_z,
+                        stage_h,
+                        int(rollout_idx),
+                        map_sim["x"],
+                        map_sim["y"],
+                        map_sim["z"],
+                        map_sim["heading"],
+                        map_sim_valid,
+                        commit_nw,
+                    )
             if map_sim["id"] is None:
                 map_sim["id"] = np.zeros((total_agents, num_rollouts, sim_steps), dtype=np.int32)
         else:
+            from pufferlib.evaluation._wavefront_adapters import scoped_wavefront_torch_threads
+
             state_bufs = _alloc_state_bufs(total_agents)
-            for rollout_idx in range(num_rollouts):
-                if rollout_idx > 0:
-                    obs, _ = env.reset()
-                if callable(reset_cb):
-                    reset_cb()
+            with scoped_wavefront_torch_threads(int(getattr(env, "num_workers", 1))):
+                for rollout_idx in range(num_rollouts):
+                    if rollout_idx > 0:
+                        obs, _ = env.reset()
+                    if callable(reset_cb):
+                        reset_cb()
 
-                for step_idx in range(sim_steps):
-                    _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
-                    actions = policy_fn(step_idx, env, None if not requires_observations else obs)
-                    obs, _, _, _, _ = env.step(actions)
+                    for step_idx in range(sim_steps):
+                        _record_state_step(env, state_bufs, map_sim, rollout_idx, step_idx, total_agents)
+                        actions = policy_fn(step_idx, env, None if not requires_observations else obs)
+                        obs, _, _, _, _ = env.step(actions)
 
-                map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
+                    map_sim_valid[:, rollout_idx, :] = _detect_sim_valid(map_sim["x"][:, rollout_idx, :])
 
         return gt, map_sim, map_sim_valid, agent_state, road_edges
     finally:

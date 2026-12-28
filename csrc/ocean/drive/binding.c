@@ -70,6 +70,8 @@ static PyObject* vec_eval_batch_create(PyObject* self, PyObject* args);
 static PyObject* vec_eval_batch_gather_inputs(PyObject* self, PyObject* args);
 static PyObject* vec_eval_batch_step(PyObject* self, PyObject* args);
 static PyObject* vec_eval_batch_finalize(PyObject* self, PyObject* args);
+static PyObject* check_ego_crossed_lane_divider(PyObject* self, PyObject* args);
+static PyObject* nearest_lane_heading(PyObject* self, PyObject* args);
 static PyObject* clear_get_state_cache(PyObject* self, PyObject* args);
 
 // Define MY_METHODS to include snapshot functions in the method table
@@ -127,6 +129,8 @@ static PyObject* clear_get_state_cache(PyObject* self, PyObject* args);
     {"vec_eval_batch_gather_inputs", vec_eval_batch_gather_inputs, METH_VARARGS, "Gather ego obs and/or compact agent snapshots for active sub-envs in parallel C threads"}, \
     {"vec_eval_batch_step", vec_eval_batch_step, METH_VARARGS, "Advance all active closed-loop eval sub-envs one step in parallel C threads with exact metrics and collision capture"}, \
     {"vec_eval_batch_finalize", vec_eval_batch_finalize, METH_VARARGS, "Finalize multi-map evaluation batch state and return per-env metric/collision payloads"}, \
+    {"check_ego_crossed_lane_divider", check_ego_crossed_lane_divider, METH_VARARGS, "Exact FP64 C check for whether ego positions overlap >=2 road lanes"}, \
+    {"nearest_lane_heading", nearest_lane_heading, METH_VARARGS, "Exact FP64 C lookup of nearest road lane segment heading at (x, y)"}, \
     {"clear_get_state_cache", clear_get_state_cache, METH_NOARGS, "Release cached Python objects held by env.get_state() LRU cache"}
 
 static void bbx_vec_reset_cb(int idx, void *ctx) {
@@ -6629,6 +6633,63 @@ static int bbx_lpt_cmp(const void* a, const void* b) {
     return (pa->orig_idx < pb->orig_idx) ? -1 : ((pa->orig_idx > pb->orig_idx) ? 1 : 0);
 }
 
+static int bbx_eval_collision_needs_lanes(const BbxEvalEpisodeResult* ep) {
+    if (!ep || !ep->had_collision || !ep->col_valid_rows) return 0;
+    int other_type = (int)ep->col_other_row[7];
+    if (other_type == 2 || other_type == 3) return 0; // VRU: always at fault
+    double evx = (double)ep->col_ego_row[2];
+    double evy = (double)ep->col_ego_row[3];
+    double ovx = (double)ep->col_other_row[2];
+    double ovy = (double)ep->col_other_row[3];
+    double ego_spd = hypot(evx, evy);
+    double oth_spd = hypot(ovx, ovy);
+    if (isfinite(ego_spd) && ego_spd < 0.0499) return 0; // STOPPED_EGO
+    if (isfinite(oth_spd) && oth_spd < 0.0499) return 0; // STOPPED_TRACK
+    double dx = (double)ep->col_ox - (double)ep->col_x;
+    double dy = (double)ep->col_oy - (double)ep->col_y;
+    double dist = hypot(dx, dy);
+    double eh = (double)ep->col_ego_row[4];
+    double cos_h = cos(eh);
+    double sin_h = sin(eh);
+    double angle = 0.0;
+    double closing = 0.0;
+    if (dist >= 1e-9) {
+        double ux = dx / dist;
+        double uy = dy / dist;
+        double dot = cos_h * ux + sin_h * uy;
+        if (dot < -1.0) dot = -1.0;
+        else if (dot > 1.0) dot = 1.0;
+        angle = acos(dot);
+        closing = (evx - ovx) * ux + (evy - ovy) * uy;
+    }
+    if (isfinite(angle) && isfinite(closing) && angle < (59.9 * M_PI / 180.0) && closing > 0.501) {
+        return 0; // Unambiguous ACTIVE_FRONT
+    }
+    // Check lateral drift: fewer than 2 history points always returns False in Python
+    if (ep->col_hist_len < 2) return 0;
+    double x0 = ep->col_hist_x[0];
+    double y0 = ep->col_hist_y[0];
+    double lat_min = 0.0, lat_max = 0.0;
+    int all_fin = isfinite(x0) && isfinite(y0) && isfinite(cos_h) && isfinite(sin_h);
+    for (int h = 1; h < ep->col_hist_len && all_fin; h++) {
+        double hx = ep->col_hist_x[h];
+        double hy = ep->col_hist_y[h];
+        if (!isfinite(hx) || !isfinite(hy)) {
+            all_fin = 0;
+            break;
+        }
+        double lat = -(hx - x0) * sin_h + (hy - y0) * cos_h;
+        if (!isfinite(lat)) {
+            all_fin = 0;
+            break;
+        }
+        if (lat < lat_min) lat_min = lat;
+        if (lat > lat_max) lat_max = lat;
+    }
+    if (all_fin && (lat_max - lat_min) < 0.299) return 0;
+    return 1;
+}
+
 static PyObject* bbx_build_road_lanes_from_asset(const MapAsset* asset) {
     PyObject* lanes = PyList_New(0);
     if (!lanes || !asset) return lanes;
@@ -6906,7 +6967,12 @@ static PyObject* eval_maps_batch(PyObject* self, PyObject* args, PyObject* kwarg
         }
         PyObject* lanes_obj;
         if (r->col_asset) {
-            lanes_obj = bbx_build_road_lanes_from_asset(r->col_asset);
+            if (bbx_eval_collision_needs_lanes(&r->ep)) {
+                lanes_obj = bbx_build_road_lanes_from_asset(r->col_asset);
+            } else {
+                Py_INCREF(Py_None);
+                lanes_obj = Py_None;
+            }
             map_asset_release(r->col_asset);
             r->col_asset = NULL;
         } else {
@@ -9163,6 +9229,35 @@ static PyObject* vec_get_batch_agent_snapshots(PyObject* self, PyObject* args) {
 
 // --- 6. Compact batch roadgraph extraction (mean-centered coords + world_means) ---
 
+typedef struct BbxBatchRoadgraphCtx {
+    Drive** envs;
+    const int32_t* poly_off;
+    const int32_t* pt_off;
+    float* x_data;
+    float* y_data;
+    int32_t* len_data;
+    int32_t* typ_data;
+} BbxBatchRoadgraphCtx;
+
+static void bbx_batch_roadgraph_cb(int i, void* ctx_v) {
+    BbxBatchRoadgraphCtx* c = (BbxBatchRoadgraphCtx*)ctx_v;
+    Drive* env = c->envs[i];
+    if (!env) return;
+    int32_t p_idx = c->poly_off[i];
+    int32_t pt_idx = c->pt_off[i];
+    for (int r = env->num_objects; r < env->num_entities; r++) {
+        const Entity* e = &env->entities[r];
+        int sz = e->array_size;
+        if (sz <= 0) continue;
+        c->len_data[p_idx] = sz;
+        c->typ_data[p_idx] = e->type;
+        p_idx++;
+        memcpy(c->x_data + pt_idx, e->traj_x, (size_t)sz * sizeof(float));
+        memcpy(c->y_data + pt_idx, e->traj_y, (size_t)sz * sizeof(float));
+        pt_idx += sz;
+    }
+}
+
 static PyObject* vec_get_batch_roadgraphs(PyObject* self, PyObject* args) {
     (void)self;
     if (PyTuple_Size(args) != 1) {
@@ -9227,22 +9322,15 @@ static PyObject* vec_get_batch_roadgraphs(PyObject* self, PyObject* args) {
     int32_t* len_data = (int32_t*)PyArray_DATA((PyArrayObject*)len_arr);
     int32_t* typ_data = (int32_t*)PyArray_DATA((PyArrayObject*)typ_arr);
 
+    BbxBatchRoadgraphCtx rg_ctx = {
+        (Drive**)vec->envs, poly_off, pt_off, x_data, y_data, len_data, typ_data
+    };
     Py_BEGIN_ALLOW_THREADS
-    for (int i = 0; i < B; i++) {
-        Drive* env = (Drive*)vec->envs[i];
-        if (!env) continue;
-        int32_t p_idx = poly_off[i];
-        int32_t pt_idx = pt_off[i];
-        for (int r = env->num_objects; r < env->num_entities; r++) {
-            const Entity* e = &env->entities[r];
-            int sz = e->array_size;
-            if (sz <= 0) continue;
-            len_data[p_idx] = sz;
-            typ_data[p_idx] = e->type;
-            p_idx++;
-            memcpy(x_data + pt_idx, e->traj_x, (size_t)sz * sizeof(float));
-            memcpy(y_data + pt_idx, e->traj_y, (size_t)sz * sizeof(float));
-            pt_idx += sz;
+    if (vec->num_workers > 1 && B >= 4 && total_pts >= 4096) {
+        bbx_drive_parallel_for(B, vec->num_workers, bbx_batch_roadgraph_cb, &rg_ctx);
+    } else {
+        for (int i = 0; i < B; i++) {
+            bbx_batch_roadgraph_cb(i, &rg_ctx);
         }
     }
     Py_END_ALLOW_THREADS
@@ -10727,7 +10815,7 @@ static PyObject* vec_eval_batch_finalize(PyObject* self, PyObject* args) {
             log_obj = Py_None;
         }
         PyObject* lanes_obj;
-        if (s->col_asset) {
+        if (s->col_asset && bbx_eval_collision_needs_lanes(&s->ep)) {
             lanes_obj = bbx_build_road_lanes_from_asset(s->col_asset);
         } else {
             Py_INCREF(Py_None);
@@ -10768,6 +10856,530 @@ static PyObject* vec_eval_batch_finalize(PyObject* self, PyObject* args) {
         PyList_SET_ITEM(py_list, i, item);
     }
     return py_list;
+}
+
+// --- 12. Exact FP64 C-level collision lane geometry helpers ---
+
+typedef struct BbxCoordView {
+    const float* f32;
+    const double* f64;
+    double* owned;
+    Py_ssize_t len;
+} BbxCoordView;
+
+static inline void bbx_coord_view_free(BbxCoordView* v) {
+    if (v->owned) {
+        free(v->owned);
+        v->owned = NULL;
+    }
+}
+
+static inline double bbx_coord_at(const BbxCoordView* v, Py_ssize_t i) {
+    if (v->f32) return (double)v->f32[i];
+    if (v->f64) return v->f64[i];
+    return v->owned[i];
+}
+
+static int bbx_extract_coord_view(PyObject* obj, BbxCoordView* out) {
+    memset(out, 0, sizeof(*out));
+    if (obj == NULL || obj == Py_None) return 0;
+    if (Py_IS_TYPE(obj, &BbxFloatListType)) {
+        BbxLazyList* ll = (BbxLazyList*)obj;
+        if (!ll->materialized && ll->data) {
+            out->f32 = (const float*)ll->data;
+            out->len = (Py_ssize_t)ll->length;
+            return 1;
+        }
+    }
+    if (PyArray_Check(obj)) {
+        PyArrayObject* arr = (PyArrayObject*)obj;
+        if (PyArray_NDIM(arr) == 1 && PyArray_ISCONTIGUOUS(arr)) {
+            int typ = PyArray_TYPE(arr);
+            if (typ == NPY_FLOAT32) {
+                out->f32 = (const float*)PyArray_DATA(arr);
+                out->len = PyArray_DIM(arr, 0);
+                return 1;
+            }
+            if (typ == NPY_FLOAT64) {
+                out->f64 = (const double*)PyArray_DATA(arr);
+                out->len = PyArray_DIM(arr, 0);
+                return 1;
+            }
+        }
+    }
+    PyObject* seq = PySequence_Fast(obj, "polyline coordinate sequence expected");
+    if (!seq) return -1;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    if (n < 2) {
+        Py_DECREF(seq);
+        out->len = n;
+        return 1;
+    }
+    double* buf = (double*)malloc((size_t)n * sizeof(double));
+    if (!buf) {
+        Py_DECREF(seq);
+        PyErr_NoMemory();
+        return -1;
+    }
+    PyObject** items = PySequence_Fast_ITEMS(seq);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        double v = PyFloat_AsDouble(items[i]);
+        if (v == -1.0 && PyErr_Occurred()) {
+            free(buf);
+            Py_DECREF(seq);
+            return -1;
+        }
+        buf[i] = v;
+    }
+    Py_DECREF(seq);
+    out->owned = buf;
+    out->len = n;
+    return 1;
+}
+
+static inline int bbx_polyline_aabb(
+    const BbxCoordView* vx,
+    const BbxCoordView* vy,
+    Py_ssize_t n,
+    double* out_minx,
+    double* out_maxx,
+    double* out_miny,
+    double* out_maxy) {
+    double minx = INFINITY, maxx = -INFINITY;
+    double miny = INFINITY, maxy = -INFINITY;
+    int has_nan = 0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        double x = bbx_coord_at(vx, i);
+        double y = bbx_coord_at(vy, i);
+        if (isnan(x) || isnan(y)) {
+            has_nan = 1;
+            break;
+        }
+        if (x < minx) minx = x;
+        if (x > maxx) maxx = x;
+        if (y < miny) miny = y;
+        if (y > maxy) maxy = y;
+    }
+    if (has_nan) return 0;
+    *out_minx = minx;
+    *out_maxx = maxx;
+    *out_miny = miny;
+    *out_maxy = maxy;
+    return 1;
+}
+
+static inline int bbx_point_hits_polyline_f64(
+    double px,
+    double py,
+    const BbxCoordView* vx,
+    const BbxCoordView* vy,
+    Py_ssize_t n,
+    double thresh_sq) {
+    for (Py_ssize_t i = 0; i < n - 1; i++) {
+        double ax = bbx_coord_at(vx, i);
+        double ay = bbx_coord_at(vy, i);
+        double bx = bbx_coord_at(vx, i + 1);
+        double by = bbx_coord_at(vy, i + 1);
+        if (!(isfinite(ax) && isfinite(ay) && isfinite(bx) && isfinite(by))) continue;
+        double abx = bx - ax;
+        double aby = by - ay;
+        double ab_sq = abx * abx + aby * aby;
+        double t = 0.0;
+        if (!(ab_sq < 1e-12)) {
+            t = ((px - ax) * abx + (py - ay) * aby) / ab_sq;
+            if (t < 0.0) t = 0.0;
+            else if (t > 1.0) t = 1.0;
+        }
+        double dx = px - (ax + t * abx);
+        double dy = py - (ay + t * aby);
+        if (dx * dx + dy * dy < thresh_sq) return 1;
+    }
+    return 0;
+}
+
+static inline void bbx_nearest_heading_polyline_f64(
+    double px,
+    double py,
+    const BbxCoordView* vx,
+    const BbxCoordView* vy,
+    Py_ssize_t n,
+    double* best_dist_sq,
+    double* best_heading,
+    int* found) {
+    double lane_best_sq = INFINITY;
+    double lane_best_abx = 0.0;
+    double lane_best_aby = 0.0;
+    int lane_found = 0;
+    for (Py_ssize_t i = 0; i < n - 1; i++) {
+        double ax = bbx_coord_at(vx, i);
+        double ay = bbx_coord_at(vy, i);
+        double bx = bbx_coord_at(vx, i + 1);
+        double by = bbx_coord_at(vy, i + 1);
+        if (!(isfinite(ax) && isfinite(ay) && isfinite(bx) && isfinite(by))) continue;
+        double abx = bx - ax;
+        double aby = by - ay;
+        double ab_sq = abx * abx + aby * aby;
+        double t = 0.0;
+        if (!(ab_sq < 1e-12)) {
+            t = ((px - ax) * abx + (py - ay) * aby) / ab_sq;
+            if (t < 0.0) t = 0.0;
+            else if (t > 1.0) t = 1.0;
+        }
+        double dx = px - (ax + t * abx);
+        double dy = py - (ay + t * aby);
+        double d_sq = dx * dx + dy * dy;
+        if (!lane_found || d_sq < lane_best_sq) {
+            lane_best_sq = d_sq;
+            lane_best_abx = abx;
+            lane_best_aby = aby;
+            lane_found = 1;
+        }
+    }
+    if (lane_found && lane_best_sq < *best_dist_sq) {
+        *best_dist_sq = lane_best_sq;
+        *best_heading = atan2(lane_best_aby, lane_best_abx);
+        *found = 1;
+    }
+}
+
+static PyObject* check_ego_crossed_lane_divider(PyObject* self, PyObject* args) {
+    (void)self;
+    PyObject* pos_obj = NULL;
+    double ego_width = 0.0;
+    PyObject* entities_obj = NULL;
+    double lane_half_width = 1.75;
+    if (!PyArg_ParseTuple(args, "OdO|d", &pos_obj, &ego_width, &entities_obj, &lane_half_width)) {
+        return NULL;
+    }
+
+    PyObject* pos_seq = PySequence_Fast(pos_obj, "ego_positions must be a sequence");
+    if (!pos_seq) return NULL;
+    Py_ssize_t n_pos = PySequence_Fast_GET_SIZE(pos_seq);
+    if (n_pos == 0) {
+        Py_DECREF(pos_seq);
+        Py_RETURN_FALSE;
+    }
+
+    double threshold = ego_width / 2.0 + lane_half_width;
+    if (!isfinite(threshold) || threshold <= 0.0) {
+        Py_DECREF(pos_seq);
+        Py_RETURN_NONE; // Signal caller to use Python fallback for non-positive/non-finite threshold
+    }
+    double thresh_sq = threshold * threshold;
+
+    double px_stk[16], py_stk[16];
+    int cnt_stk[16];
+    double* px = px_stk;
+    double* py = py_stk;
+    int* pos_cnt = cnt_stk;
+    if (n_pos > 16) {
+        px = (double*)malloc((size_t)n_pos * sizeof(double));
+        py = (double*)malloc((size_t)n_pos * sizeof(double));
+        pos_cnt = (int*)malloc((size_t)n_pos * sizeof(int));
+        if (!px || !py || !pos_cnt) {
+            free(px); free(py); free(pos_cnt);
+            Py_DECREF(pos_seq);
+            return PyErr_NoMemory();
+        }
+    }
+
+    PyObject** pitems = PySequence_Fast_ITEMS(pos_seq);
+    double ex_min = INFINITY, ex_max = -INFINITY;
+    double ey_min = INFINITY, ey_max = -INFINITY;
+    int n_fin = 0;
+    for (Py_ssize_t i = 0; i < n_pos; i++) {
+        PyObject* pt = PySequence_Fast(pitems[i], "each position must be a (x, y) sequence");
+        if (!pt || PySequence_Fast_GET_SIZE(pt) < 2) {
+            Py_XDECREF(pt);
+            if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
+            Py_DECREF(pos_seq);
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "position must have at least 2 elements");
+            return NULL;
+        }
+        double x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(pt, 0));
+        double y = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(pt, 1));
+        Py_DECREF(pt);
+        if ((x == -1.0 || y == -1.0) && PyErr_Occurred()) {
+            if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
+            Py_DECREF(pos_seq);
+            return NULL;
+        }
+        if (isfinite(x) && isfinite(y)) {
+            px[n_fin] = x;
+            py[n_fin] = y;
+            pos_cnt[n_fin] = 0;
+            if (x < ex_min) ex_min = x;
+            if (x > ex_max) ex_max = x;
+            if (y < ey_min) ey_min = y;
+            if (y > ey_max) ey_max = y;
+            n_fin++;
+        }
+    }
+    Py_DECREF(pos_seq);
+
+    if (n_fin == 0) {
+        if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
+        Py_RETURN_FALSE;
+    }
+    ex_min -= threshold;
+    ex_max += threshold;
+    ey_min -= threshold;
+    ey_max += threshold;
+
+    // Fast path 1: unmaterialized untouched BbxEntityList backed directly by MapAsset
+    if (Py_IS_TYPE(entities_obj, &BbxEntityListType)) {
+        BbxLazyList* ll = (BbxLazyList*)entities_obj;
+        if (!ll->materialized && ll->inline_cnt == 0 && ll->slots == NULL && ll->asset_owner != NULL) {
+            const MapAsset* asset = ll->asset_owner;
+            int hit = 0;
+            const int use_pre_aabb = (asset->all_lanes_ge2 && asset->lane_ent_indices != NULL && asset->lane_aabb != NULL);
+            const int n_iter = use_pre_aabb ? asset->num_lanes : (asset->num_entities - asset->num_objects);
+            for (int k = 0; k < n_iter; k++) {
+                const int ent_i = use_pre_aabb ? asset->lane_ent_indices[k] : (asset->num_objects + k);
+                const Entity* e = &asset->template_entities[ent_i];
+                if (e->type != ROAD_LANE || e->array_size < 2 || !e->traj_x || !e->traj_y) continue;
+                BbxCoordView vx = {e->traj_x, NULL, NULL, (Py_ssize_t)e->array_size};
+                BbxCoordView vy = {e->traj_y, NULL, NULL, (Py_ssize_t)e->array_size};
+                double minx, maxx, miny, maxy;
+                int aabb_ok;
+                if (use_pre_aabb) {
+                    const float* bb = asset->lane_aabb + (size_t)k * 4;
+                    minx = (double)bb[0]; maxx = (double)bb[1];
+                    miny = (double)bb[2]; maxy = (double)bb[3];
+                    aabb_ok = (isfinite(minx) && isfinite(maxx) && isfinite(miny) && isfinite(maxy));
+                } else {
+                    aabb_ok = bbx_polyline_aabb(&vx, &vy, vx.len, &minx, &maxx, &miny, &maxy);
+                }
+                if (aabb_ok && (maxx < ex_min || minx > ex_max || maxy < ey_min || miny > ey_max)) {
+                    continue;
+                }
+                for (int p = 0; p < n_fin; p++) {
+                    if (aabb_ok && (px[p] < minx - threshold || px[p] > maxx + threshold ||
+                                    py[p] < miny - threshold || py[p] > maxy + threshold)) {
+                        continue;
+                    }
+                    if (bbx_point_hits_polyline_f64(px[p], py[p], &vx, &vy, vx.len, thresh_sq)) {
+                        pos_cnt[p]++;
+                        if (pos_cnt[p] >= 2) {
+                            hit = 1;
+                            break;
+                        }
+                    }
+                }
+                if (hit) break;
+            }
+            if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
+            if (hit) Py_RETURN_TRUE;
+            Py_RETURN_FALSE;
+        }
+    }
+
+    PyObject* ent_seq = PySequence_Fast(entities_obj, "entities must be a sequence");
+    if (!ent_seq) {
+        if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
+        return NULL;
+    }
+    PyObject* k_type = PyUnicode_InternFromString("type");
+    PyObject* k_tx = PyUnicode_InternFromString("traj_x");
+    PyObject* k_ty = PyUnicode_InternFromString("traj_y");
+    if (!k_type || !k_tx || !k_ty) {
+        Py_XDECREF(k_type); Py_XDECREF(k_tx); Py_XDECREF(k_ty);
+        Py_DECREF(ent_seq);
+        if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
+        return NULL;
+    }
+
+    Py_ssize_t n_ent = PySequence_Fast_GET_SIZE(ent_seq);
+    PyObject** eitems = PySequence_Fast_ITEMS(ent_seq);
+    int hit = 0;
+    int err = 0;
+    for (Py_ssize_t i = 0; i < n_ent; i++) {
+        PyObject* e = eitems[i];
+        if (!PyDict_Check(e)) {
+            Py_DECREF(k_type); Py_DECREF(k_tx); Py_DECREF(k_ty);
+            Py_DECREF(ent_seq);
+            if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
+            Py_RETURN_NONE; // Non-dict custom mapping -> let Python fallback handle it
+        }
+        PyObject* v_type = PyDict_GetItem(e, k_type);
+        if (!v_type) continue;
+        if (PyLong_Check(v_type)) {
+            long tv = PyLong_AsLong(v_type);
+            if (tv == -1 && PyErr_Occurred()) {
+                PyErr_Clear();
+                continue;
+            }
+            if (tv != ROAD_LANE) continue;
+        } else if (PyFloat_Check(v_type)) {
+            if (PyFloat_AS_DOUBLE(v_type) != (double)ROAD_LANE) continue;
+        } else {
+            continue;
+        }
+        PyObject* tx_obj = PyDict_GetItem(e, k_tx);
+        PyObject* ty_obj = PyDict_GetItem(e, k_ty);
+        if (!tx_obj || !ty_obj || tx_obj == Py_None || ty_obj == Py_None) continue;
+
+        BbxCoordView vx, vy;
+        int rx = bbx_extract_coord_view(tx_obj, &vx);
+        if (rx < 0) { err = 1; break; }
+        int ry = bbx_extract_coord_view(ty_obj, &vy);
+        if (ry < 0) { bbx_coord_view_free(&vx); err = 1; break; }
+        Py_ssize_t n = (vx.len < vy.len) ? vx.len : vy.len;
+        if (n >= 2) {
+            double minx, maxx, miny, maxy;
+            int aabb_ok = bbx_polyline_aabb(&vx, &vy, n, &minx, &maxx, &miny, &maxy);
+            if (!aabb_ok || !(maxx < ex_min || minx > ex_max || maxy < ey_min || miny > ey_max)) {
+                for (int p = 0; p < n_fin; p++) {
+                    if (aabb_ok && (px[p] < minx - threshold || px[p] > maxx + threshold ||
+                                    py[p] < miny - threshold || py[p] > maxy + threshold)) {
+                        continue;
+                    }
+                    if (bbx_point_hits_polyline_f64(px[p], py[p], &vx, &vy, n, thresh_sq)) {
+                        pos_cnt[p]++;
+                        if (pos_cnt[p] >= 2) {
+                            hit = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        bbx_coord_view_free(&vx);
+        bbx_coord_view_free(&vy);
+        if (hit) break;
+    }
+
+    Py_DECREF(k_type);
+    Py_DECREF(k_tx);
+    Py_DECREF(k_ty);
+    Py_DECREF(ent_seq);
+    if (n_pos > 16) { free(px); free(py); free(pos_cnt); }
+    if (err) return NULL;
+    if (hit) Py_RETURN_TRUE;
+    Py_RETURN_FALSE;
+}
+
+static PyObject* nearest_lane_heading(PyObject* self, PyObject* args) {
+    (void)self;
+    double x = 0.0, y = 0.0;
+    PyObject* entities_obj = NULL;
+    if (!PyArg_ParseTuple(args, "ddO", &x, &y, &entities_obj)) {
+        return NULL;
+    }
+    if (!isfinite(x) || !isfinite(y)) {
+        Py_RETURN_NONE;
+    }
+
+    double best_dist_sq = INFINITY;
+    double best_heading = 0.0;
+    int found = 0;
+
+    if (Py_IS_TYPE(entities_obj, &BbxEntityListType)) {
+        BbxLazyList* ll = (BbxLazyList*)entities_obj;
+        if (!ll->materialized && ll->inline_cnt == 0 && ll->slots == NULL && ll->asset_owner != NULL) {
+            const MapAsset* asset = ll->asset_owner;
+            const int use_pre_aabb = (asset->all_lanes_ge2 && asset->lane_ent_indices != NULL && asset->lane_aabb != NULL);
+            const int n_iter = use_pre_aabb ? asset->num_lanes : (asset->num_entities - asset->num_objects);
+            for (int k = 0; k < n_iter; k++) {
+                const int ent_i = use_pre_aabb ? asset->lane_ent_indices[k] : (asset->num_objects + k);
+                const Entity* e = &asset->template_entities[ent_i];
+                if (e->type != ROAD_LANE || e->array_size < 2 || !e->traj_x || !e->traj_y) continue;
+                BbxCoordView vx = {e->traj_x, NULL, NULL, (Py_ssize_t)e->array_size};
+                BbxCoordView vy = {e->traj_y, NULL, NULL, (Py_ssize_t)e->array_size};
+                if (found) {
+                    double minx, maxx, miny, maxy;
+                    int aabb_ok;
+                    if (use_pre_aabb) {
+                        const float* bb = asset->lane_aabb + (size_t)k * 4;
+                        minx = (double)bb[0]; maxx = (double)bb[1];
+                        miny = (double)bb[2]; maxy = (double)bb[3];
+                        aabb_ok = (isfinite(minx) && isfinite(maxx) && isfinite(miny) && isfinite(maxy));
+                    } else {
+                        aabb_ok = bbx_polyline_aabb(&vx, &vy, vx.len, &minx, &maxx, &miny, &maxy);
+                    }
+                    if (aabb_ok) {
+                        double dxb = (x < minx) ? (minx - x) : ((x > maxx) ? (x - maxx) : 0.0);
+                        double dyb = (y < miny) ? (miny - y) : ((y > maxy) ? (y - maxy) : 0.0);
+                        if (dxb * dxb + dyb * dyb >= best_dist_sq) continue;
+                    }
+                }
+                bbx_nearest_heading_polyline_f64(x, y, &vx, &vy, vx.len, &best_dist_sq, &best_heading, &found);
+            }
+            if (!found) Py_RETURN_NONE;
+            return PyFloat_FromDouble(best_heading);
+        }
+    }
+
+    PyObject* ent_seq = PySequence_Fast(entities_obj, "entities must be a sequence");
+    if (!ent_seq) return NULL;
+    PyObject* k_type = PyUnicode_InternFromString("type");
+    PyObject* k_tx = PyUnicode_InternFromString("traj_x");
+    PyObject* k_ty = PyUnicode_InternFromString("traj_y");
+    if (!k_type || !k_tx || !k_ty) {
+        Py_XDECREF(k_type); Py_XDECREF(k_tx); Py_XDECREF(k_ty);
+        Py_DECREF(ent_seq);
+        return NULL;
+    }
+
+    Py_ssize_t n_ent = PySequence_Fast_GET_SIZE(ent_seq);
+    PyObject** eitems = PySequence_Fast_ITEMS(ent_seq);
+    int err = 0;
+    for (Py_ssize_t i = 0; i < n_ent; i++) {
+        PyObject* e = eitems[i];
+        if (!PyDict_Check(e)) {
+            Py_DECREF(k_type); Py_DECREF(k_tx); Py_DECREF(k_ty);
+            Py_DECREF(ent_seq);
+            return Py_BuildValue("(iO)", -1, Py_None); // Signal non-dict fallback
+        }
+        PyObject* v_type = PyDict_GetItem(e, k_type);
+        if (!v_type) continue;
+        if (PyLong_Check(v_type)) {
+            long tv = PyLong_AsLong(v_type);
+            if (tv == -1 && PyErr_Occurred()) {
+                PyErr_Clear();
+                continue;
+            }
+            if (tv != ROAD_LANE) continue;
+        } else if (PyFloat_Check(v_type)) {
+            if (PyFloat_AS_DOUBLE(v_type) != (double)ROAD_LANE) continue;
+        } else {
+            continue;
+        }
+        PyObject* tx_obj = PyDict_GetItem(e, k_tx);
+        PyObject* ty_obj = PyDict_GetItem(e, k_ty);
+        if (!tx_obj || !ty_obj || tx_obj == Py_None || ty_obj == Py_None) continue;
+
+        BbxCoordView vx, vy;
+        int rx = bbx_extract_coord_view(tx_obj, &vx);
+        if (rx < 0) { err = 1; break; }
+        int ry = bbx_extract_coord_view(ty_obj, &vy);
+        if (ry < 0) { bbx_coord_view_free(&vx); err = 1; break; }
+        Py_ssize_t n = (vx.len < vy.len) ? vx.len : vy.len;
+        if (n >= 2) {
+            int skip = 0;
+            if (found) {
+                double minx, maxx, miny, maxy;
+                if (bbx_polyline_aabb(&vx, &vy, n, &minx, &maxx, &miny, &maxy)) {
+                    double dxb = (x < minx) ? (minx - x) : ((x > maxx) ? (x - maxx) : 0.0);
+                    double dyb = (y < miny) ? (miny - y) : ((y > maxy) ? (y - maxy) : 0.0);
+                    if (dxb * dxb + dyb * dyb >= best_dist_sq) skip = 1;
+                }
+            }
+            if (!skip) {
+                bbx_nearest_heading_polyline_f64(x, y, &vx, &vy, n, &best_dist_sq, &best_heading, &found);
+            }
+        }
+        bbx_coord_view_free(&vx);
+        bbx_coord_view_free(&vy);
+    }
+
+    Py_DECREF(k_type);
+    Py_DECREF(k_tx);
+    Py_DECREF(k_ty);
+    Py_DECREF(ent_seq);
+    if (err) return NULL;
+    if (!found) Py_RETURN_NONE;
+    return PyFloat_FromDouble(best_heading);
 }
 
 // ============================================================================

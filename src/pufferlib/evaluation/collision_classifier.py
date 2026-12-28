@@ -26,6 +26,25 @@ import numpy as np
 STOPPED_SPEED_THRESHOLD = 0.05  # m/s (matching nuPlan/PDM)
 ROAD_LANE_TYPE = 4
 
+_LANE_C_OPS_LOADED = False
+_C_CHECK_DIVIDER = None
+_C_NEAREST_HEADING = None
+
+
+def _get_lane_c_ops():
+    global _LANE_C_OPS_LOADED, _C_CHECK_DIVIDER, _C_NEAREST_HEADING
+    if not _LANE_C_OPS_LOADED:
+        _LANE_C_OPS_LOADED = True
+        try:
+            from pufferlib.ocean.drive import binding as _drive_binding
+
+            _C_CHECK_DIVIDER = getattr(_drive_binding, "check_ego_crossed_lane_divider", None)
+            _C_NEAREST_HEADING = getattr(_drive_binding, "nearest_lane_heading", None)
+        except Exception:
+            _C_CHECK_DIVIDER = None
+            _C_NEAREST_HEADING = None
+    return _C_CHECK_DIVIDER, _C_NEAREST_HEADING
+
 
 class CollisionType(IntEnum):
     """Collision types matching nuPlan's CollisionType enum."""
@@ -273,6 +292,14 @@ def ego_crossed_lane_divider(
     """
     if not ego_positions:
         return False
+    c_check, _ = _get_lane_c_ops()
+    if c_check is not None:
+        try:
+            res = c_check(ego_positions, float(ego_width), entities, float(lane_half_width))
+            if res is not None:
+                return bool(res)
+        except (TypeError, ValueError):
+            pass
     # Precompute ego query envelope to skip distant lanes before numpy conversion
     threshold = ego_width / 2.0 + lane_half_width
     ex_min = min(p[0] for p in ego_positions) - threshold
@@ -323,6 +350,14 @@ def _nearest_lane_heading(
     Returns the direction (in radians) of the closest lane segment,
     or None if no lanes are found.
     """
+    _, c_nearest = _get_lane_c_ops()
+    if c_nearest is not None:
+        try:
+            res = c_nearest(float(x), float(y), entities)
+            if not isinstance(res, tuple):
+                return res
+        except (TypeError, ValueError):
+            pass
     best_dist_sq = float("inf")
     best_heading = None
 
