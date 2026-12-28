@@ -278,7 +278,7 @@ class _DeviceObsStaging:
         h_slice.copy_(torch_mod.from_numpy(arr_c))
         d_slice = self._dev_buf[:n]
         d_slice.copy_(h_slice, non_blocking=True)
-        self._h2d_event.record(torch_mod.cuda.current_stream(self.device))
+        self._h2d_event.record(torch_mod.cuda.current_stream(d_slice.device))
         self._h2d_pending = True
         return d_slice
 

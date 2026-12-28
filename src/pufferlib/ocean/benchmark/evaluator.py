@@ -466,9 +466,11 @@ class WOSACEvaluator:
         ob_dev_buf = None
         ob_pin_buf = None
         ob_pin_np = None
+        ob_pin_event = None
+        ob_pin_pending = False
 
         def _obs_to_device(obs_arr):
-            nonlocal ob_dev_buf, ob_pin_buf, ob_pin_np
+            nonlocal ob_dev_buf, ob_pin_buf, ob_pin_np, ob_pin_event, ob_pin_pending
             if not is_cuda:
                 if (
                     isinstance(obs_arr, np.ndarray)
@@ -482,17 +484,25 @@ class WOSACEvaluator:
                 and obs_arr.dtype == np.float32
                 and obs_arr.ndim == 2
             ):
+                if ob_pin_pending and ob_pin_event is not None:
+                    ob_pin_event.synchronize()
+                    ob_pin_pending = False
                 if ob_dev_buf is None or ob_dev_buf.shape != obs_arr.shape:
                     ob_dev_buf = torch.empty(obs_arr.shape, dtype=torch.float32, device=dev_obj)
                     try:
                         ob_pin_buf = torch.empty(obs_arr.shape, dtype=torch.float32, pin_memory=True)
                         ob_pin_np = ob_pin_buf.numpy()
+                        ob_pin_event = torch.cuda.Event()
                     except Exception:
                         ob_pin_buf = None
                         ob_pin_np = None
+                        ob_pin_event = None
                 if ob_pin_buf is not None:
                     ob_pin_np[:] = obs_arr
                     ob_dev_buf.copy_(ob_pin_buf, non_blocking=True)
+                    if ob_pin_event is not None:
+                        ob_pin_event.record(torch.cuda.current_stream(ob_dev_buf.device))
+                        ob_pin_pending = True
                     return ob_dev_buf
                 ob_dev_buf.copy_(torch.from_numpy(np.ascontiguousarray(obs_arr)))
                 return ob_dev_buf

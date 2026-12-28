@@ -1669,6 +1669,78 @@ def test_cuda_torch_policy_batch_planner_pinned_mem_no_race():
         assert float(vmin.item()) == float(100 + step)
         assert float(vmax.item()) == float(100 + step)
 
+    # 3. Non-default CUDA stream + recurrent state + partial mask + device="cuda" (index=None)
+    checks.clear()
+    rec_checks: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    class _SlowRecTagModel(nn.Module):
+        def __init__(self, mat: torch.Tensor):
+            super().__init__()
+            self.register_buffer("W", mat)
+
+        def forward(self, x: torch.Tensor, h: torch.Tensor):
+            rec_checks.append((x.min(), x.max()))
+            y = x
+            for _ in range(10):
+                y = y @ self.W
+            return y[:, :2], h + 1.0
+
+    bp_stream = TorchPolicyBatchPlanner(
+        _SlowRecTagModel(W).to(dev).eval(),
+        device="cuda",
+        init_state_fn=lambda b, d: torch.zeros((b, 4), device=d),
+        action_transform=lambda _out: np.zeros((_out.shape[0], 2), dtype=np.float32),
+    )
+    bp_stream.reset_batch(None, list(range(B)), np.zeros(B, dtype=np.int32))
+    side_stream = torch.cuda.Stream(device=dev)
+    with torch.cuda.stream(side_stream):
+        for step in range(20):
+            m = full_mask if step % 2 == 0 else partial_mask
+            bp_stream.plan_batch(step, m, obs=np.full((B, D), float(200 + step), dtype=np.float32))
+    bp_stream.close_batch()
+    torch.cuda.synchronize(dev)
+    assert len(rec_checks) == 20
+    for step, (vmin, vmax) in enumerate(rec_checks):
+        assert float(vmin.item()) == float(200 + step)
+        assert float(vmax.item()) == float(200 + step)
+
+    # 4. _DeviceObsStaging back-to-back H2D without intermediate host sync
+    from pufferlib.evaluation._wavefront_adapters import _DeviceObsStaging
+
+    staging = _DeviceObsStaging(dev)
+    st_checks: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for step in range(24):
+        t = staging.to_tensor(np.full((B, D), float(300 + step), dtype=np.float32), torch)
+        st_checks.append((t.min(), t.max()))
+        y = t
+        for _ in range(10):
+            y = y @ W
+    torch.cuda.synchronize(dev)
+    for step, (vmin, vmax) in enumerate(st_checks):
+        assert float(vmin.item()) == float(300 + step)
+        assert float(vmax.item()) == float(300 + step)
+
+    # 5. Multi-GPU non-default device (cuda:1 while default device is cuda:0) when >=2 GPUs visible
+    if torch.cuda.device_count() >= 2:
+        torch.cuda.set_device(0)
+        dev1 = torch.device("cuda:1")
+        W1 = torch.randn(D, D, device=dev1) * 0.001
+        checks.clear()
+        bp_d1 = TorchPolicyBatchPlanner(
+            _SlowTagModel(W1).to(dev1).eval(),
+            device=dev1,
+            action_transform=lambda _out: np.zeros((_out.shape[0], 2), dtype=np.float32),
+        )
+        bp_d1.reset_batch(None, list(range(B)), np.zeros(B, dtype=np.int32))
+        for step in range(16):
+            bp_d1.plan_batch(step, full_mask, obs=np.full((B, D), float(400 + step), dtype=np.float32))
+        bp_d1.close_batch()
+        torch.cuda.synchronize(dev1)
+        assert len(checks) == 16
+        for step, (_, vmin, vmax) in enumerate(checks):
+            assert float(vmin.item()) == float(400 + step)
+            assert float(vmax.item()) == float(400 + step)
+
 
 def test_sequential_vs_wavefront_discrete_action_parity(tmp_path: Path, monkeypatch):
     """Evaluator._evaluate_map (batch_size=1) matches wavefront (batch_size>1) bit-exact under action_type='discrete'."""
@@ -1878,3 +1950,197 @@ def test_sequential_vs_wavefront_discrete_action_parity(tmp_path: Path, monkeypa
         for p in probed:
             assert len(p.agent1_speeds) == 2
             assert abs(p.agent1_speeds[1] - p.agent1_speeds[0]) < 1e-3
+
+
+def test_c_native_pdm_viz_and_hybrid_discrete_parity_no_overflow(tmp_path: Path, monkeypatch):
+    """Pure-C CV/PDM discrete paths use neutral actions (45/7), never overflow DriveBatch, and match wavefront/viz."""
+    from pufferlib.planning.constant_velocity import ConstantVelocityPlanner
+    from pufferlib.planning.idm import IDMPlanner
+
+    maps = [
+        _make_map(0, n_agents=4, n_lanes=8, traj_len=25, spacing=15.0),
+        _make_map(1, n_agents=5, n_lanes=8, traj_len=25, spacing=15.0),
+        _make_map(2, n_agents=6, n_lanes=8, traj_len=25, spacing=15.0),
+    ]
+    root = _write_split(tmp_path, maps)
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(root))
+
+    def _mk_cv_ego(env, ac, op, ei):
+        lb, ub = ac.bounds
+        return ConstantVelocityPlanner(env=env, agent_idx=ei, horizon=1, action_lb=lb, action_ub=ub)
+
+    def _mk_idm_other(env, ac, ei):
+        lb, ub = ac.bounds
+        others = [i for i in range(env.num_agents) if i != ei]
+        return IDMPlanner(env=env, agent_indices=others, horizon=40, action_lb=lb, action_ub=ub, target_velocity=12.0)
+
+    # 1. Custom CV ego + IDM other under discrete (classic & jerk): batch_size=1 (vec_eval_episode_c_native) vs batch_size=3 (wavefront)
+    for dyn in ("classic", "jerk"):
+        ev_s = Evaluator(
+            EvaluatorConfig(
+                split="validation", num_maps=3, episode_length=20, action_type="discrete",
+                dynamics_model=dyn, num_workers=1, batch_size=1, output_dir=str(tmp_path / f"cv_s_{dyn}"),
+            ),
+            _mk_cv_ego, _mk_idm_other,
+        )
+        ev_w = Evaluator(
+            EvaluatorConfig(
+                split="validation", num_maps=3, episode_length=20, action_type="discrete",
+                dynamics_model=dyn, num_workers=1, batch_size=3, output_dir=str(tmp_path / f"cv_w_{dyn}"),
+            ),
+            _mk_cv_ego, _mk_idm_other,
+        )
+        ev_s.run([0, 1, 2])
+        ev_w.run([0, 1, 2])
+        assert len(ev_s.all_metrics) == 3 and len(ev_w.all_metrics) == 3
+        for a, b in zip(ev_s.all_metrics, ev_w.all_metrics):
+            _assert_metrics_close(a, b, tol=1e-6)
+            assert abs(a.mean_speed_mps - 6.0) < 1e-3, f"CV ego braked in discrete {dyn}: v={a.mean_speed_mps}"
+
+    # 2. Registry CV ego + IDM other (pure-C batch vs viz=True _evaluate_map with discrete _render_step title)
+    cv_reg_cfg = {"eval": {"episode_length": 6}, "planner": {"type": "constant_velocity"}, "traffic": {"type": "idm", "idm": {"target_velocity": 12.0}}}
+    ev_reg_c = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=2, episode_length=6, action_type="discrete", num_workers=1, batch_size=1, output_dir=str(tmp_path / "cv_reg_c")),
+        functools.partial(create_ego_planner, cv_reg_cfg),
+        functools.partial(create_traffic_controller, cv_reg_cfg),
+    )
+    ev_reg_v = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=2, episode_length=6, action_type="discrete", num_workers=1, batch_size=1, viz=True, output_dir=str(tmp_path / "cv_reg_v")),
+        functools.partial(create_ego_planner, cv_reg_cfg),
+        functools.partial(create_traffic_controller, cv_reg_cfg),
+    )
+    ev_reg_c.run([0, 1])
+    ev_reg_v.run([0, 1])
+    assert len(ev_reg_c.all_metrics) == 2 and len(ev_reg_v.all_metrics) == 2
+    for a, b in zip(ev_reg_c.all_metrics, ev_reg_v.all_metrics):
+        _assert_metrics_close(a, b, tol=1e-6)
+    assert (tmp_path / "cv_reg_v" / "map_000" / "step_000.png").is_file()
+
+    # 3. Registry PDM ego + CV traffic under discrete: pure-C vs viz=True (previously SIGABRT heap overflow in bbx_rollout_pdm_core!)
+    pdm_cfg = {"eval": {"episode_length": 6}, "planner": {"type": "pdm", "pdm": {"horizon": 4, "proposal_other": "constant_velocity"}}, "traffic": {"type": "constant_velocity"}}
+    ev_pdm_c = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=2, episode_length=6, action_type="discrete", num_workers=1, batch_size=1, output_dir=str(tmp_path / "pdm_c")),
+        functools.partial(create_ego_planner, pdm_cfg),
+        functools.partial(create_traffic_controller, pdm_cfg),
+    )
+    ev_pdm_v = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=2, episode_length=6, action_type="discrete", num_workers=1, batch_size=1, viz=True, output_dir=str(tmp_path / "pdm_v")),
+        functools.partial(create_ego_planner, pdm_cfg),
+        functools.partial(create_traffic_controller, pdm_cfg),
+    )
+    ev_pdm_c.run([0, 1])
+    ev_pdm_v.run([0, 1])
+    assert len(ev_pdm_c.all_metrics) == 2 and len(ev_pdm_v.all_metrics) == 2
+    for a, b in zip(ev_pdm_c.all_metrics, ev_pdm_v.all_metrics):
+        _assert_metrics_close(a, b, tol=1e-5)
+
+    # 4. Hybrid counterfactual planner path in _evaluate_map under action_type="discrete"
+    class _CounterfactualDiscreteHybrid(BasePlanner):
+        def __init__(self):
+            super().__init__(1, 2, np.array([-1.0, -1.0]), np.array([1.0, 1.0]))
+            self._using_pdm = False
+            self.last_counterfactual_action = np.array([0.0, 0.0], dtype=np.float32)
+            self.last_counterfactual_mode = 0
+            self.last_epistemic = 0.1
+
+        @property
+        def population_size(self) -> int:
+            return 1
+
+        def plot(self, ax, state, axis_limits=None):
+            pass
+
+        def plan(self, current_step=0, obs=None, extract_trajectories=False):
+            self.last_counterfactual_action = np.array([0.0, 0.0], dtype=np.float32)
+            self.last_counterfactual_mode = 0
+            return np.array([0.0, 0.0], dtype=np.float32)
+
+    ev_hyb_s = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=2, episode_length=10, action_type="discrete", num_workers=1, batch_size=1, output_dir=str(tmp_path / "hyb_s")),
+        lambda e, ac, op, ei: _CounterfactualDiscreteHybrid(), _mk_idm_other,
+    )
+    ev_hyb_w = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=2, episode_length=10, action_type="discrete", num_workers=1, batch_size=2, output_dir=str(tmp_path / "hyb_w")),
+        lambda e, ac, op, ei: _CounterfactualDiscreteHybrid(), _mk_idm_other,
+    )
+    ev_hyb_s.run([0, 1])
+    ev_hyb_w.run([0, 1])
+    assert len(ev_hyb_s.all_metrics) == 2 and len(ev_hyb_w.all_metrics) == 2
+    for a, b in zip(ev_hyb_s.all_metrics, ev_hyb_w.all_metrics):
+        _assert_metrics_close(a, b, tol=1e-6)
+        assert abs(a.mean_speed_mps - 6.0) < 1e-3
+
+
+def test_action_converter_bijection_and_run_batched_continuous_under_discrete(tmp_path: Path, monkeypatch):
+    """ActionConverter maps normalized [-1,1] actions bijectively (91 classic, 12 jerk), and run_batched converts (B,2) continuous actions under discrete mode."""
+    from pufferlib.evaluation.config import ActionConfig
+    from pufferlib.evaluation.evaluator import ActionConverter
+
+    # 1. Exact bijective round-trip for all 91 classic actions (matching PPOPlanner._build_action_luts)
+    ac = ActionConfig()
+    conv_c = ActionConverter(ac, dynamics_model="classic")
+    accel_norm = ac.accel_values / np.max(np.abs(ac.accel_values))
+    steer_norm = ac.steer_values / np.max(np.abs(ac.steer_values))
+    all_c = np.array([[a, s] for a in accel_norm for s in steer_norm], dtype=np.float32)
+    idx_batch_c = conv_c.to_index_batch(all_c)
+    assert np.array_equal(idx_batch_c, np.arange(91, dtype=np.int32))
+    assert all(conv_c.to_index(all_c[i]) == i for i in range(91))
+    assert conv_c.neutral_index == 45
+
+    # 2. Exact bijective round-trip for all 12 jerk actions
+    conv_j = ActionConverter(ac, dynamics_model="jerk")
+    j_long = np.array([-1.0, -4.0 / 15.0, 0.0, 1.0], dtype=np.float32)
+    j_lat = np.array([-1.0, 0.0, 1.0], dtype=np.float32)
+    all_j = np.array([[a, s] for a in j_long for s in j_lat], dtype=np.float32)
+    assert np.array_equal(conv_j.to_index_batch(all_j), np.arange(12, dtype=np.int32))
+    assert conv_j.neutral_index == 7
+
+    # 3. Evaluator.run_batched with continuous TorchPolicyBatchPlanner under action_type="discrete" matches sequential & wavefront
+    maps = [
+        _make_map(0, n_agents=4, n_lanes=8, traj_len=20, spacing=15.0),
+        _make_map(1, n_agents=5, n_lanes=8, traj_len=20, spacing=15.0),
+        _make_map(2, n_agents=6, n_lanes=8, traj_len=20, collision_setup="front"),
+    ]
+    root = _write_split(tmp_path, maps)
+    monkeypatch.setenv("DRIVE_BINARIES_DATA_ROOT", str(root))
+
+    env0 = Drive(
+        data_root=str(root), split="validation", num_maps=1, map_id=0, use_all_maps=False,
+        action_type="continuous", dynamics_model="classic", control_mode="control_evaluation",
+        episode_length=20, num_agents=32,
+    )
+    obs_dim = env0.num_obs
+    env0.close()
+
+    torch.manual_seed(71)
+    cont_mlp = _TinyMLP(obs_dim, out_dim=2).eval()
+    idm_cfg = {"eval": {"episode_length": 20}, "traffic": {"type": "idm", "idm": {"target_velocity": 12.0}}}
+    other_idm = functools.partial(create_traffic_controller, idm_cfg)
+
+    ev_seq = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=3, episode_length=20, action_type="discrete", num_workers=1, batch_size=1, output_dir=str(tmp_path / "rbc_seq")),
+        lambda e, a, op, ei: _CustomBatchObsPlanner(cont_mlp, batch_capable=True, discrete=False),
+        other_idm,
+    )
+    ev_seq.run([0, 1, 2])
+
+    bp_cont = TorchPolicyBatchPlanner(cont_mlp, device="cpu", action_type="continuous")
+    ev_rb = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=3, episode_length=20, action_type="discrete", num_workers=1, batch_size=3, output_dir=str(tmp_path / "rbc_rb")),
+        None,
+        other_idm,
+    )
+    ev_rb.run_batched([0, 1, 2], bp_cont)
+    assert len(ev_rb.all_metrics) == 3
+    for a, b in zip(ev_seq.all_metrics, ev_rb.all_metrics):
+        _assert_metrics_close(a, b, tol=1e-5)
+
+    # Also test B == 1 with 1D (2,) continuous output in run_batched under discrete mode
+    ev_rb1 = Evaluator(
+        EvaluatorConfig(split="validation", num_maps=1, episode_length=20, action_type="discrete", num_workers=1, batch_size=1, output_dir=str(tmp_path / "rbc_rb1")),
+        None,
+        other_idm,
+    )
+    ev_rb1.run_batched([0], TorchPolicyBatchPlanner(cont_mlp, device="cpu", action_type="continuous"))
+    assert len(ev_rb1.all_metrics) == 1
+    _assert_metrics_close(ev_seq.all_metrics[0], ev_rb1.all_metrics[0], tol=1e-5)

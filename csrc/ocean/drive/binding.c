@@ -4388,6 +4388,20 @@ static int bbx_check_mov_soa_hit(
     return 0;
 }
 
+static inline void bbx_fill_neutral_actions(Drive* env) {
+    if (!env || !env->actions || env->active_agent_count <= 0) return;
+    int na = env->active_agent_count;
+    if (env->action_type == 1) {
+        memset(env->actions, 0, (size_t)na * 2 * sizeof(float));
+    } else {
+        int neutral = (env->dynamics_model == JERK) ? 7 : 45;
+        int* acts = (int*)env->actions;
+        for (int i = 0; i < na; i++) {
+            acts[i] = neutral;
+        }
+    }
+}
+
 static void bbx_rollout_pdm_core(
     Drive** envs,
     int n_clones,
@@ -4514,9 +4528,7 @@ static void bbx_rollout_pdm_core(
             if (a == ego_action_idx) continue;
             ents[act_idx[a]].movement_mode = MOVEMENT_DYNAMICS;
         }
-        if (e0->actions && act_cnt > 0) {
-            memset(e0->actions, 0, (size_t)act_cnt * 2 * sizeof(float));
-        }
+        bbx_fill_neutral_actions(e0);
         ents[bg_ego_ent_idx].x = INVALID_POSITION;
         ents[bg_ego_ent_idx].y = INVALID_POSITION;
         ents[bg_ego_ent_idx].removed = 1;
@@ -5190,10 +5202,8 @@ static void bbx_rollout_pdm_core(
             }
         }
 
-        // Neutral actions (all zeros for continuous 2D action buffer)
-        if (env->actions && env->active_agent_count > 0) {
-            memset(env->actions, 0, (size_t)env->active_agent_count * 2 * sizeof(float));
-        }
+        // Neutral actions ([0, 0] for continuous, neutral index 45/7 for discrete)
+        bbx_fill_neutral_actions(env);
 
         if (out_trajs && ego_ent_idx >= 0) {
             float* tr = out_trajs + (size_t)idx * traj_H1 * 2;
@@ -5834,12 +5844,7 @@ static void bbx_run_eval_episode_c_native_core(
 
     int saved_skip = env->skip_observations;
     env->skip_observations = 1;
-    if (env->actions && env->active_agent_count > 0) {
-        size_t abytes = (env->action_type == 1)
-            ? (size_t)env->active_agent_count * 2 * sizeof(float)
-            : (size_t)env->active_agent_count * sizeof(int);
-        memset(env->actions, 0, abytes);
-    }
+    bbx_fill_neutral_actions(env);
 
     double hist_x[4] = {0}, hist_y[4] = {0};
     int hist_count = 0;
@@ -6155,12 +6160,7 @@ static int bbx_run_eval_episode_pdm_core(
 
         int saved_skip = env->skip_observations;
         env->skip_observations = 1;
-        if (env->actions && env->active_agent_count > 0) {
-            size_t abytes = (env->action_type == 1)
-                ? (size_t)env->active_agent_count * 2 * sizeof(float)
-                : (size_t)env->active_agent_count * sizeof(int);
-            memset(env->actions, 0, abytes);
-        }
+        bbx_fill_neutral_actions(env);
 
         double hist_x[4] = {0}, hist_y[4] = {0};
         int hist_count = 0;
@@ -7148,12 +7148,7 @@ static void bbx_rollout_reset_env(
             env->entities[env->active_agent_indices[a]].movement_mode = MOVEMENT_DYNAMICS;
         }
     }
-    if (env->actions && env->active_agent_count > 0) {
-        size_t act_bytes = (env->action_type == 1)
-            ? (size_t)env->active_agent_count * 2 * sizeof(float)
-            : (size_t)env->active_agent_count * sizeof(int);
-        memset(env->actions, 0, act_bytes);
-    }
+    bbx_fill_neutral_actions(env);
 }
 
 static void bbx_rollout_record_env_r(

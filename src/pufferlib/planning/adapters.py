@@ -343,11 +343,12 @@ class TorchPolicyBatchPlanner(BatchPlanner):
         self._pinned_in_slot = 1 - slot
         if self._pinned_in_used[slot]:
             self._pinned_in_events[slot].synchronize()
+            self._pinned_in_used[slot] = False
         host_slice = self._pinned_in_bufs[slot][: shape[0]]
         host_slice.copy_(torch.from_numpy(arr_c))
         dev_slice = self._dev_in[: shape[0]]
         dev_slice.copy_(host_slice, non_blocking=True)
-        self._pinned_in_events[slot].record(torch.cuda.current_stream(self.device))
+        self._pinned_in_events[slot].record(torch.cuda.current_stream(dev_slice.device))
         self._pinned_in_used[slot] = True
         return dev_slice
 

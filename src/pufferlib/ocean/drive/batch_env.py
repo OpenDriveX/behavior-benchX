@@ -193,7 +193,8 @@ class DriveBatch:
 
         # Action shape depends on action type
         if env._action_type_flag == 0:  # Discrete
-            actions = np.zeros((total_agents, 1), dtype=np.int32)
+            neutral = 7 if getattr(env, "dynamics_model", "classic") == "jerk" else 45
+            actions = np.full((total_agents, 1), neutral, dtype=np.int32)
         else:  # Continuous
             actions = np.zeros((total_agents, 2), dtype=np.float32)
 

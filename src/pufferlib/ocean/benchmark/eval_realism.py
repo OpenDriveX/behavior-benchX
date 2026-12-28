@@ -758,6 +758,11 @@ def _run_ppo_family_rollouts(
             n_rows, feat_dim = obs_slice.shape
             max_rows = min(total_agents, ppo_batch_size)
             if ob_dev_buf is None or ob_dev_buf.shape != (max_rows, feat_dim):
+                if ob_pin_events is not None:
+                    for s_idx, ev in enumerate(ob_pin_events):
+                        if ob_pin_used[s_idx]:
+                            ev.synchronize()
+                            ob_pin_used[s_idx] = False
                 ob_dev_buf = torch.empty((max_rows, feat_dim), dtype=torch.float32, device=ppo_device)
                 try:
                     ob_pin_bufs = [
@@ -765,9 +770,7 @@ def _run_ppo_family_rollouts(
                         for _ in range(n_pin_slots)
                     ]
                     ob_pin_nps = [b.numpy() for b in ob_pin_bufs]
-                    ob_pin_events = (
-                        [torch.cuda.Event() for _ in range(n_pin_slots)] if multi_chunk else None
-                    )
+                    ob_pin_events = [torch.cuda.Event() for _ in range(n_pin_slots)]
                     ob_pin_used = [False] * n_pin_slots
                     ob_pin_slot = 0
                 except Exception:
@@ -778,13 +781,14 @@ def _run_ppo_family_rollouts(
                 slot = ob_pin_slot
                 if multi_chunk:
                     ob_pin_slot = (slot + 1) % n_pin_slots
-                    if ob_pin_used[slot]:
-                        ob_pin_events[slot].synchronize()
+                if ob_pin_events is not None and ob_pin_used[slot]:
+                    ob_pin_events[slot].synchronize()
+                    ob_pin_used[slot] = False
                 ob_pin_nps[slot][:n_rows] = obs_slice
                 dst = ob_dev_buf[:n_rows]
                 dst.copy_(ob_pin_bufs[slot][:n_rows], non_blocking=True)
-                if multi_chunk:
-                    ob_pin_events[slot].record(torch.cuda.current_stream(ppo_device))
+                if ob_pin_events is not None:
+                    ob_pin_events[slot].record(torch.cuda.current_stream(dst.device))
                     ob_pin_used[slot] = True
                 return dst
             if n_rows <= ob_dev_buf.shape[0]:

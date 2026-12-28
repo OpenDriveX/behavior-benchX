@@ -336,8 +336,16 @@ class ActionConverter:
             self._accel_values = np.array([-1.0, -4.0 / 15.0, 0.0, 1.0], dtype=np.float32)
             self._steer_values = np.array([-1.0, 0.0, 1.0], dtype=np.float32)
         else:
-            self._accel_values = np.asarray(config.accel_values, dtype=np.float32)
-            self._steer_values = np.asarray(config.steer_values, dtype=np.float32)
+            accel_vals = np.asarray(config.accel_values, dtype=np.float32)
+            steer_vals = np.asarray(config.steer_values, dtype=np.float32)
+            accel_scale = float(np.max(np.abs(accel_vals))) if accel_vals.size > 0 else 0.0
+            steer_scale = float(np.max(np.abs(steer_vals))) if steer_vals.size > 0 else 0.0
+            self._accel_values = (
+                accel_vals / accel_scale if accel_scale > 0.0 else np.zeros_like(accel_vals)
+            ).astype(np.float32)
+            self._steer_values = (
+                steer_vals / steer_scale if steer_scale > 0.0 else np.zeros_like(steer_vals)
+            ).astype(np.float32)
         self._neutral_idx = self.to_index(config.neutral_action)
 
     def to_index(self, action: np.ndarray) -> int:
@@ -1954,11 +1962,24 @@ class Evaluator:
                             step_idx, active_mask.view(np.bool_), obs=ego_obs_buf, snapshots=snap_dict
                         )
                         plan_time_ms[active_mask != 0] += ((_perf_counter() - t0) * 1000.0) / float(len(active_indices))
-                        ego_actions_c = (
-                            np.ascontiguousarray(ego_actions, dtype=np.int32).reshape(B)
-                            if is_discrete
-                            else np.ascontiguousarray(ego_actions, dtype=np.float32).reshape(B, 2)
-                        )
+                        if is_discrete:
+                            arr_e = np.asarray(ego_actions)
+                            if arr_e.ndim == 2 and arr_e.shape == (B, 2):
+                                ego_actions_c = np.ascontiguousarray(
+                                    self.converter.to_index_batch(arr_e.astype(np.float32, copy=False)),
+                                    dtype=np.int32,
+                                ).reshape(B)
+                            elif B == 1 and arr_e.ndim == 1 and arr_e.shape == (2,):
+                                ego_actions_c = np.ascontiguousarray(
+                                    self.converter.to_index_batch(
+                                        arr_e.reshape(1, 2).astype(np.float32, copy=False)
+                                    ),
+                                    dtype=np.int32,
+                                ).reshape(B)
+                            else:
+                                ego_actions_c = np.ascontiguousarray(arr_e, dtype=np.int32).reshape(B)
+                        else:
+                            ego_actions_c = np.ascontiguousarray(ego_actions, dtype=np.float32).reshape(B, 2)
                         handled_ego = True
                         _step_other_traffic(step_idx, active_indices)
                     elif smart_adapter is not None:
