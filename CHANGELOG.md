@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.3.0](https://github.com/OpenDriveX/behavior-benchX/compare/v0.2.0...v0.3.0) (2026-12-29)
+
+
+### Features
+
+* **training,eval:** add Safetensors shared-alias loading, hardened Trackio telemetry, SMART Accelerate, opt-in PEFT/CE Kernels, and custom-model eval acceleration ([248920e](https://github.com/OpenDriveX/behavior-benchX/commit/248920ed036464203b998cf7eb1b3c40f1740879))
+
+
+### Bug Fixes
+
+* **eval,wosac,prediction:** fix PuffeRL no_sync, CUDA pinned-mem races, multi-map WOSAC scenario_id collisions, heading cleaning parity, and 199 verified invariants ([248920e](https://github.com/OpenDriveX/behavior-benchX/commit/248920ed036464203b998cf7eb1b3c40f1740879))
+
+
+### Performance Improvements
+
+* **cuda,drive:** fuse SMART autoregressive rollout, full-GPU WOSAC reduction, and AVX-512 Drive/WOSAC CPU paths ([248920e](https://github.com/OpenDriveX/behavior-benchX/commit/248920ed036464203b998cf7eb1b3c40f1740879))
+
+
+### Documentation
+
+* **benchmarks:** refresh transparent speed card and exclusive-hardware Interactive1k/Random1k community benchmark report ([248920e](https://github.com/OpenDriveX/behavior-benchX/commit/248920ed036464203b998cf7eb1b3c40f1740879))
+
+
+### Build System & Dependencies
+
+* **deps,ci:** harden release workflow and upgrade nuplan-devkitX&gt;=0.3.0 in uv.lock ([248920e](https://github.com/OpenDriveX/behavior-benchX/commit/248920ed036464203b998cf7eb1b3c40f1740879))
+
 ## [0.2.0](https://github.com/OpenDriveX/behavior-benchX/compare/v0.1.0...v0.2.0) (2026-12-20)
 
 
