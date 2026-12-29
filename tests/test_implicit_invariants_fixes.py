@@ -727,6 +727,7 @@ def test_vec_wosac_commit_rollout_nonfinite_valid_parity():
 
 def test_pdm_ppo_uncertainty_none_lstm_normal_and_hybrid_thread_local():
     """PDMPPONuPlanPlanner handles _lstm_h=None and Normal distributions; hybrid_controller is thread-isolated."""
+    pytest.importorskip("nuplan")
     import threading
     from types import SimpleNamespace
     from pufferlib.nuplan_integration import hybrid_controller

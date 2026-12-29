@@ -4127,6 +4127,9 @@ def test_prop_bug40_portable_x86_simd_disabled_compile_and_scalar_parity(tmp_pat
 
     import pufferlib.ocean.drive.drive as drive_mod
 
+    if not ((REPO_ROOT / "raylib-6.2_linux_amd64/include").is_dir() and (REPO_ROOT / "inih-r63").is_dir()):
+        pytest.skip("Local vendored raylib-6.2/inih-r63 source tree not present")
+
     cache_dir = tmp_path / "scalar_build"
     so_path = cache_dir / "binding.so"
     state_marker = cache_dir / ".verified_cpp"
@@ -6998,14 +7001,17 @@ else:
     assert events == ["close", "join"], f"Bad bc normal lifecycle: {{events}}"
 assert "enter" not in events
 """
-    bc_proc = subprocess.run(
-        [sys.executable, "-c", bc_script],
-        env=env_sub,
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    assert bc_proc.returncode == 0, f"batch_convert stderr={bc_proc.stderr}"
+    import importlib.util as _iu
+
+    if _iu.find_spec("nuplan") is not None:
+        bc_proc = subprocess.run(
+            [sys.executable, "-c", bc_script],
+            env=env_sub,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert bc_proc.returncode == 0, f"batch_convert stderr={bc_proc.stderr}"
 
 
 @forall(
