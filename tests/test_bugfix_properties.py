@@ -4111,6 +4111,10 @@ def _py_crc32c_oracle(data: bytes) -> int:
     return crc ^ 0xFFFFFFFF
 
 
+@pytest.mark.skipif(
+    not ((REPO_ROOT / "raylib-6.2_linux_amd64/include").is_dir() and (REPO_ROOT / "inih-r63").is_dir()),
+    reason="Local vendored raylib-6.2/inih-r63 source tree not present",
+)
 @forall(
     payload_len=sampled_from([0, 1, 7, 8, 63, 255, 256, 768, 4096, 24576, 25123]),
     seed_i=integers(0, 100000),
@@ -4126,9 +4130,6 @@ def test_prop_bug40_portable_x86_simd_disabled_compile_and_scalar_parity(tmp_pat
     from torch.utils import cpp_extension
 
     import pufferlib.ocean.drive.drive as drive_mod
-
-    if not ((REPO_ROOT / "raylib-6.2_linux_amd64/include").is_dir() and (REPO_ROOT / "inih-r63").is_dir()):
-        pytest.skip("Local vendored raylib-6.2/inih-r63 source tree not present")
 
     cache_dir = tmp_path / "scalar_build"
     so_path = cache_dir / "binding.so"
