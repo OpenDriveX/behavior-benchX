@@ -3624,7 +3624,7 @@ void clean_agent_trajectories_cpu(
     bbx_clean_trajectories_impl(
         N, T, center_pos.data_ptr<float>()[0], center_pos.data_ptr<float>()[1],
         positions.data_ptr<float>(), headings.data_ptr<float>(),
-        velocities.data_ptr<float>(), valid_masks.data_ptr<bool>(), true);
+        velocities.data_ptr<float>(), valid_masks.data_ptr<bool>(), false);
 }
 
 struct BbxBinObjSpan {
@@ -10508,7 +10508,9 @@ torch::Tensor fourier_embed_eval_cpu(
     const int64_t num_tiles = (N + kTile - 1) / kTile;
 
     const auto scratch_opts = torch::TensorOptions().dtype(c_c.scalar_type()).device(c_c.device());
+    const bool in_inference_mode = c10::InferenceMode::is_enabled();
     at::parallel_for(0, num_tiles, 1, [&](int64_t t0, int64_t t1) {
+        c10::InferenceMode inf_guard(in_inference_mode);
         torch::NoGradGuard no_grad;
         const int64_t tile_rows = std::min(kTile, N);
         auto feat_buf = torch::empty({tile_rows, feat_dim}, scratch_opts);

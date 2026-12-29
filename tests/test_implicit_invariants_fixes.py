@@ -125,12 +125,12 @@ def test_map_and_motion_kdtree_nonfinite_and_norm_mismatch_safe():
 
 
 def test_clean_agent_trajectories_multi_turn_heading_wrap():
-    """clean_agent_trajectories_cpu uses fmod(2*pi) so 2*pi/3*pi jumps are wrapped properly."""
+    """clean_agent_trajectories_cpu matches upstream dataset.py and prepare_scenarios_stage1_cpu exactly."""
     pos = torch.zeros((2, 4, 2), dtype=torch.float32)
     head = torch.tensor(
         [
             [0.0, 2.0 * math.pi, 4.0 * math.pi, 6.0 * math.pi],
-            [0.0, 3.0 * math.pi, 0.0, 0.0],
+            [0.0, 3.0 * math.pi, 0.5, 2.5],
         ],
         dtype=torch.float32,
     )
@@ -138,8 +138,25 @@ def test_clean_agent_trajectories_multi_turn_heading_wrap():
     valid = torch.ones((2, 4), dtype=torch.bool)
     center = torch.zeros((2,), dtype=torch.float32)
     torch.ops.pufferlib.clean_agent_trajectories_cpu(pos, head, vel, valid, center)
+    # Upstream PufferAI/behavior-bench computes hdiff = min(abs(dh), 2*pi - abs(dh)) without fmod,
+    # keeping multi-turn unwrapped headings (>2*pi) identical to prepare_scenarios_stage1_cpu
+    # while still clamping genuine in-range >1.0 rad jumps (e.g. 0.5 -> 2.5).
     assert math.isclose(float(head[0, 1].item()), 2.0 * math.pi, rel_tol=1e-5)
-    assert math.isclose(float(head[1, 1].item()), 0.0, abs_tol=1e-5)
+    assert math.isclose(float(head[1, 1].item()), 3.0 * math.pi, rel_tol=1e-5)
+    assert math.isclose(float(head[1, 3].item()), 0.5, abs_tol=1e-5)
+
+
+def test_fourier_embed_eval_cpu_inference_mode():
+    """fourier_embed_eval_cpu must not crash inside torch.inference_mode() when OpenMP tiles run."""
+    from pufferlib.prediction.smart.fourier_embedding import FourierEmbedding
+
+    emb = FourierEmbedding(input_dim=3, hidden_dim=32, num_freq_bands=8).eval()
+    x = torch.randn(2500, 3, dtype=torch.float32)
+    with torch.no_grad():
+        ref = emb(x)
+    with torch.inference_mode():
+        out = emb(x)
+    assert torch.allclose(out, ref, atol=1e-5, rtol=1e-5)
 
 
 def test_wosac_segbvh_nan_and_subnormal_dot_and_long_segment():
