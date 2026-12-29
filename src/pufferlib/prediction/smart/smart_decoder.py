@@ -73,9 +73,9 @@ class SMARTDecoder(nn.Module):
             num_a2a_layers=num_a2a_layers,
         )
 
-    def forward(self, data: HeteroData) -> Dict[str, torch.Tensor]:
+    def forward(self, data: HeteroData, *, skip_token_head: bool = False) -> Dict[str, torch.Tensor]:
         map_enc = self.map_encoder(data)
-        agent_enc = self.agent_encoder(data, map_enc)
+        agent_enc = self.agent_encoder(data, map_enc, skip_token_head=skip_token_head)
         return {**map_enc, **agent_enc}
 
     def inference(self, data: HeteroData,

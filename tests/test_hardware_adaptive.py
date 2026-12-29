@@ -568,17 +568,17 @@ def test_ten_tier_calibrated_machine_matrix_and_ram_models():
         (
             "Server 36c/256G/24G",
             _make_profile(logical_cpus=72, physical_cores=36, ram_total_gib=256, ram_avail_gib=220, gpu_vram_gibs=((24, 23),)),
-            24, 27, 24, 128, 63488, 16,
+            24, 27, 27, 128, 63488, 16,
         ),
         (
             "Server 72c/512G/80G",
             _make_profile(logical_cpus=144, physical_cores=72, ram_total_gib=512, ram_avail_gib=450, gpu_vram_gibs=((80, 78),)),
-            24, 48, 24, 128, 131072, 16,
+            24, 48, 48, 128, 131072, 16,
         ),
         (
             "Server 128c/1T/80G",
             _make_profile(logical_cpus=256, physical_cores=128, ram_total_gib=1024, ram_avail_gib=900, gpu_vram_gibs=((80, 78),)),
-            24, 48, 24, 128, 131072, 16,
+            24, 48, 48, 128, 131072, 16,
         ),
         (
             "CPU-only 16c/32G",
@@ -602,7 +602,7 @@ def test_ten_tier_calibrated_machine_matrix_and_ram_models():
         (
             "Shared 36c/256G/11.5G free",
             _make_profile(logical_cpus=72, physical_cores=36, ram_total_gib=256, ram_avail_gib=220, gpu_vram_gibs=((24, 11.5),)),
-            24, 27, 24, 48, 30720, 16,
+            24, 27, 27, 48, 30720, 16,
         ),
         (
             "Multi-GPU 8c/64G/2x24G",

@@ -15,9 +15,10 @@ Policy ("CPU vs GPU — pick whichever is faster per workload"):
   in-process C-thread vs multiprocess RAM accounting, and ``OMP_NUM_THREADS``
   control via ``apply_omp_num_threads()``.
 - WOSAC 32-rollout realism metric computation: multi-core CPU via native C++
-  BVH/AVX2/std::thread kernels (faster than GPU, zero VRAM), capped at 24
-  threads to avoid cross-socket NUMA contention, sharded by complete
-  ``unique_map_id`` (``scenario_id``) groups.
+  BVH/AVX2/std::thread kernels (faster than GPU, zero VRAM), capped at 48
+  threads (R15 lazy 3-tier MapAsset + buf_R=1 + skip_metrics=2 eliminated the
+  former cross-socket NUMA cliff), sharded by complete ``unique_map_id``
+  (``scenario_id``) groups.
 - Neural inference (SMART, PPO, WorldModel, Conditioned*, Hybrid) & training:
   prefer GPU (``cuda``) when available with empirically calibrated VRAM-scaled
   multiple-of-8 batch sizes (SMART capped at 128), falling back gracefully to
@@ -66,12 +67,13 @@ RAM_BASE_WOSAC_THREADED = 1536 * _MIB
 RAM_PER_THREAD_WOSAC = 16 * _MIB
 
 # Empirically calibrated CPU worker upper caps (64-idle-core 2,000-map sweeps):
-# - WOSAC 32-rollout peaks at w=24 (1.923s) and hits a 2.9-3.4x NUMA cliff at w=48-64 (5.57-6.54s).
-# - IDM pure-C peaks at w=24 (0.871s) and slows +30-33% at w=56-64 (1.13-1.16s).
-# - PDM pure-C scales strongly through w=48 (3.264s; opt 2.974s @ w=56) and regresses at w=64 (3.105s).
+# - WOSAC 32-rollout scales cleanly through w=48 after R15 eliminated the NUMA cliff
+#   (det_tot ~0.71s, st_tot ~1.41s vs R14 2.34s / 3.40s).
+# - IDM pure-C peaks at w=24 (0.578s cold) and slows at w=32-48 (0.61-0.88s).
+# - PDM pure-C scales strongly through w=48 (1.548s cold; 75% of 64 physical cores).
 MAX_WORKERS_DRIVE_EVAL = 24
 MAX_WORKERS_DRIVE_EVAL_PDM = 48
-MAX_WORKERS_WOSAC = 24
+MAX_WORKERS_WOSAC = 48
 MAX_WORKERS_NEURAL_CPU = 24
 MAX_WORKERS_VECTOR_ENV = 48
 MAX_OMP_THREADS = 16
@@ -116,6 +118,7 @@ _WOSAC_BATCH_CPU_OP_NAMES = (
     "wosac_histogram_ll_timeseries_mt_cpu",
 )
 _C_EXT_OP_PROBE_CACHE: dict[tuple[str, int, int, tuple[str, ...]], bool] = {}
+_PHYSICAL_CORES_CACHE: dict[frozenset[int], int] = {}
 
 _NEURAL_PLANNER_TYPES = frozenset(
     {
@@ -365,21 +368,37 @@ def _count_physical_cores_in_affinity(
     cpuinfo_path: str = "/proc/cpuinfo",
 ) -> int:
     """Return deduplicated physical core count within ``allowed_cpus``."""
+    use_cache = sysfs_cpu_root == "/sys/devices/system/cpu" and cpuinfo_path == "/proc/cpuinfo"
+    if use_cache:
+        cached = _PHYSICAL_CORES_CACHE.get(allowed_cpus)
+        if cached is not None:
+            return cached
     logical = max(1, len(allowed_cpus))
     sysfs_count = _count_physical_cores_sysfs(allowed_cpus, sysfs_cpu_root)
     if sysfs_count is not None:
-        return max(1, min(sysfs_count, logical))
+        res = max(1, min(sysfs_count, logical))
+        if use_cache:
+            _PHYSICAL_CORES_CACHE[allowed_cpus] = res
+        return res
     cpuinfo_count = _count_physical_cores_cpuinfo(allowed_cpus, cpuinfo_path)
     if cpuinfo_count is not None:
-        return max(1, min(cpuinfo_count, logical))
+        res = max(1, min(cpuinfo_count, logical))
+        if use_cache:
+            _PHYSICAL_CORES_CACHE[allowed_cpus] = res
+        return res
     try:
         import psutil
 
         ps_phys = psutil.cpu_count(logical=False)
         if ps_phys is not None and ps_phys > 0:
-            return max(1, min(int(ps_phys), logical))
+            res = max(1, min(int(ps_phys), logical))
+            if use_cache:
+                _PHYSICAL_CORES_CACHE[allowed_cpus] = res
+            return res
     except Exception:
         pass
+    if use_cache:
+        _PHYSICAL_CORES_CACHE[allowed_cpus] = logical
     return logical
 
 
@@ -455,13 +474,29 @@ def _parse_cgroup_int(text: str | None) -> int | None:
         return None
 
 
+def _probe_cgroup_mem_pair(
+    dirs: list[str], limit_name: str, cur_name: str, sentinel: int | None = None
+) -> tuple[int | None, int | None]:
+    mem_limit: int | None = None
+    mem_limit_dir: str | None = None
+    for d in dirs:
+        val = _parse_cgroup_int(_read_text_file(os.path.join(d, limit_name)))
+        if val is not None and val > 0 and (sentinel is None or val < sentinel):
+            if mem_limit is None or val < mem_limit:
+                mem_limit, mem_limit_dir = val, d
+    mem_cur: int | None = None
+    if mem_limit_dir is not None:
+        mem_cur = _parse_cgroup_int(_read_text_file(os.path.join(mem_limit_dir, cur_name)))
+        if mem_cur is None and dirs:
+            mem_cur = _parse_cgroup_int(_read_text_file(os.path.join(dirs[0], cur_name)))
+    return mem_limit, mem_cur
+
+
 def _probe_cgroup_v2_hierarchy(
     cgroup_root: str,
     relpath: str,
 ) -> tuple[float | None, int | None, int | None]:
     cpu_quota: float | None = None
-    mem_limit: int | None = None
-    mem_limit_dir: str | None = None
     dirs = _ancestor_cgroup_dirs(cgroup_root, relpath)
     for d in dirs:
         cpu_txt = _read_text_file(os.path.join(d, "cpu.max"))
@@ -469,16 +504,7 @@ def _probe_cgroup_v2_hierarchy(
             q = _parse_cgroup_v2_cpu_max(cpu_txt)
             if q is not None:
                 cpu_quota = q if cpu_quota is None else min(cpu_quota, q)
-        mem_val = _parse_cgroup_int(_read_text_file(os.path.join(d, "memory.max")))
-        if mem_val is not None and mem_val > 0:
-            if mem_limit is None or mem_val < mem_limit:
-                mem_limit = mem_val
-                mem_limit_dir = d
-    mem_current: int | None = None
-    if mem_limit_dir is not None:
-        mem_current = _parse_cgroup_int(_read_text_file(os.path.join(mem_limit_dir, "memory.current")))
-        if mem_current is None and dirs:
-            mem_current = _parse_cgroup_int(_read_text_file(os.path.join(dirs[0], "memory.current")))
+    mem_limit, mem_current = _probe_cgroup_mem_pair(dirs, "memory.max", "memory.current")
     return cpu_quota, mem_limit, mem_current
 
 
@@ -498,24 +524,15 @@ def _probe_cgroup_v1_memory(
     relpath: str,
     host_ram_total_bytes: int | None,
 ) -> tuple[int | None, int | None]:
-    mem_limit: int | None = None
-    mem_limit_dir: str | None = None
     sentinel = _CGROUP_V1_UNLIMITED_BYTES
     if host_ram_total_bytes is not None and host_ram_total_bytes > 0:
         sentinel = min(sentinel, host_ram_total_bytes * 2)
-    dirs = _ancestor_cgroup_dirs(mount_dir, relpath)
-    for d in dirs:
-        lim = _parse_cgroup_int(_read_text_file(os.path.join(d, "memory.limit_in_bytes")))
-        if lim is not None and 0 < lim < sentinel:
-            if mem_limit is None or lim < mem_limit:
-                mem_limit = lim
-                mem_limit_dir = d
-    mem_usage: int | None = None
-    if mem_limit_dir is not None:
-        mem_usage = _parse_cgroup_int(_read_text_file(os.path.join(mem_limit_dir, "memory.usage_in_bytes")))
-        if mem_usage is None and dirs:
-            mem_usage = _parse_cgroup_int(_read_text_file(os.path.join(dirs[0], "memory.usage_in_bytes")))
-    return mem_limit, mem_usage
+    return _probe_cgroup_mem_pair(
+        _ancestor_cgroup_dirs(mount_dir, relpath),
+        "memory.limit_in_bytes",
+        "memory.usage_in_bytes",
+        sentinel=sentinel,
+    )
 
 
 def _probe_cgroup_limits(
@@ -651,10 +668,13 @@ def _filter_visible_gpus(
         if idx is not None:
             matched = by_index.get(idx)
         else:
-            for g in physical_gpus:
-                if g.uuid and (g.uuid == tok or g.uuid.startswith(tok)):
-                    matched = g
-                    break
+            exact_matches = [g for g in physical_gpus if g.uuid and g.uuid == tok]
+            if exact_matches:
+                matched = exact_matches[0]
+            elif tok.startswith(("GPU-", "MIG-")):
+                prefix_matches = [g for g in physical_gpus if g.uuid and g.uuid.startswith(tok)]
+                if len(prefix_matches) == 1:
+                    matched = prefix_matches[0]
         if matched is None:
             # CUDA runtime stops enumerating at the first invalid entry
             break
@@ -745,9 +765,9 @@ def _probe_gpus_nvidia_smi() -> list[GpuInfo] | None:
         try:
             phys_idx = int(parts[0])
             uuid = parts[1]
-            name = parts[2]
-            total_mib = float(parts[3])
-            free_mib = float(parts[4])
+            total_mib = float(parts[-2])
+            free_mib = float(parts[-1])
+            name = ", ".join(parts[2:-2])
         except ValueError:
             continue
         gpus.append(
@@ -839,6 +859,7 @@ def probe_hardware(
     nvml_probe: Callable[[], list[GpuInfo] | None] | None = None,
     nvidia_smi_probe: Callable[[], list[GpuInfo] | None] | None = None,
     torch_probe: Callable[[], list[GpuInfo] | None] | None = None,
+    probe_gpus: bool = True,
 ) -> HardwareProfile:
     """Probe effective CPU cores, RAM, Linux cgroup limits, and visible GPUs.
 
@@ -870,12 +891,15 @@ def probe_hardware(
         eff_ram_avail = min(eff_ram_avail, cg_avail)
     eff_ram_avail = max(0, eff_ram_avail)
 
-    gpus, gpu_source = _probe_gpus(
-        env=env,
-        nvml_probe=nvml_probe,
-        nvidia_smi_probe=nvidia_smi_probe,
-        torch_probe=torch_probe,
-    )
+    if probe_gpus:
+        gpus, gpu_source = _probe_gpus(
+            env=env,
+            nvml_probe=nvml_probe,
+            nvidia_smi_probe=nvidia_smi_probe,
+            torch_probe=torch_probe,
+        )
+    else:
+        gpus, gpu_source = (), "skipped"
     return HardwareProfile(
         logical_cpus=logical_cpus,
         physical_cores=physical_cores,
@@ -1048,7 +1072,7 @@ def conservative_cpu_workers(
     When ``ram_base_bytes == 0`` (multiprocess ``spawn`` pools), models memory as
     ``workers * ram_per_worker_bytes``.
     """
-    profile = probe_hardware() if hw is None else hw
+    profile = probe_hardware(probe_gpus=False) if hw is None else hw
     core_cap = max(1, int(math.floor(profile.effective_physical_cores * utilization)))
     usable_ram = int(profile.effective_ram_available_bytes * DEFAULT_RAM_UTILIZATION)
     per_worker = max(1, int(ram_per_worker_bytes))
@@ -1103,47 +1127,55 @@ def resolve_device(
     return "cuda" if profile.has_gpu else "cpu"
 
 
-def _ram_budget_for_workload(workload: str, *, in_process: bool | None = None) -> tuple[int, int]:
-    """Return ``(ram_base_bytes, ram_per_worker_bytes)`` for ``workload``.
+_MAX_WORKERS_BY_WORKLOAD = {
+    "wosac_metrics": MAX_WORKERS_WOSAC,
+    "drive_eval_pdm": MAX_WORKERS_DRIVE_EVAL_PDM,
+    "drive_eval": MAX_WORKERS_DRIVE_EVAL,
+    "neural_eval_cpu": MAX_WORKERS_NEURAL_CPU,
+    "smart_inference": MAX_WORKERS_NEURAL_CPU,
+    "ppo_inference": MAX_WORKERS_NEURAL_CPU,
+    "neural_inference": MAX_WORKERS_NEURAL_CPU,
+    "vector_env": MAX_WORKERS_VECTOR_ENV,
+}
 
-    Distinguishes in-process C/C++ threaded fast paths (``children=0``, small
-    per-thread marginal RAM) from multiprocess ``spawn`` pools (full per-process
-    RAM duplication).
-    """
+
+def _ram_budget_for_workload(workload: str, *, in_process: bool | None = None) -> tuple[int, int]:
+    """Return ``(ram_base_bytes, ram_per_worker_bytes)`` for ``workload``."""
     wl = workload.strip().lower()
     if wl == "wosac_metrics":
         use_threaded = _has_wosac_batch_cpu_ops() if in_process is None else bool(in_process)
-        if use_threaded:
-            return RAM_BASE_WOSAC_THREADED, RAM_PER_THREAD_WOSAC
-        return 0, RAM_PER_WORKER_WOSAC
+        return (RAM_BASE_WOSAC_THREADED, RAM_PER_THREAD_WOSAC) if use_threaded else (0, RAM_PER_WORKER_WOSAC)
     if wl in ("neural_eval_cpu", "smart_inference", "ppo_inference", "neural_inference"):
         return 0, RAM_PER_WORKER_NEURAL_CPU
     if wl == "vector_env":
         return 0, RAM_PER_WORKER_VECTOR_ENV
     if wl in ("drive_eval", "drive_eval_pdm"):
         use_threaded = True if in_process is None else bool(in_process)
-        if use_threaded:
-            return RAM_BASE_DRIVE_EVAL_THREADED, RAM_PER_THREAD_DRIVE_EVAL
-        return 0, RAM_PER_WORKER_DRIVE_EVAL
-    if in_process:
-        return RAM_BASE_DRIVE_EVAL_THREADED, RAM_PER_THREAD_DRIVE_EVAL
-    return 0, RAM_PER_WORKER_DRIVE_EVAL
+        return (RAM_BASE_DRIVE_EVAL_THREADED, RAM_PER_THREAD_DRIVE_EVAL) if use_threaded else (0, RAM_PER_WORKER_DRIVE_EVAL)
+    return (RAM_BASE_DRIVE_EVAL_THREADED, RAM_PER_THREAD_DRIVE_EVAL) if in_process else (0, RAM_PER_WORKER_DRIVE_EVAL)
 
 
 def _default_max_workers_for_workload(workload: str) -> int | None:
     """Return empirically calibrated upper worker cap for ``workload``."""
-    wl = workload.strip().lower()
-    if wl == "wosac_metrics":
-        return MAX_WORKERS_WOSAC
-    if wl == "drive_eval_pdm":
-        return MAX_WORKERS_DRIVE_EVAL_PDM
-    if wl == "drive_eval":
-        return MAX_WORKERS_DRIVE_EVAL
-    if wl in ("neural_eval_cpu", "smart_inference", "ppo_inference", "neural_inference"):
-        return MAX_WORKERS_NEURAL_CPU
-    if wl == "vector_env":
-        return MAX_WORKERS_VECTOR_ENV
-    return MAX_WORKERS_DRIVE_EVAL
+    return _MAX_WORKERS_BY_WORKLOAD.get(workload.strip().lower(), MAX_WORKERS_DRIVE_EVAL)
+
+
+def _resolve_explicit_pos_int(value: Any, name: str) -> int | None:
+    if is_auto(value):
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be 'auto' or a positive integer, got {value!r}")
+    try:
+        n = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be 'auto' or a positive integer, got {value!r}") from exc
+    if n < 1:
+        raise ValueError(f"{name} must be >= 1, got {n}")
+    return n
+
+
+def _resolve_explicit_workers(value: int | str | None) -> int | None:
+    return _resolve_explicit_pos_int(value, "num_workers")
 
 
 def resolve_num_workers(
@@ -1157,16 +1189,8 @@ def resolve_num_workers(
     in_process: bool | None = None,
 ) -> int:
     """Resolve worker count for a workload. Explicit positive integers ALWAYS win."""
-    if not is_auto(num_workers):
-        if isinstance(num_workers, bool):
-            raise ValueError(f"num_workers must be 'auto' or a positive integer, got {num_workers!r}")
-        try:
-            n = int(num_workers)  # type: ignore[arg-type]
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"num_workers must be 'auto' or a positive integer, got {num_workers!r}") from exc
-        if n < 1:
-            raise ValueError(f"num_workers must be >= 1, got {n}")
-        return n
+    if (explicit := _resolve_explicit_workers(num_workers)) is not None:
+        return explicit
 
     if device is not None and str(device).strip().lower().startswith("cuda"):
         # Avoid spawning multiple CUDA contexts on a single GPU
@@ -1194,16 +1218,8 @@ def resolve_vector_num_workers(
     Explicit positive integers ALWAYS win. Under ``"auto"``, selects the largest
     divisor of ``num_envs`` within the conservative CPU physical-core and RAM ceiling.
     """
-    if not is_auto(num_workers):
-        if isinstance(num_workers, bool):
-            raise ValueError(f"num_workers must be 'auto' or a positive integer, got {num_workers!r}")
-        try:
-            n = int(num_workers)  # type: ignore[arg-type]
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"num_workers must be 'auto' or a positive integer, got {num_workers!r}") from exc
-        if n < 1:
-            raise ValueError(f"num_workers must be >= 1, got {n}")
-        return n
+    if (explicit := _resolve_explicit_workers(num_workers)) is not None:
+        return explicit
     n_envs = max(1, int(num_envs))
     cap = conservative_cpu_workers(
         hw,
@@ -1233,18 +1249,11 @@ def resolve_batch_size(
     - ``"ppo_inference"``: agents per forward pass (VRAM-scaled with 30% headroom,
       256/1024 aligned).
     """
-    if not is_auto(batch_size):
-        if isinstance(batch_size, bool):
-            raise ValueError(f"batch_size must be 'auto' or a positive integer, got {batch_size!r}")
-        try:
-            n = int(batch_size)  # type: ignore[arg-type]
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"batch_size must be 'auto' or a positive integer, got {batch_size!r}") from exc
-        if n < 1:
-            raise ValueError(f"batch_size must be >= 1, got {n}")
-        return n
+    if (explicit := _resolve_explicit_pos_int(batch_size, "batch_size")) is not None:
+        return explicit
 
-    profile = probe_hardware() if hw is None else hw
+    need_gpu_probe = is_auto(device) or str(device).strip().lower().startswith("cuda")
+    profile = probe_hardware(probe_gpus=need_gpu_probe) if hw is None else hw
     eff_dev = resolve_device(device, workload=workload, hw=profile)
     wl = str(workload).strip().lower()
 
@@ -1286,6 +1295,40 @@ def resolve_batch_size(
     return res
 
 
+def resolve_eval_batch_size(
+    batch_size: int | str | None = "auto",
+    *,
+    num_maps: int | None = None,
+    skip_observations: bool = False,
+    hw: HardwareProfile | None = None,
+) -> int:
+    """Resolve wavefront multi-map batch size for closed-loop custom-model evaluation.
+
+    Explicit positive integer overrides ALWAYS win. Under ``"auto"``, chooses a
+    conservative batch size scaled to available host RAM (respecting the 75% safety
+    margin) and effective physical CPU cores so parallel C simulation threads stay
+    saturated without memory pressure.
+    """
+    if (explicit := _resolve_explicit_pos_int(batch_size, "batch_size")) is not None:
+        return explicit
+
+    profile = probe_hardware(probe_gpus=False) if hw is None else hw
+    avail_mib = max(0.0, profile.effective_ram_available_bytes / _MIB)
+    # Conservative 25% of currently available RAM for simultaneous C Drive envs + obs buffers
+    budget_mib = avail_mib * 0.25
+    per_env_mib = 3.0 if skip_observations else 14.0
+    ram_cap = max(1, int(budget_mib // per_env_mib))
+
+    # Scale with physical cores (2x cores keeps parallel C threads fed even as early-done
+    # maps finish mid-wavefront), rounded up to a clean multiple of 8, capped at 128.
+    eff_cores = max(1, profile.effective_physical_cores)
+    core_target = min(128, max(16, eff_cores * 2))
+    res = max(1, min(core_target, ram_cap, 128))
+    if num_maps is not None and num_maps > 0:
+        res = max(1, min(res, int(num_maps)))
+    return res
+
+
 def recommend_eval_config(
     *,
     planner_type: str = "pdm",
@@ -1300,11 +1343,14 @@ def recommend_eval_config(
     compute_uncertainty: bool = False,
 ) -> WorkloadConfig:
     """Compute hardware-adaptive config for closed-loop ``Evaluator`` runs."""
-    profile = probe_hardware() if hw is None else hw
     pt = str(planner_type).strip().lower()
     tt = str(traffic_type).strip().lower()
     ego_neural = is_neural_planner(pt)
     traffic_neural = is_neural_planner(tt)
+    need_gpu = (ego_neural and (is_auto(planner_device) or str(planner_device).strip().lower().startswith("cuda"))) or (
+        traffic_neural and (is_auto(traffic_device) or str(traffic_device).strip().lower().startswith("cuda"))
+    )
+    profile = probe_hardware(probe_gpus=need_gpu) if hw is None else hw
 
     ego_dev = (
         resolve_device(planner_device, workload="neural_inference", hw=profile)
@@ -1441,15 +1487,28 @@ def recommend_realism_config(
     c_wosac_cpu_available: bool | None = None,
 ) -> RealismHardwarePlan:
     """Compute hardware-adaptive plan for WOSAC realism evaluation (``eval_realism.py``)."""
-    profile = probe_hardware() if hw is None else hw
+    pt = str(planner_type).strip().lower()
+    metrics_needs_gpu = (
+        str(metrics_device).strip().lower().startswith("cuda")
+        or (
+            is_auto(metrics_device)
+            and not (
+                _has_wosac_cpu_ops()
+                if c_wosac_cpu_available is None
+                else bool(c_wosac_cpu_available)
+            )
+        )
+    )
+    planner_needs_gpu = is_neural_planner(pt) and (
+        is_auto(planner_device) or str(planner_device).strip().lower().startswith("cuda")
+    )
+    profile = probe_hardware(probe_gpus=(metrics_needs_gpu or planner_needs_gpu)) if hw is None else hw
     resolved_metrics_dev = resolve_device(
         metrics_device,
         workload="wosac_metrics",
         hw=profile,
         c_wosac_cpu_available=c_wosac_cpu_available,
     )
-
-    pt = str(planner_type).strip().lower()
     if pt == "smart":
         resolved_planner_dev = resolve_device(planner_device, workload="smart_inference", hw=profile)
         resolved_batch_size: int | None = resolve_batch_size(
@@ -1511,6 +1570,7 @@ __all__ = [
     "resolve_vector_num_workers",
     "resolve_wosac_metric_workers",
     "resolve_batch_size",
+    "resolve_eval_batch_size",
     "recommend_eval_config",
     "recommend_realism_config",
 ]

@@ -25,8 +25,6 @@ import torch
 
 from pufferlib.prediction.puffer_prediction import load_config
 from pufferlib.prediction.binary_reader import read_binary_scenario, list_binary_files
-from pufferlib.prediction.trajectory_tokenizer import load_motion_codebook
-from pufferlib.prediction.map_tokenizer import load_map_codebook
 
 
 # Global worker state (initialized once per worker process)

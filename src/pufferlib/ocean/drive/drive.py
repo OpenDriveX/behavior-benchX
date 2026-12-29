@@ -5,6 +5,7 @@
 # (https://github.com/Emerge-Lab/PufferDrive/)
 # Copyright (c) 2026 PufferDrive, licensed under the MIT license.
 
+import atexit
 import numpy as np
 import gymnasium
 import json
@@ -15,6 +16,9 @@ from pathlib import Path
 from pufferlib.ocean.drive import binding
 from multiprocessing import Pool, cpu_count
 from tqdm import tqdm
+
+if hasattr(binding, "clear_get_state_cache"):
+    atexit.register(binding.clear_get_state_cache)
 
 
 _SPLIT_BIN_COUNT_CACHE: dict[str, tuple[int, int, int, int]] = {}
@@ -117,12 +121,18 @@ class Drive(pufferlib.PufferEnv):
                                # a list of dicts/tuples (multiple profiles,
                                # cycled per-agent by entity index).
         num_workers="auto",    # Parallel C threads for multi-map init/reset/rollout ("auto" or positive int)
+        map_ids=None,          # Optional explicit sequence of map IDs (supports duplicates, parallel load)
+        skip_observations=False,  # Skip observation buffer allocation and compute_observations()
+        skip_metrics=0,        # 0=full metrics, 1=skip all, 2=skip metrics but keep GOAL_REMOVE (WOSAC)
+        ego_entity_indices=None,  # Optional per-env ego entity index overrides (parallel to map_ids)
     ):
         # env
         self.dt = dt
         self.map_id = map_id
         self.render_mode = render_mode
         self.num_maps = num_maps
+        self.skip_observations = bool(skip_observations)
+        self.skip_metrics = int(skip_metrics)
         self.report_interval = report_interval
         self.reward_vehicle_collision = reward_vehicle_collision
         self.reward_offroad_collision = reward_offroad_collision
@@ -283,11 +293,23 @@ class Drive(pufferlib.PufferEnv):
                 f"No .bin files found in {split_dir}. Please ensure the Drive maps are downloaded and installed correctly per docs."
             )
 
-        # Check maps availability
-        if num_maps > available_maps:
-            raise ValueError(
-                f"num_maps ({num_maps}) exceeds available maps in directory ({available_maps}). Please reduce num_maps or add more maps to resources/drive/binaries."
-            )
+        explicit_map_ids = None
+        if map_ids is not None:
+            explicit_map_ids = [int(m) for m in map_ids]
+            if len(explicit_map_ids) == 0:
+                raise ValueError("map_ids must be a non-empty sequence of integers")
+            if ego_entity_indices is not None and len(ego_entity_indices) != len(explicit_map_ids):
+                raise ValueError(
+                    f"ego_entity_indices length ({len(ego_entity_indices)}) must match map_ids length ({len(explicit_map_ids)})"
+                )
+            num_maps = len(explicit_map_ids)
+            self.num_maps = num_maps
+        else:
+            # Check maps availability
+            if num_maps > available_maps:
+                raise ValueError(
+                    f"num_maps ({num_maps}) exceeds available maps in directory ({available_maps}). Please reduce num_maps or add more maps to resources/drive/binaries."
+                )
         self.max_controlled_agents = int(max_controlled_agents)
 
         # When traffic mix is active, my_shared needs fewer maps because each map
@@ -297,18 +319,27 @@ class Drive(pufferlib.PufferEnv):
         if self.mix_traffic and self.ppo_fraction < 1.0:
             shared_num_agents = max(1, int(num_agents * self.ppo_fraction))
 
-        # Resolve parallel C worker count for multi-map init/reset/rollout.
-        # Manual positive integer ALWAYS wins. Under "auto", enable multi-threading only
-        # for multi-map batch evaluation (use_all_maps=True, map_id<0, num_maps>=8) in MainProcess
-        # so single-map Evaluator / RL worker processes never oversubscribe or pay probe overhead.
+        # Resolve parallel C worker count for multi-map init/reset/step/rollout.
+        # Manual positive integer ALWAYS wins. Under "auto", enable multi-threading for
+        # explicit multi-map batches (len(map_ids)>=4) or use_all_maps (num_maps>=8) in
+        # MainProcess so single-map worker processes never oversubscribe or pay probe overhead.
         if num_workers is None or (isinstance(num_workers, str) and num_workers.strip().lower() == "auto"):
-            if use_all_maps and self.map_id < 0 and num_maps >= 8:
+            enable_auto_mt = (
+                (explicit_map_ids is not None and len(explicit_map_ids) >= 4)
+                or (use_all_maps and self.map_id < 0 and num_maps >= 8)
+            )
+            if enable_auto_mt:
                 import multiprocessing as _mp
                 if _mp.current_process().name == "MainProcess":
                     from pufferlib.hardware import resolve_num_workers
-                    self.num_workers = resolve_num_workers(
-                        "auto", workload="drive_eval", num_items=num_maps
-                    )
+                    if self.control_mode_str == "control_wosac" and num_maps >= 64:
+                        self.num_workers = resolve_num_workers(
+                            "auto", workload="wosac_metrics", num_items=num_maps, in_process=True
+                        )
+                    else:
+                        self.num_workers = resolve_num_workers(
+                            "auto", workload="drive_eval", num_items=num_maps
+                        )
                 else:
                     self.num_workers = 1
             else:
@@ -321,8 +352,7 @@ class Drive(pufferlib.PufferEnv):
 
         # Iterate through all maps to count total agents that can be initialized for each map
         # Retain MapAsset handles in a capsule so env_init reuses them even when num_envs > 128.
-        agent_offsets, map_ids, num_envs, preloaded_assets = binding.shared_with_assets(
-            #map_dir=map_dir,
+        shared_kwargs = dict(
             num_agents=shared_num_agents,
             num_maps=num_maps,
             split=split,
@@ -339,13 +369,51 @@ class Drive(pufferlib.PufferEnv):
             num_workers=self.num_workers,
             **self._extra_c_kwargs(),
         )
+        if explicit_map_ids is not None:
+            shared_kwargs["map_ids"] = explicit_map_ids
+            shared_kwargs["return_slot_map"] = 1
+            agent_offsets, loaded_map_ids, num_envs, preloaded_assets, loaded_slots = (
+                binding.shared_with_assets(**shared_kwargs)
+            )
+            self.loaded_map_slots = loaded_slots
+            if num_envs == 0 or agent_offsets[-1] == 0:
+                del preloaded_assets
+                raise ValueError("No active agents found in any of the requested map_ids")
+        else:
+            agent_offsets, loaded_map_ids, num_envs, preloaded_assets = (
+                binding.shared_with_assets(**shared_kwargs)
+            )
+            self.loaded_map_slots = list(range(num_envs))
 
         # agent_offsets[-1] = actual PPO agent count from my_shared.
         # With traffic mix, this is less than num_agents (scaled by ppo_fraction).
-        self.num_agents = agent_offsets[-1] if (use_all_maps or self.map_id >= 0 or self.mix_traffic) else num_agents
+        self.num_agents = (
+            agent_offsets[-1]
+            if (explicit_map_ids is not None or use_all_maps or self.map_id >= 0 or self.mix_traffic)
+            else num_agents
+        )
         self.agent_offsets = agent_offsets
-        self.map_ids = map_ids
+        self.map_ids = loaded_map_ids
         self.num_envs = num_envs
+
+        if self.skip_observations and buf is None:
+            act_space = self.single_action_space
+            if isinstance(act_space, pufferlib.spaces.Box):
+                act_buf = np.zeros((self.num_agents, *act_space.shape), dtype=act_space.dtype)
+            elif isinstance(act_space, pufferlib.spaces.MultiDiscrete):
+                n_act = 1 if len(act_space.nvec) == 1 else len(act_space)
+                act_buf = np.zeros((self.num_agents, n_act), dtype=np.int32)
+            else:
+                act_buf = np.zeros((self.num_agents,), dtype=np.int32)
+            buf = {
+                "observations": np.empty((self.num_agents, 0), dtype=np.float32),
+                "rewards": np.zeros(self.num_agents, dtype=np.float32),
+                "terminals": np.zeros(self.num_agents, dtype=bool),
+                "truncations": np.zeros(self.num_agents, dtype=bool),
+                "masks": np.ones(self.num_agents, dtype=bool),
+                "actions": act_buf,
+            }
+
         super().__init__(buf=buf)
         # Per-step reward breakdown buffer (one row per agent). C env writes
         # each component's contribution to the slot RC_* (see drive.h);
@@ -359,8 +427,27 @@ class Drive(pufferlib.PufferEnv):
         self.reward_components_raw = np.zeros(
             (self.num_agents, len(self.REWARD_COMPONENT_NAMES)), dtype=np.float32
         )
+
+        init_extra_kwargs = self._extra_c_kwargs()
+        if self.skip_observations:
+            init_extra_kwargs["skip_observations"] = 1
+        if self.skip_metrics:
+            init_extra_kwargs["skip_metrics"] = self.skip_metrics
+        if ego_entity_indices is not None:
+            if explicit_map_ids is not None:
+                init_extra_kwargs["ego_entity_indices"] = [
+                    int(ego_entity_indices[s]) for s in self.loaded_map_slots
+                ]
+            else:
+                if len(ego_entity_indices) != num_envs:
+                    raise ValueError(
+                        f"ego_entity_indices length ({len(ego_entity_indices)}) must match num_envs ({num_envs})"
+                    )
+                init_extra_kwargs["ego_entity_indices"] = [int(e) for e in ego_entity_indices]
+
+        obs_for_c = None if (self.skip_observations and self.observations.size == 0) else self.observations
         self.c_envs = binding.vec_init_from_assets(
-            self.observations,
+            obs_for_c,
             self.actions,
             self.rewards,
             self.terminals,
@@ -368,7 +455,7 @@ class Drive(pufferlib.PufferEnv):
             self.reward_components,
             self.reward_components_raw,
             agent_offsets,
-            map_ids,
+            loaded_map_ids,
             preloaded_assets,
             seed,
             self.num_workers,
@@ -412,7 +499,7 @@ class Drive(pufferlib.PufferEnv):
             include_global_state=int(self.include_global_state),
             placeholder_agents=self.placeholder_agents,
             max_obs_partners=self.max_obs_partners,
-            **self._extra_c_kwargs(),
+            **init_extra_kwargs,
         )
         del preloaded_assets
 
@@ -524,7 +611,7 @@ class Drive(pufferlib.PufferEnv):
             binding.vec_step(self.c_envs) # truncations and terminals get set in here as well.
             self.tick += 1
             info = []
-            if self.tick % self.report_interval == 0:
+            if self.report_interval > 0 and self.tick % self.report_interval == 0:
                 log = binding.vec_log(self.c_envs, self.num_agents)
                 if log:
                     info.append(log)
@@ -747,6 +834,10 @@ class Drive(pufferlib.PufferEnv):
 
         return trajectories
 
+    def get_road_edge_counts_per_env(self):
+        """Return 1D int32 array of ROAD_EDGE polyline counts per loaded sub-environment."""
+        return binding.vec_get_road_edge_counts_per_env(self.c_envs)
+
     def get_road_edge_polylines(self):
         """Get road edge polylines for all scenarios.
 
@@ -802,11 +893,84 @@ class Drive(pufferlib.PufferEnv):
 
         return polylines
 
+    def get_batch_agent_snapshots(
+        self,
+        ego_action_indices=None,
+        max_agents=None,
+        out_agents=None,
+        out_counts=None,
+        out_ego_goals=None,
+        out_world_means=None,
+        include_world_means=False,
+    ):
+        """Extract active agent kinematics for all sub-envs in parallel C threads.
+
+        Returns a dict with keys:
+          - ``agents``: float32[B, max_agents, 8] ([x, y, vx, vy, heading, length, width, type])
+          - ``counts``: int32[B] active agent counts per sub-env
+          - ``ego_goals``: float64[B, 2] ego goal coordinates in Drive's mean-centered frame
+          - ``world_means``: float64[B, 2] (only when ``include_world_means=True`` or ``out_world_means`` is provided)
+        """
+        B = self.num_envs
+        if ego_action_indices is not None:
+            ego_idx_arr = np.ascontiguousarray(ego_action_indices, dtype=np.int32)
+        else:
+            ego_idx_arr = None
+        if out_agents is None:
+            if max_agents is None:
+                max_agents = max(
+                    1,
+                    max(
+                        int(self.agent_offsets[i + 1] - self.agent_offsets[i])
+                        for i in range(B)
+                    ),
+                )
+            out_agents = np.empty((B, int(max_agents), 8), dtype=np.float32)
+        if out_counts is None:
+            out_counts = np.empty((B,), dtype=np.int32)
+        if out_ego_goals is None:
+            out_ego_goals = np.empty((B, 2), dtype=np.float64)
+        if out_world_means is None and include_world_means:
+            out_world_means = np.empty((B, 2), dtype=np.float64)
+        binding.vec_get_batch_agent_snapshots(
+            self.c_envs,
+            ego_idx_arr,
+            out_agents,
+            out_counts,
+            out_ego_goals,
+            out_world_means,
+        )
+        res = {
+            "agents": out_agents,
+            "counts": out_counts,
+            "ego_goals": out_ego_goals,
+        }
+        if out_world_means is not None:
+            res["world_means"] = out_world_means
+        return res
+
+    def get_batch_roadgraphs(self):
+        """Extract compact mean-centered road polylines (lanes, lines, edges, crosswalks) for all sub-envs."""
+        return binding.vec_get_batch_roadgraphs(self.c_envs)
+
+    def set_skip_observations(self, skip: bool):
+        """Enable or disable C observation computation on all sub-envs."""
+        flag = 1 if skip else 0
+        binding.vec_set_skip_observations(self.c_envs, flag)
+        self.skip_observations = bool(flag)
+
+    def set_skip_metrics(self, mode: int):
+        """Set C metrics skip mode (0=full, 1=skip all, 2=skip metrics while keeping GOAL_REMOVE)."""
+        binding.vec_set_skip_metrics(self.c_envs, int(mode))
+        self.skip_metrics = int(mode)
+
     def render(self):
         binding.vec_render(self.c_envs, 0)
 
     def close(self):
-        binding.vec_close(self.c_envs)
+        if self.c_envs is not None:
+            binding.vec_close(self.c_envs)
+            self.c_envs = None
 
 
 def calculate_area(p1, p2, p3):
@@ -1042,8 +1206,6 @@ def process_all_maps(
         max_maps: Maximum number of maps to process
         num_workers: Number of parallel workers (defaults to cpu_count())
     """
-    from pathlib import Path
-
     # Create the binaries directory if it doesn't exist
     # binary_dir = Path("resources/drive/binaries")
     binary_dir.mkdir(parents=True, exist_ok=True)
@@ -1096,7 +1258,6 @@ def process_all_maps(
                 print(f"  {name}: {error}")
 
         # Renumber remaining files to be sequential (no gaps)
-        import os as _os
         existing = sorted(binary_dir.glob("map_*.bin"))
         # Move to temp names first to avoid collisions
         for idx, path in enumerate(existing):

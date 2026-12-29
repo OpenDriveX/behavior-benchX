@@ -157,7 +157,9 @@ class DriveBatch:
 
     def close(self):
         """Clean up resources."""
-        binding.vec_close(self.c_envs)
+        if self.c_envs is not None:
+            binding.vec_close(self.c_envs)
+            self.c_envs = None
 
     @classmethod
     def from_env(cls, env: Drive, num_envs: int, ego_agent_idx: int = 0) -> "DriveBatch":
@@ -191,7 +193,8 @@ class DriveBatch:
 
         # Action shape depends on action type
         if env._action_type_flag == 0:  # Discrete
-            actions = np.zeros((total_agents, 1), dtype=np.int32)
+            neutral = 7 if getattr(env, "dynamics_model", "classic") == "jerk" else 45
+            actions = np.full((total_agents, 1), neutral, dtype=np.int32)
         else:  # Continuous
             actions = np.zeros((total_agents, 2), dtype=np.float32)
 

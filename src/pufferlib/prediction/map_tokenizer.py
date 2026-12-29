@@ -145,7 +145,11 @@ def _interpolate_polyline_np(px: np.ndarray, py: np.ndarray, distance: float = 0
             continue
 
         new_dist = np.arange(0.0, total_d, distance)
-        new_dist = np.append(new_dist, total_d)
+        if new_dist.size >= 2 and (total_d - float(new_dist[-1])) < 1e-6 * distance:
+            new_dist = new_dist.copy()
+            new_dist[-1] = total_d
+        else:
+            new_dist = np.append(new_dist, total_d)
 
         new_x = np.interp(new_dist, dist_along, px[s0:s1]).astype(np.float32)
         new_y = np.interp(new_dist, dist_along, py[s0:s1]).astype(np.float32)
@@ -157,6 +161,8 @@ def _interpolate_polyline_np(px: np.ndarray, py: np.ndarray, distance: float = 0
         dy_t = torch.from_numpy(new_y[1:] - new_y[:-1])
         dx_t = torch.from_numpy(new_x[1:] - new_x[:-1])
         heading[:-1] = torch.atan2(dy_t, dx_t).numpy()
+        if m >= 3 and dx_t[-1].item() == 0.0 and dy_t[-1].item() == 0.0:
+            heading[-2] = heading[-3]
         heading[-1] = heading[-2]
 
         poly = np.empty((m, 3), dtype=np.float32)

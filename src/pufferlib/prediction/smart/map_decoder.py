@@ -77,10 +77,14 @@ class SMARTMapDecoder(nn.Module):
         """
         polygon_idx = data['pt_token']['polygon_idx']
         M = polygon_idx.shape[0]
+        if M == 0:
+            empty_bool = torch.zeros(0, dtype=torch.bool, device=polygon_idx.device)
+            return empty_bool, empty_bool, empty_bool
         batch_idx = data['pt_token']['batch'] if isinstance(data, Batch) else torch.zeros(M, dtype=torch.long, device=polygon_idx.device)
 
-        # Create unique polyline IDs across batch
-        unique_poly_id = batch_idx * 100000 + polygon_idx
+        # Create unique polyline IDs across batch (collision-free even for >100k polygons per scene)
+        poly_stride = max(100000, int(polygon_idx.max().item()) + 1)
+        unique_poly_id = batch_idx * poly_stride + polygon_idx
 
         # Identify non-first tokens within polylines (candidates for masking)
         same_polyline = unique_poly_id[:-1] == unique_poly_id[1:]
@@ -169,7 +173,7 @@ class SMARTMapDecoder(nn.Module):
             elif 'ptr' in data['pt_token']:
                 ptr_pt = data['pt_token']['ptr']
 
-            if ptr_pt is not None and pos_pt.size(0) > 0:
+            if ptr_pt is not None and pos_pt.size(0) > 0 and self.input_dim == 2:
                 dst_ptr, src_sorted, rel_pt2pt = radius_csr_feat(
                     pos_pt, orient_pt, pos_pt, orient_pt, orient_vector_pt,
                     ptr_pt, ptr_pt, self.pl2pl_radius, 100, True,
@@ -179,6 +183,7 @@ class SMARTMapDecoder(nn.Module):
                     if rel_pt2pt.size(0) > 0
                     else pos_pt.new_empty((0, self.hidden_dim))
                 )
+                del rel_pt2pt
             else:
                 edge_index_pt2pt = radius_graph(
                     x=pos_pt[:, :2], r=self.pl2pl_radius,
@@ -188,12 +193,16 @@ class SMARTMapDecoder(nn.Module):
                     rel_pos_pt2pt = pos_pt[edge_index_pt2pt[0]] - pos_pt[edge_index_pt2pt[1]]
                     rel_orient_pt2pt = wrap_angle(
                         orient_pt[edge_index_pt2pt[0]] - orient_pt[edge_index_pt2pt[1]])
-                    r_pt2pt = torch.stack([
+                    r_feats = [
                         torch.linalg.vector_norm(rel_pos_pt2pt[:, :2], ord=2, dim=-1),
                         angle_between_2d_vectors(
                             ctr_vector=orient_vector_pt[edge_index_pt2pt[1]],
                             nbr_vector=rel_pos_pt2pt[:, :2]),
-                        rel_orient_pt2pt], dim=-1)
+                        rel_orient_pt2pt,
+                    ]
+                    if self.input_dim == 3:
+                        r_feats.append(rel_pos_pt2pt[:, 2])
+                    r_pt2pt = torch.stack(r_feats, dim=-1)
                     r_pt2pt = self.r_pt2pt_emb(continuous_inputs=r_pt2pt, categorical_embs=None)
                 else:
                     r_pt2pt = pos_pt.new_empty((0, self.hidden_dim))
@@ -219,12 +228,16 @@ class SMARTMapDecoder(nn.Module):
             rel_pos_pt2pt = pos_pt[edge_index_pt2pt[0]] - pos_pt[edge_index_pt2pt[1]]
             rel_orient_pt2pt = wrap_angle(
                 orient_pt[edge_index_pt2pt[0]] - orient_pt[edge_index_pt2pt[1]])
-            r_pt2pt = torch.stack([
+            r_feats = [
                 torch.linalg.vector_norm(rel_pos_pt2pt[:, :2], ord=2, dim=-1),
                 angle_between_2d_vectors(
                     ctr_vector=orient_vector_pt[edge_index_pt2pt[1]],
                     nbr_vector=rel_pos_pt2pt[:, :2]),
-                rel_orient_pt2pt], dim=-1)
+                rel_orient_pt2pt,
+            ]
+            if self.input_dim == 3:
+                r_feats.append(rel_pos_pt2pt[:, 2])
+            r_pt2pt = torch.stack(r_feats, dim=-1)
             r_pt2pt = self.r_pt2pt_emb(continuous_inputs=r_pt2pt, categorical_embs=None)
             for i in range(self.num_layers):
                 x_pt = self.pt2pt_layers[i](x_pt, r_pt2pt, edge_index_pt2pt)

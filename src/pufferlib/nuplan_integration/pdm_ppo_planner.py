@@ -12,14 +12,12 @@ temporal coherence for when PPO resumes control.
 """
 
 import logging
-import math
 from dataclasses import dataclass, field
 from typing import List, Type
 
 import numpy as np
 import torch
 
-from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.simulation.observation.observation_type import (
     DetectionsTracks,
@@ -34,7 +32,7 @@ from nuplan.planning.simulation.trajectory.abstract_trajectory import (
     AbstractTrajectory,
 )
 
-from .planner import PufferDrivePlanner, _MockDriveEnv, ACCEL_VALUES, STEER_VALUES, NUM_STEER
+from .planner import PufferDrivePlanner, _MockDriveEnv
 from .pdm_planner import PDMNuPlanPlanner  # wraps tuplan_garage PDMClosedPlanner
 from .trajectory_filler import build_trajectory
 
@@ -207,14 +205,9 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
             policy = LSTMWrapper(mock_env, base, input_size=hidden_size, hidden_size=hidden_size)
             policy = policy.to(self._device)
 
-            checkpoint = torch.load(weight_path, map_location=self._device, weights_only=False)
-            if "model_state_dict" in checkpoint:
-                sd = checkpoint["model_state_dict"]
-            elif "state_dict" in checkpoint:
-                sd = checkpoint["state_dict"]
-            else:
-                sd = checkpoint
-            cleaned = {k.removeprefix("module."): v for k, v in sd.items()}
+            from pufferlib.checkpoints import load_weights_state_dict
+
+            cleaned = load_weights_state_dict(weight_path, device=self._device)
             policy.load_state_dict(cleaned, strict=False)
             policy.eval()
 
@@ -251,7 +244,7 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
 
         # Signal to HybridEgoController which tracking mode to use
         from pufferlib.nuplan_integration import hybrid_controller
-        hybrid_controller.USE_PDM = use_pdm
+        hybrid_controller.set_use_pdm(use_pdm)
 
         if use_pdm:
             self._using_pdm = True
@@ -328,24 +321,12 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
         """
         if not self._ensemble_policies:
             return 0.0, 0.0
-
-        from pufferlib.ocean.drive import binding
+        if getattr(self._ppo_planner, "_obs_buf", None) is None:
+            return 0.0, 0.0
 
         # Get the observation that was computed during PPO forward pass
         obs_tensor = torch.from_numpy(self._ppo_planner._obs_buf).float().unsqueeze(0).to(self._device)
 
-        # Get PPO's logits and value
-        ppo_logits = self._ppo_planner._policy  # need last logits
-        # Re-forward PPO to get logits (LSTM state already updated, but we need logits)
-        # Actually, PPO already ran — we need to extract its last logits
-        # The PPO planner doesn't expose logits directly, so we re-forward with current LSTM
-        # This is a no-op for LSTM state since we save/restore
-
-        saved_h = self._ppo_planner._lstm_h.clone()
-        saved_c = self._ppo_planner._lstm_c.clone()
-
-        # Rewind LSTM to before PPO ran (we can't, it already advanced)
-        # Instead, just forward ensemble members with current obs
         all_logits = []
         all_values = []
 
@@ -373,42 +354,9 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
 
     def _compute_epistemic_mi(self, all_logits) -> float:
         """Compute epistemic uncertainty as mutual information across ensemble members."""
-        # Collect softmax probabilities from each member
-        all_probs = []
-        for logits in all_logits:
-            if isinstance(logits, (list, tuple)):
-                # Multi-head: concatenate
-                probs = [torch.softmax(l, dim=-1) for l in logits]
-            else:
-                probs = [torch.softmax(logits, dim=-1)]
-            all_probs.append(probs)
+        from pufferlib.evaluation.uncertainty import compute_epistemic
 
-        # Compute MI per head
-        total_mi = 0.0
-        num_heads = len(all_probs[0])
-
-        for head_idx in range(num_heads):
-            head_probs = [member[head_idx] for member in all_probs]
-            stacked = torch.stack(head_probs, dim=0)  # (K, batch, num_actions)
-
-            # Mean probability across ensemble
-            mean_probs = stacked.mean(dim=0)  # (batch, num_actions)
-
-            # Entropy of mean: H(p_bar)
-            entropy_mean = -torch.sum(
-                mean_probs * torch.log(mean_probs + 1e-10), dim=-1
-            ).mean().item()
-
-            # Mean entropy: mean(H(p_k))
-            member_entropies = -torch.sum(
-                stacked * torch.log(stacked + 1e-10), dim=-1
-            )  # (K, batch)
-            mean_entropy = member_entropies.mean().item()
-
-            # MI = H(p_bar) - mean(H(p_k))
-            total_mi += max(0.0, entropy_mean - mean_entropy)
-
-        return total_mi
+        return compute_epistemic(all_logits)
 
     def _should_use_pdm(self, epistemic: float, value_var: float) -> bool:
         """Decide whether to use PDM based on PDM's own confidence.
@@ -460,6 +408,10 @@ class PDMPPONuPlanPlanner(AbstractPlanner):
                 return False
         elif cfg.switch_mode == "epistemic":
             if epistemic < cfg.epistemic_threshold:
+                self._ppo_remaining = cfg.pdm_min_steps - 1
+                return False
+        elif cfg.switch_mode == "value_variance":
+            if value_var < cfg.value_variance_threshold:
                 self._ppo_remaining = cfg.pdm_min_steps - 1
                 return False
 

@@ -10,10 +10,9 @@ Reference: Dauner et al., "Parting with Misconceptions about Learning-based Vehi
            https://github.com/autonomousvision/tuplan_garage
 """
 
-import json
 import logging
 import os
-from typing import List, Optional, Type
+from typing import Type
 
 import numpy as np
 
@@ -21,11 +20,6 @@ from nuplan.planning.simulation.observation.observation_type import (
     DetectionsTracks,
     Observation,
 )
-from nuplan.planning.simulation.planner.abstract_planner import (
-    PlannerInitialization,
-    PlannerInput,
-)
-from nuplan.planning.simulation.trajectory.abstract_trajectory import AbstractTrajectory
 from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
 
 from pufferlib.nuplan_integration.pdm.pdm_closed_planner import PDMClosedPlanner
@@ -123,8 +117,6 @@ class PDMNuPlanPlanner(PDMClosedPlanner):
 
     def _get_closed_loop_trajectory(self, current_input):
         """Override to capture the best proposal score before returning trajectory."""
-        from nuplan.planning.simulation.trajectory.interpolated_trajectory import InterpolatedTrajectory
-
         ego_state, observation = current_input.history.current_state
 
         self._observation.update(

@@ -8,13 +8,15 @@ import json
 
 def run_human_replay_eval_in_subprocess(config, logger, global_step):
     """
-    Run human replay evaluation in a subprocess and log metrics to wandb.
+    Run human replay evaluation in a subprocess and log metrics to Trackio.
 
     """
     try:
         run_id = logger.run_id
         model_dir = os.path.join(config["data_dir"], f"{config['env']}_{run_id}")
-        model_files = glob.glob(os.path.join(model_dir, "model_*.pt"))
+        model_files = glob.glob(os.path.join(model_dir, "model_*.safetensors")) + glob.glob(
+            os.path.join(model_dir, "model_*.pt")
+        )
 
         if not model_files:
             print("No model files found for human replay evaluation")
@@ -75,11 +77,11 @@ def run_human_replay_eval_in_subprocess(config, logger, global_step):
 
 def run_wosac_eval_in_subprocess(config, logger, global_step):
     """
-    Run WOSAC evaluation in a subprocess and log metrics to wandb.
+    Run WOSAC evaluation in a subprocess and log metrics to Trackio.
 
     Args:
         config: Configuration dictionary containing data_dir, env, and wosac settings
-        logger: Logger object with run_id and optional wandb attribute
+        logger: Logger object with run_id and optional trackio attribute
         epoch: Current training epoch
         global_step: Current global training step
 
@@ -89,7 +91,9 @@ def run_wosac_eval_in_subprocess(config, logger, global_step):
     try:
         run_id = logger.run_id
         model_dir = os.path.join(config["data_dir"], f"{config['env']}_{run_id}")
-        model_files = glob.glob(os.path.join(model_dir, "model_*.pt"))
+        model_files = glob.glob(os.path.join(model_dir, "model_*.safetensors")) + glob.glob(
+            os.path.join(model_dir, "model_*.pt")
+        )
 
         if not model_files:
             print("No model files found for WOSAC evaluation")
@@ -174,7 +178,7 @@ def render_videos(config, vecenv, logger, epoch, global_step, bin_path):
     Args:
         config: Configuration dictionary containing data_dir, env, and render settings
         vecenv: Vectorized environment with driver_env attribute
-        logger: Logger object with run_id and optional wandb attribute
+        logger: Logger object with run_id and optional trackio attribute
         epoch: Current training epoch
         global_step: Current global training step
         bin_path: Path to the exported .bin model weights file

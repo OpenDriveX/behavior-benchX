@@ -69,15 +69,16 @@ def histogram_estimate(
 
     # Apply smoothing and normalize to probabilities
     sim_counts = sim_counts.astype(float) + additive_smoothing
-    sim_probs = sim_counts / sim_counts.sum(axis=1, keepdims=True)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sim_probs = sim_counts / sim_counts.sum(axis=1, keepdims=True)
 
-    # Find which bin each log sample belongs to (identical to np.digitize(..., right=False) - 1)
-    log_bins = np.searchsorted(edges, log_samples_clipped, side="right") - 1
-    np.clip(log_bins, 0, num_bins - 1, out=log_bins)
+        # Find which bin each log sample belongs to (identical to np.digitize(..., right=False) - 1)
+        log_bins = np.searchsorted(edges, log_samples_clipped, side="right") - 1
+        np.clip(log_bins, 0, num_bins - 1, out=log_bins)
 
-    # Get log probabilities for each sample
-    agent_indices = np.arange(n_agents)[:, None]
-    log_probs = np.log(sim_probs[agent_indices, log_bins])
+        # Get log probabilities for each sample
+        agent_indices = np.arange(n_agents)[:, None]
+        log_probs = np.log(sim_probs[agent_indices, log_bins])
 
     return log_probs
 
@@ -129,16 +130,19 @@ def log_likelihood_estimate_timeseries(
             flat_idx = (row_offsets + sim_bins)[sim_valid]
             sim_counts = np.bincount(flat_idx, minlength=n_agents * num_bins).reshape(n_agents, num_bins)
             sim_counts = (sim_counts * n_rollouts).astype(float) + additive_smoothing
-            sim_probs = sim_counts / sim_counts.sum(axis=1, keepdims=True)
-            agent_indices = np.arange(n_agents)[:, None]
-            return np.log(sim_probs[agent_indices, log_bins])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                sim_probs = sim_counts / sim_counts.sum(axis=1, keepdims=True)
+                agent_indices = np.arange(n_agents)[:, None]
+                return np.log(sim_probs[agent_indices, log_bins])
         # Per-timestep independent histograms where each (agent, t) has n_rollouts identical samples
-        denom_valid = float(n_rollouts) + float(num_bins) * float(additive_smoothing)
-        p_match = (float(n_rollouts) + float(additive_smoothing)) / denom_valid
-        p_miss = float(additive_smoothing) / denom_valid
-        p_nan = 1.0 / float(num_bins)
-        probs = np.where(sim_valid, np.where(log_bins == sim_bins, p_match, p_miss), p_nan)
-        return np.log(probs)
+        smooth_total = float(num_bins) * float(additive_smoothing)
+        denom_valid = float(n_rollouts) + smooth_total
+        with np.errstate(divide="ignore", invalid="ignore"):
+            p_match = np.divide(float(n_rollouts) + float(additive_smoothing), denom_valid)
+            p_miss = np.divide(float(additive_smoothing), denom_valid)
+            p_nan = np.divide(float(additive_smoothing), smooth_total)
+            probs = np.where(sim_valid, np.where(log_bins == sim_bins, p_match, p_miss), p_nan)
+            return np.log(probs)
 
     if (
         not sanity_check
@@ -251,12 +255,15 @@ def log_likelihood_estimate_scenario_level(
     sim_values_2d = sim_values
 
     if use_bernoulli:
+        smooth = 0.001 if additive_smoothing is None else float(additive_smoothing)
         log_likelihood_2d = bernoulli_estimate(
             log_values_2d.astype(bool),
             sim_values_2d.astype(bool),
-            additive_smoothing=0.001,
+            additive_smoothing=smooth,
         )
     else:
+        if additive_smoothing is None:
+            raise ValueError("additive_smoothing must be provided when use_bernoulli=False")
         log_likelihood_2d = histogram_estimate(
             log_values_2d,
             sim_values_2d,

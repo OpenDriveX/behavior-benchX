@@ -18,8 +18,6 @@ Usage:
 import argparse
 import json
 import os
-import sys
-import traceback
 from pathlib import Path
 from multiprocessing import Pool, cpu_count
 

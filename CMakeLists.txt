@@ -241,6 +241,7 @@ if(BBX_BUILD_TORCH)
     list(APPEND BBX_TORCH_SOURCES
       csrc/extensions/cuda/pufferlib.cu
       csrc/extensions/cuda/smart_ops.cu
+      csrc/extensions/cuda/wosac_ops.cu
     )
   endif()
 

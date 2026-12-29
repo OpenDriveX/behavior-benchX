@@ -42,7 +42,7 @@ def cross_product_2d(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def _get_downmost_edge_in_box(box: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Finds the downmost (lowest y-coordinate) edge in the box.
+    """Finds the downmost (lowest y-coordinate, tie-broken by lowest x) edge in the box.
 
     Assumes box edges are given in counter-clockwise order.
 
@@ -54,7 +54,12 @@ def _get_downmost_edge_in_box(box: torch.Tensor) -> Tuple[torch.Tensor, torch.Te
             - downmost_vertex_idx: Index of downmost vertex, shape (num_boxes, 1)
             - downmost_edge_direction: Tangent unit vector of downmost edge, shape (num_boxes, 1, 2)
     """
-    downmost_vertex_idx = torch.argmin(box[..., 1], dim=-1).unsqueeze(-1)
+    y = box[..., 1]
+    x = box[..., 0]
+    min_y = y.amin(dim=-1, keepdim=True)
+    is_min_y = y == min_y
+    x_masked = torch.where(is_min_y, x, torch.tensor(float("inf"), dtype=x.dtype, device=x.device))
+    downmost_vertex_idx = torch.argmin(x_masked, dim=-1, keepdim=True)
 
     edge_start_vertex = torch.gather(box, 1, downmost_vertex_idx.unsqueeze(-1).expand(-1, -1, 2))
     edge_end_idx = torch.remainder(downmost_vertex_idx + 1, NUM_VERTICES_IN_BOX)
@@ -62,7 +67,13 @@ def _get_downmost_edge_in_box(box: torch.Tensor) -> Tuple[torch.Tensor, torch.Te
 
     downmost_edge = edge_end_vertex - edge_start_vertex
     downmost_edge_length = torch.linalg.norm(downmost_edge, dim=-1)
-    downmost_edge_direction = downmost_edge / downmost_edge_length.unsqueeze(-1)
+    zero_len = downmost_edge_length == 0.0
+    safe_len = torch.where(zero_len, torch.ones_like(downmost_edge_length), downmost_edge_length)
+    fallback_dir = torch.zeros_like(downmost_edge)
+    fallback_dir[..., 0] = 1.0
+    downmost_edge_direction = torch.where(
+        zero_len.unsqueeze(-1), fallback_dir, downmost_edge / safe_len.unsqueeze(-1)
+    )
 
     return downmost_vertex_idx, downmost_edge_direction
 
@@ -84,7 +95,11 @@ def _get_edge_info(polygon_points: torch.Tensor) -> Tuple[torch.Tensor, torch.Te
     edge_vectors = shifted_polygon_points - polygon_points
 
     edge_lengths = torch.linalg.norm(edge_vectors, dim=-1)
-    tangent_unit_vectors = edge_vectors / edge_lengths.unsqueeze(-1)
+    zero_edge = edge_lengths == 0.0
+    safe_lengths = torch.where(zero_edge, torch.ones_like(edge_lengths), edge_lengths)
+    tangent_unit_vectors = torch.where(
+        zero_edge.unsqueeze(-1), torch.zeros_like(edge_vectors), edge_vectors / safe_lengths.unsqueeze(-1)
+    )
     normal_unit_vectors = torch.stack([-tangent_unit_vectors[..., 1], tangent_unit_vectors[..., 0]], dim=-1)
 
     return tangent_unit_vectors, normal_unit_vectors, edge_lengths
@@ -198,6 +213,8 @@ def signed_distance_from_point_to_convex_polygon(
         Signed distances, shape (batch_size,). Negative if point is inside polygon.
     """
     tangent_unit_vectors, normal_unit_vectors, edge_lengths = _get_edge_info(polygon_points)
+    zero_edge = edge_lengths == 0.0
+    safe_edge_lengths = torch.where(zero_edge, torch.ones_like(edge_lengths), edge_lengths)
 
     query_points = query_points.unsqueeze(1)
     vertices_to_query_vectors = query_points - polygon_points
@@ -205,12 +222,17 @@ def signed_distance_from_point_to_convex_polygon(
 
     edge_signed_perp_distances = torch.sum(-normal_unit_vectors * vertices_to_query_vectors, dim=-1)
 
-    is_inside = torch.all(edge_signed_perp_distances <= 0, dim=-1)
+    has_nonzero_edge = torch.any(~zero_edge, dim=-1)
+    is_inside = has_nonzero_edge & torch.all((edge_signed_perp_distances <= 0) | zero_edge, dim=-1)
 
     projection_along_tangent = torch.sum(tangent_unit_vectors * vertices_to_query_vectors, dim=-1)
-    projection_along_tangent_proportion = projection_along_tangent / edge_lengths
+    projection_along_tangent_proportion = projection_along_tangent / safe_edge_lengths
 
-    is_projection_on_edge = (projection_along_tangent_proportion >= 0.0) & (projection_along_tangent_proportion <= 1.0)
+    is_projection_on_edge = (
+        (~zero_edge)
+        & (projection_along_tangent_proportion >= 0.0)
+        & (projection_along_tangent_proportion <= 1.0)
+    )
 
     edge_perp_distances = torch.abs(edge_signed_perp_distances)
     edge_distances = torch.where(
@@ -221,5 +243,7 @@ def signed_distance_from_point_to_convex_polygon(
 
     min_distance = torch.min(edge_and_vertex_distance, dim=-1).values
     signed_distances = torch.where(is_inside, -min_distance, min_distance)
+    any_nan = torch.isnan(vertices_distances).any(dim=-1) | torch.isnan(edge_lengths).any(dim=-1)
+    signed_distances = torch.where(any_nan, torch.tensor(float("nan"), dtype=signed_distances.dtype, device=signed_distances.device), signed_distances)
 
     return signed_distances

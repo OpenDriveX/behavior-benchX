@@ -76,104 +76,54 @@ class ScenarioData:
     filename: str
 
 
+def _read_vec(f, n: int, dtype) -> np.ndarray:
+    return np.frombuffer(f.read(n * 4), dtype=dtype).copy()
+
+
+def _read_unpack(f, fmt: str) -> tuple:
+    sz = struct.calcsize(fmt)
+    return struct.unpack(fmt, f.read(sz))
+
+
 def load_binary_file(filepath: str) -> Optional[ScenarioData]:
-    """
-    Load a binary scenario file.
-
-    Args:
-        filepath: Path to the binary file
-
-    Returns:
-        ScenarioData object or None if loading fails
-    """
+    """Load a binary scenario file, returning ScenarioData or None."""
     try:
         with open(filepath, 'rb') as f:
-            # Read sdc_track_index
-            sdc_track_index = struct.unpack('i', f.read(4))[0]
-
-            # Read tracks_to_predict
-            num_tracks_to_predict = struct.unpack('i', f.read(4))[0]
-            tracks_to_predict_indices = []
-            for _ in range(num_tracks_to_predict):
-                idx = struct.unpack('i', f.read(4))[0]
-                tracks_to_predict_indices.append(idx)
-
-            # Read num_objects and num_roads
-            num_objects = struct.unpack('i', f.read(4))[0]
-            num_roads = struct.unpack('i', f.read(4))[0]
-            num_entities = num_objects + num_roads
-
+            (sdc_track_index, num_tracks_to_predict) = _read_unpack(f, 'ii')
+            tracks_to_predict_indices = list(_read_unpack(f, f'{num_tracks_to_predict}i')) if num_tracks_to_predict > 0 else []
+            (num_objects, num_roads) = _read_unpack(f, 'ii')
             entities = []
-            for _ in range(num_entities):
-                # Read base entity data
-                scenario_id = struct.unpack('i', f.read(4))[0]
-                entity_type = struct.unpack('i', f.read(4))[0]
-                entity_id = struct.unpack('i', f.read(4))[0]
-                array_size = struct.unpack('i', f.read(4))[0]
-
-                # Read trajectory arrays
-                traj_x = np.frombuffer(f.read(array_size * 4), dtype=np.float32).copy()
-                traj_y = np.frombuffer(f.read(array_size * 4), dtype=np.float32).copy()
-                traj_z = np.frombuffer(f.read(array_size * 4), dtype=np.float32).copy()
-
-                # Read velocity and heading for agents (VEHICLE, PEDESTRIAN, CYCLIST)
-                traj_vx = traj_vy = traj_vz = traj_heading = traj_valid = None
+            for _ in range(num_objects + num_roads):
+                scenario_id, entity_type, entity_id, array_size = _read_unpack(f, '4i')
+                traj_x = _read_vec(f, array_size, np.float32)
+                traj_y = _read_vec(f, array_size, np.float32)
+                traj_z = _read_vec(f, array_size, np.float32)
                 if entity_type in (VEHICLE, PEDESTRIAN, CYCLIST):
-                    traj_vx = np.frombuffer(f.read(array_size * 4), dtype=np.float32).copy()
-                    traj_vy = np.frombuffer(f.read(array_size * 4), dtype=np.float32).copy()
-                    traj_vz = np.frombuffer(f.read(array_size * 4), dtype=np.float32).copy()
-                    traj_heading = np.frombuffer(f.read(array_size * 4), dtype=np.float32).copy()
-                    traj_valid = np.frombuffer(f.read(array_size * 4), dtype=np.int32).copy()
-
-                # Read scalar fields
-                width = struct.unpack('f', f.read(4))[0]
-                length = struct.unpack('f', f.read(4))[0]
-                height = struct.unpack('f', f.read(4))[0]
-                goal_position_x = struct.unpack('f', f.read(4))[0]
-                goal_position_y = struct.unpack('f', f.read(4))[0]
-                goal_position_z = struct.unpack('f', f.read(4))[0]
-                mark_as_expert = struct.unpack('i', f.read(4))[0]
-
-                # Read exit_lanes connectivity (added for lane chaining)
-                exit_lane_count = struct.unpack('i', f.read(4))[0]
-                exit_lane_ids = []
-                for _ in range(exit_lane_count):
-                    exit_lane_ids.append(struct.unpack('i', f.read(4))[0])
-
-                entity = Entity(
-                    scenario_id=scenario_id,
-                    entity_type=entity_type,
-                    entity_id=entity_id,
-                    array_size=array_size,
-                    traj_x=traj_x,
-                    traj_y=traj_y,
-                    traj_z=traj_z,
-                    traj_vx=traj_vx,
-                    traj_vy=traj_vy,
-                    traj_vz=traj_vz,
-                    traj_heading=traj_heading,
-                    traj_valid=traj_valid,
-                    width=width,
-                    length=length,
-                    height=height,
-                    goal_position_x=goal_position_x,
-                    goal_position_y=goal_position_y,
-                    goal_position_z=goal_position_z,
-                    mark_as_expert=mark_as_expert,
-                    exit_lane_ids=exit_lane_ids,
-                )
-                entities.append(entity)
-
+                    traj_vx = _read_vec(f, array_size, np.float32)
+                    traj_vy = _read_vec(f, array_size, np.float32)
+                    traj_vz = _read_vec(f, array_size, np.float32)
+                    traj_heading = _read_vec(f, array_size, np.float32)
+                    traj_valid = _read_vec(f, array_size, np.int32)
+                else:
+                    traj_vx = traj_vy = traj_vz = traj_heading = traj_valid = None
+                width, length, height, gx, gy, gz, mark_as_expert, exit_cnt = _read_unpack(f, '6f2i')
+                exit_lane_ids = list(_read_unpack(f, f'{exit_cnt}i')) if exit_cnt > 0 else []
+                entities.append(Entity(
+                    scenario_id=scenario_id, entity_type=entity_type, entity_id=entity_id,
+                    array_size=array_size, traj_x=traj_x, traj_y=traj_y, traj_z=traj_z,
+                    traj_vx=traj_vx, traj_vy=traj_vy, traj_vz=traj_vz,
+                    traj_heading=traj_heading, traj_valid=traj_valid,
+                    width=width, length=length, height=height,
+                    goal_position_x=gx, goal_position_y=gy, goal_position_z=gz,
+                    mark_as_expert=mark_as_expert, exit_lane_ids=exit_lane_ids,
+                ))
             return ScenarioData(
                 sdc_track_index=sdc_track_index,
                 num_tracks_to_predict=num_tracks_to_predict,
                 tracks_to_predict_indices=tracks_to_predict_indices,
-                num_objects=num_objects,
-                num_roads=num_roads,
-                entities=entities,
-                filename=os.path.basename(filepath),
+                num_objects=num_objects, num_roads=num_roads,
+                entities=entities, filename=os.path.basename(filepath),
             )
-
     except Exception as e:
         print(f"Error loading {filepath}: {e}")
         return None
@@ -256,147 +206,42 @@ def compute_acceleration_changes(entity: Entity, dt: float = 0.1) -> Tuple[float
     return float(total_accel_change), float(total_steering_change)
 
 
-def compute_avg_min_distance(scenario: ScenarioData) -> float:
-    """
-    Compute the average minimum distance between agents over all timesteps.
-
-    Args:
-        scenario: Scenario data with entities
-
-    Returns:
-        Average minimum distance to nearest agent
-    """
-    agents = [e for e in scenario.entities if e.is_agent]
+def _pairwise_distances_per_step(agents: List[Entity]):
     if len(agents) < 2:
-        return float('inf')
-
-    # Find common timestep range
+        return
     min_len = min(a.array_size for a in agents)
-    if min_len == 0:
-        return float('inf')
-
-    min_distances = []
-
     for t in range(min_len):
-        # Get valid positions at this timestep
-        positions = []
-        for agent in agents:
-            if agent.traj_valid is not None and agent.traj_valid[t]:
-                positions.append((agent.traj_x[t], agent.traj_y[t]))
-
-        if len(positions) < 2:
+        pts = [(a.traj_x[t], a.traj_y[t]) for a in agents if a.traj_valid is not None and a.traj_valid[t]]
+        if len(pts) < 2:
             continue
+        pos = np.asarray(pts)
+        diff = pos[:, None, :] - pos[None, :, :]
+        yield np.sqrt((diff * diff).sum(axis=-1))
 
-        # Compute pairwise distances
-        positions = np.array(positions)
-        for i in range(len(positions)):
-            distances = np.sqrt(np.sum((positions - positions[i])**2, axis=1))
-            # Exclude self (distance = 0)
-            distances[i] = float('inf')
-            min_dist = np.min(distances)
-            min_distances.append(min_dist)
 
-    if len(min_distances) == 0:
-        return float('inf')
-
-    return float(np.mean(min_distances))
+def compute_avg_min_distance(scenario: ScenarioData) -> float:
+    """Compute average minimum distance between valid agents across timesteps."""
+    agents = [e for e in scenario.entities if e.is_agent]
+    mins = []
+    for dist in _pairwise_distances_per_step(agents):
+        np.fill_diagonal(dist, np.inf)
+        mins.append(dist.min(axis=1))
+    return float(np.mean(np.concatenate(mins))) if mins else float('inf')
 
 
 def compute_avg_agents_in_radius(scenario: ScenarioData, radius: float = 10.0, min_goal_dist: float = 0.0) -> float:
-    """
-    Compute the average number of agents within a given radius for each agent.
-
-    This is averaged across all agents and all valid timesteps.
-
-    Args:
-        scenario: Scenario data with entities
-        radius: Radius in meters to count nearby agents (default: 10m)
-        min_goal_dist: Only consider agents with goal distance >= this value
-
-    Returns:
-        Average number of agents within radius (excluding self)
-    """
-    # Filter agents by minimum goal distance
-    agents = []
-    for e in scenario.entities:
-        if not e.is_agent:
-            continue
-        goal_dist = get_agent_goal_distance(e)
-        if goal_dist >= min_goal_dist:
-            agents.append(e)
-
-    if len(agents) < 2:
-        return 0.0
-
-    # Find common timestep range
-    min_len = min(a.array_size for a in agents)
-    if min_len == 0:
-        return 0.0
-
+    """Compute average count of nearby agents within ``radius`` for filtered agents."""
+    agents = [e for e in scenario.entities if e.is_agent and get_agent_goal_distance(e) >= min_goal_dist]
     counts = []
-
-    for t in range(min_len):
-        # Get valid positions at this timestep
-        positions = []
-        for agent in agents:
-            if agent.traj_valid is not None and agent.traj_valid[t]:
-                positions.append((agent.traj_x[t], agent.traj_y[t]))
-
-        if len(positions) < 2:
-            continue
-
-        # Compute pairwise distances and count agents within radius
-        positions = np.array(positions)
-        for i in range(len(positions)):
-            distances = np.sqrt(np.sum((positions - positions[i])**2, axis=1))
-            # Count agents within radius (excluding self at distance 0)
-            agents_in_radius = np.sum((distances > 0) & (distances <= radius))
-            counts.append(agents_in_radius)
-
-    if len(counts) == 0:
-        return 0.0
-
-    return float(np.mean(counts))
+    for dist in _pairwise_distances_per_step(agents):
+        counts.append(((dist > 0) & (dist <= radius)).sum(axis=1))
+    return float(np.mean(np.concatenate(counts))) if counts else 0.0
 
 
 def compute_avg_goal_distance(scenario: ScenarioData) -> float:
-    """
-    Compute the average initial distance from agents to their goals.
-
-    Args:
-        scenario: Scenario data with entities
-
-    Returns:
-        Average goal distance in meters (from initial position to goal)
-    """
-    agents = [e for e in scenario.entities if e.is_agent]
-    if len(agents) == 0:
-        return 0.0
-
-    distances = []
-    for agent in agents:
-        if agent.array_size == 0:
-            continue
-        # Check if agent is valid at timestep 0
-        if agent.traj_valid is not None and not agent.traj_valid[0]:
-            continue
-
-        # Get initial position
-        x0, y0 = agent.traj_x[0], agent.traj_y[0]
-        # Get goal position
-        gx, gy = agent.goal_position_x, agent.goal_position_y
-
-        # Skip invalid goals (very large values indicate no goal)
-        if abs(gx) > 1e6 or abs(gy) > 1e6:
-            continue
-
-        dist = np.sqrt((gx - x0)**2 + (gy - y0)**2)
-        distances.append(dist)
-
-    if len(distances) == 0:
-        return 0.0
-
-    return float(np.mean(distances))
+    """Compute average initial distance from valid agents to their goals."""
+    dists = [d for e in scenario.entities if e.is_agent and (d := get_agent_goal_distance(e)) >= 0.0]
+    return float(np.mean(dists)) if dists else 0.0
 
 
 def scenario_to_viz_format(scenario: ScenarioData, timestep: int = 0) -> dict:
@@ -457,58 +302,19 @@ def scenario_to_viz_format(scenario: ScenarioData, timestep: int = 0) -> dict:
 
 
 def compute_axis_limits(scenario: ScenarioData, timestep: int = 0, padding: float = 30.0) -> tuple:
-    """
-    Compute axis limits based on AGENT positions only (not roads).
-    Always includes the ego agent (first agent) in the limits.
-
-    Args:
-        scenario: ScenarioData object
-        timestep: Which timestep to use for positions
-        padding: Padding around the agents in meters
-
-    Returns:
-        Tuple of (xmin, xmax, ymin, ymax)
-    """
-    x_coords = []
-    y_coords = []
-
-    # Get agents
+    """Compute square axis limits including valid agent positions and goals."""
+    x_coords, y_coords = [], []
     agents = [e for e in scenario.entities if e.is_agent]
-
-    # Always include ego agent (first agent) if valid
-    if len(agents) > 0:
-        ego = agents[0]
-        if ego.array_size > 0:
-            t = min(timestep, ego.array_size - 1)
-            x, y = ego.traj_x[t], ego.traj_y[t]
-            if abs(x) < 1e6 and abs(y) < 1e6:
-                x_coords.append(x)
-                y_coords.append(y)
-            # Always include ego goal
-            gx, gy = ego.goal_position_x, ego.goal_position_y
-            if abs(gx) < 1e6 and abs(gy) < 1e6:
-                x_coords.append(gx)
-                y_coords.append(gy)
-
-    # Add other agent positions
-    for entity in agents[1:]:  # Skip ego, already added
+    for idx, entity in enumerate(agents):
         if entity.array_size == 0:
             continue
         t = min(timestep, entity.array_size - 1)
-
-        # Check validity
-        if entity.traj_valid is not None and not entity.traj_valid[t]:
+        if idx > 0 and entity.traj_valid is not None and not entity.traj_valid[t]:
             continue
-
-        # Skip invalid positions
         x, y = entity.traj_x[t], entity.traj_y[t]
-        if abs(x) > 1e6 or abs(y) > 1e6:
-            continue
-
-        x_coords.append(x)
-        y_coords.append(y)
-
-        # Also include goals
+        if abs(x) < 1e6 and abs(y) < 1e6:
+            x_coords.append(x)
+            y_coords.append(y)
         gx, gy = entity.goal_position_x, entity.goal_position_y
         if abs(gx) < 1e6 and abs(gy) < 1e6:
             x_coords.append(gx)
@@ -517,28 +323,32 @@ def compute_axis_limits(scenario: ScenarioData, timestep: int = 0, padding: floa
     if not x_coords or not y_coords:
         return (-100, 100, -100, 100)
 
-    xmin, xmax = min(x_coords), max(x_coords)
-    ymin, ymax = min(y_coords), max(y_coords)
-
-    # Add padding
-    xmin -= padding
-    xmax += padding
-    ymin -= padding
-    ymax += padding
-
-    # Make it square-ish for better visualization
-    x_range = xmax - xmin
-    y_range = ymax - ymin
-    if x_range > y_range:
-        diff = (x_range - y_range) / 2
-        ymin -= diff
-        ymax += diff
+    xmin, xmax = min(x_coords) - padding, max(x_coords) + padding
+    ymin, ymax = min(y_coords) - padding, max(y_coords) + padding
+    half_diff = abs((xmax - xmin) - (ymax - ymin)) / 2
+    if (xmax - xmin) > (ymax - ymin):
+        ymin -= half_diff
+        ymax += half_diff
     else:
-        diff = (y_range - x_range) / 2
-        xmin -= diff
-        xmax += diff
-
+        xmin -= half_diff
+        xmax += half_diff
     return (xmin, xmax, ymin, ymax)
+
+
+def _add_rotated_vehicle_rect(
+    ax, x: float, y: float, heading: float, length: float, width: float,
+    *, edgecolor: str, facecolor: str, linewidth: float, alpha: float, zorder: int
+) -> None:
+    import matplotlib.patches as patches
+    from matplotlib.transforms import Affine2D
+
+    rect = patches.Rectangle(
+        (-length / 2, -width / 2), length, width,
+        linewidth=linewidth, edgecolor=edgecolor, facecolor=facecolor,
+        alpha=alpha, zorder=zorder,
+    )
+    rect.set_transform(Affine2D().rotate(heading).translate(x, y) + ax.transData)
+    ax.add_patch(rect)
 
 
 def plot_scenario(scenario: ScenarioData, scores: dict, output_path: str, min_goal_dist: float = 5.0) -> bool:
@@ -557,7 +367,6 @@ def plot_scenario(scenario: ScenarioData, scores: dict, output_path: str, min_go
         True if plot was created, False if skipped (ego not valid)
     """
     import matplotlib.pyplot as plt
-    import matplotlib.patches as patches
     from pufferlib.viz import plot_simulator_state
 
     # Always use timestep 0
@@ -593,17 +402,10 @@ def plot_scenario(scenario: ScenarioData, scores: dict, output_path: str, min_go
     # Highlight ego agent with red filled rectangle
     x, y = ego.traj_x[timestep], ego.traj_y[timestep]
     heading = ego.traj_heading[timestep] if ego.traj_heading is not None else 0.0
-    length, width = ego.length, ego.width
-
-    # Create rotated rectangle for ego highlight (filled red)
-    from matplotlib.transforms import Affine2D
-    rect = patches.Rectangle(
-        (-length/2, -width/2), length, width,
-        linewidth=4, edgecolor='darkred', facecolor='red', alpha=0.7, zorder=100
+    _add_rotated_vehicle_rect(
+        ax, x, y, heading, ego.length, ego.width,
+        linewidth=4, edgecolor='darkred', facecolor='red', alpha=0.7, zorder=100,
     )
-    transform = Affine2D().rotate(heading).translate(x, y) + ax.transData
-    rect.set_transform(transform)
-    ax.add_patch(rect)
 
     # Also add a marker at the center for visibility at any zoom level
     ax.plot(x, y, 'r*', markersize=15, markeredgecolor='darkred', markeredgewidth=1, zorder=101)
@@ -653,8 +455,6 @@ def plot_scenario_gif(scenario: ScenarioData, scores: dict, output_path: str,
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    import matplotlib.patches as patches
-    from matplotlib.transforms import Affine2D
     from pufferlib.viz import plot_simulator_state
     from PIL import Image
     import io
@@ -662,18 +462,12 @@ def plot_scenario_gif(scenario: ScenarioData, scores: dict, output_path: str,
     agents = [e for e in scenario.entities if e.is_agent]
     if ego_idx >= len(agents):
         return False
-
     ego = agents[ego_idx]
     if ego.array_size < 2 or ego.traj_valid is None:
         return False
 
-    # Find max timestep across all agents
     max_t = max(e.array_size for e in agents if e.array_size > 0)
-
-    # Compute fixed axis limits across all timesteps (use timestep 0)
     axis_limits = compute_axis_limits(scenario, timestep=0)
-
-    # Map ego_idx (agent-only index) to entity index for plot_simulator_state
     agent_count = 0
     ego_entity_idx = 0
     for i, e in enumerate(scenario.entities):
@@ -684,50 +478,37 @@ def plot_scenario_gif(scenario: ScenarioData, scores: dict, output_path: str,
             agent_count += 1
 
     frames = []
-    timesteps = list(range(0, max_t, step))
-
-    for t in timesteps:
+    for t in range(0, max_t, step):
         fig, ax = plt.subplots(figsize=(10, 10))
-
         viz_data = scenario_to_viz_format(scenario, timestep=t)
         plot_simulator_state(viz_data, test_agent_idx=ego_entity_idx, ax=ax, axis_limits=axis_limits)
 
-        # Highlight ego with red rectangle
         et = min(t, ego.array_size - 1)
         if ego.traj_valid is not None and ego.traj_valid[et]:
             x, y = ego.traj_x[et], ego.traj_y[et]
             heading = ego.traj_heading[et] if ego.traj_heading is not None else 0.0
-            rect = patches.Rectangle(
-                (-ego.length / 2, -ego.width / 2), ego.length, ego.width,
-                linewidth=3, edgecolor='darkred', facecolor='red', alpha=0.7, zorder=100
+            _add_rotated_vehicle_rect(
+                ax, x, y, heading, ego.length, ego.width,
+                linewidth=3, edgecolor='darkred', facecolor='red', alpha=0.7, zorder=100,
             )
-            transform = Affine2D().rotate(heading).translate(x, y) + ax.transData
-            rect.set_transform(transform)
-            ax.add_patch(rect)
+            trail_idx = [min(tt, ego.array_size - 1) for tt in range(max(0, t - 20), t + 1)]
+            valid_trail = [idx for idx in trail_idx if ego.traj_valid[idx]]
+            if len(valid_trail) > 1:
+                ax.plot(
+                    [ego.traj_x[idx] for idx in valid_trail],
+                    [ego.traj_y[idx] for idx in valid_trail],
+                    'r-', linewidth=2, alpha=0.5, zorder=99,
+                )
 
-            # Draw ego trail (past positions)
-            trail_t = list(range(max(0, t - 20), t + 1))
-            trail_x = [ego.traj_x[min(tt, ego.array_size - 1)] for tt in trail_t
-                        if ego.traj_valid[min(tt, ego.array_size - 1)]]
-            trail_y = [ego.traj_y[min(tt, ego.array_size - 1)] for tt in trail_t
-                        if ego.traj_valid[min(tt, ego.array_size - 1)]]
-            if len(trail_x) > 1:
-                ax.plot(trail_x, trail_y, 'r-', linewidth=2, alpha=0.5, zorder=99)
-
-        # Ego goal
         gx, gy = ego.goal_position_x, ego.goal_position_y
         if abs(gx) < 1e6 and abs(gy) < 1e6:
-            ax.plot(gx, gy, 'g*', markersize=18, markeredgecolor='darkgreen',
-                    markeredgewidth=2, zorder=102)
+            ax.plot(gx, gy, 'g*', markersize=18, markeredgecolor='darkgreen', markeredgewidth=2, zorder=102)
 
         ax.set_title(
             f"{scenario.filename} (ego={ego_idx})  |  Score: {scores['interactivity_score']:.3f}  |  t={t}/{max_t-1}",
-            fontsize=11, fontweight='bold'
+            fontsize=11, fontweight='bold',
         )
-
         fig.tight_layout()
-
-        # Render to PIL Image
         buf = io.BytesIO()
         fig.savefig(buf, format='png', dpi=80, bbox_inches='tight')
         plt.close(fig)
@@ -737,15 +518,7 @@ def plot_scenario_gif(scenario: ScenarioData, scores: dict, output_path: str,
 
     if not frames:
         return False
-
-    # Save as GIF
-    frames[0].save(
-        output_path,
-        save_all=True,
-        append_images=frames[1:],
-        duration=1000 // fps,
-        loop=0,
-    )
+    frames[0].save(output_path, save_all=True, append_images=frames[1:], duration=1000 // fps, loop=0)
     return True
 
 
@@ -771,7 +544,6 @@ def plot_scenario_paper(scenario: ScenarioData, scores: dict, output_path: str,
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import matplotlib.patches as patches
-    from matplotlib.transforms import Affine2D
     from matplotlib.lines import Line2D
 
     plt.rcParams.update({
@@ -861,14 +633,10 @@ def plot_scenario_paper(scenario: ScenarioData, scores: dict, output_path: str,
             zorder = 10
             arrow_color = '#ffffff'
 
-        rect = patches.Rectangle(
-            (-length / 2, -width / 2), length, width,
-            linewidth=linewidth, edgecolor=edgecolor, facecolor=facecolor,
-            alpha=alpha, zorder=zorder,
+        _add_rotated_vehicle_rect(
+            ax, x, y, heading, length, width,
+            linewidth=linewidth, edgecolor=edgecolor, facecolor=facecolor, alpha=alpha, zorder=zorder,
         )
-        transform = Affine2D().rotate(heading).translate(x, y) + ax.transData
-        rect.set_transform(transform)
-        ax.add_patch(rect)
 
         # Chevron ">" direction indicator — smaller, shifted forward
         chev_len = length * 0.12
@@ -1326,6 +1094,16 @@ def compute_ego_goal_lane_multiplier(scenario: ScenarioData, lane_length: float 
     return 1.0  # Goal on different lane = harder
 
 
+def _agents_within_radius_t0(agents: List[Entity], ego_x: float, ego_y: float, radius: float) -> int:
+    count = 0
+    for agent in agents:
+        if agent.array_size == 0 or agent.traj_valid is None or not agent.traj_valid[0]:
+            continue
+        if np.hypot(agent.traj_x[0] - ego_x, agent.traj_y[0] - ego_y) <= radius:
+            count += 1
+    return count
+
+
 def compute_interactivity_score(scenario: ScenarioData, min_goal_dist: float = 10.0) -> Optional[dict]:
     """
     Compute interactivity score for a scenario.
@@ -1367,15 +1145,7 @@ def compute_interactivity_score(scenario: ScenarioData, min_goal_dist: float = 1
 
     # Count agents within 50m of ego at t=0
     ego_x, ego_y = ego_agent.traj_x[0], ego_agent.traj_y[0]
-    agents_near_ego = 0
-    for agent in filtered_agents:
-        if agent.array_size == 0 or agent.traj_valid is None or not agent.traj_valid[0]:
-            continue
-        dx = agent.traj_x[0] - ego_x
-        dy = agent.traj_y[0] - ego_y
-        if np.sqrt(dx**2 + dy**2) <= 50.0:
-            agents_near_ego += 1
-    num_agents_nearby = agents_near_ego
+    num_agents_nearby = _agents_within_radius_t0(filtered_agents, ego_x, ego_y, 50.0)
 
     # Require minimum agents visible at t=0 for the scenario to be interesting
     min_visible_t0 = 5
@@ -1499,19 +1269,11 @@ def compute_interactivity_score_v2(scenario: ScenarioData, min_goal_dist: float 
 
     # Count agents within 40m of ego at t=0 (with goal filter)
     ego_x, ego_y = ego_agent.traj_x[0], ego_agent.traj_y[0]
-    agents_near_ego = 0
-    for i, agent in enumerate(all_agents):
-        if i == ego_idx:
-            continue
-        if agent.array_size == 0 or agent.traj_valid is None or not agent.traj_valid[0]:
-            continue
-        gd = get_agent_goal_distance(agent)
-        if 0 <= gd < min_goal_dist:
-            continue
-        dx = agent.traj_x[0] - ego_x
-        dy = agent.traj_y[0] - ego_y
-        if np.sqrt(dx * dx + dy * dy) <= 40.0:
-            agents_near_ego += 1
+    qualifying = [
+        a for i, a in enumerate(all_agents)
+        if i != ego_idx and not (0 <= get_agent_goal_distance(a) < min_goal_dist)
+    ]
+    agents_near_ego = _agents_within_radius_t0(qualifying, ego_x, ego_y, 40.0)
 
     # Compute components
     trajectory_crossings = compute_trajectory_crossings(scenario, min_goal_dist=min_goal_dist, ego_idx=ego_idx)

@@ -225,3 +225,34 @@ def sample_logits(logits, action=None):
         return action.squeeze(0), logprob.squeeze(0), logits_entropy.squeeze(0)
 
     return action.T, logprob.sum(0), logits_entropy
+
+
+def sample_logits_action_only(logits):
+    """Sample actions identically to ``sample_logits(logits)[0]`` without logprob/entropy overhead."""
+    if isinstance(logits, torch.distributions.Normal):
+        batch = logits.loc.shape[0]
+        return logits.sample().view(batch, -1)
+
+    if isinstance(logits, torch.Tensor):
+        probs = torch.nan_to_num(logits_to_probs(logits), 1e-8, 1e-8, 1e-8)
+        action = torch.multinomial(probs.reshape(-1, probs.shape[-1]), 1, replacement=True).int()
+        return action.reshape(probs.shape[:-1])
+
+    # Multi-discrete: list/tuple of per-head logit tensors (B, A_h)
+    if len(logits) == 1:
+        head = logits[0]
+        probs = torch.nan_to_num(logits_to_probs(head), 1e-8, 1e-8, 1e-8)
+        action = torch.multinomial(probs.reshape(-1, probs.shape[-1]), 1, replacement=True).int()
+        return action.reshape(head.shape[:-1] + (1,))
+
+    first_last = logits[0].shape[-1]
+    if all(h.shape[-1] == first_last for h in logits):
+        stacked = torch.stack(list(logits), dim=0)
+    else:
+        stacked = torch.nn.utils.rnn.pad_sequence(
+            [h.transpose(0, 1) for h in logits], batch_first=False, padding_value=-torch.inf
+        ).permute(1, 2, 0)
+
+    probs = torch.nan_to_num(logits_to_probs(stacked), 1e-8, 1e-8, 1e-8)
+    action = torch.multinomial(probs.reshape(-1, probs.shape[-1]), 1, replacement=True).int()
+    return action.reshape(probs.shape[:-1]).T

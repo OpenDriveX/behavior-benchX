@@ -14,10 +14,7 @@ import ast
 import configparser
 import os
 from collections import defaultdict
-from functools import partial
 from typing import Any, Dict, Optional
-
-import numpy as np
 
 from pufferlib.planning.base import BasePlanner
 from pufferlib.planning.adapters import ClassicObsView
@@ -330,6 +327,9 @@ def create_ego_planner(
     action_config: ActionConfig,
     traffic_controller: Optional[BasePlanner] = None,
     ego_agent_idx: int = 0,
+    *,
+    shared_policy: Any = None,
+    shared_smart: Optional[tuple] = None,
 ) -> BasePlanner:
     """Create ego planner from config dict.
 
@@ -338,6 +338,8 @@ def create_ego_planner(
         env: Drive environment
         action_config: Action space configuration
         traffic_controller: Traffic planner (passed to PDM for scoring)
+        shared_policy: Optional pre-loaded read-only policy module to reuse across maps
+        shared_smart: Optional ``(model, motion_codebook_data, map_codebook)`` tuple to reuse
 
     Returns:
         Initialized planner instance
@@ -356,7 +358,7 @@ def create_ego_planner(
     elif planner_type == "ppo":
         ppo_cfg = _build_ppo_config(type_cfg)
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
-                      config=ppo_cfg)
+                      config=ppo_cfg, policy=shared_policy)
     elif planner_type == "idm":
         horizon = int(type_cfg.get("horizon", 40))
         tv = float(type_cfg.get("target_velocity", 15.0))
@@ -372,19 +374,27 @@ def create_ego_planner(
     elif planner_type == "world_model":
         wm_cfg = _build_world_model_config(type_cfg)
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
-                      config=wm_cfg)
+                      config=wm_cfg, policy=shared_policy)
     elif planner_type == "hybrid":
         hybrid_cfg = _build_hybrid_config(type_cfg, episode_length)
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
                       config=hybrid_cfg, other_planner=traffic_controller)
     elif planner_type == "smart":
         smart_cfg = _build_smart_config(type_cfg)
-        planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
-                      config=smart_cfg)
+        if shared_smart is not None:
+            s_model, s_motion_cb, s_map_cb = shared_smart
+            planner = cls(
+                env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
+                config=smart_cfg, model=s_model,
+                motion_codebook_data=s_motion_cb, map_codebook=s_map_cb,
+            )
+        else:
+            planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
+                          config=smart_cfg)
     elif planner_type == "conditioned_paper":
         cpp_cfg = _build_conditioned_paper_config(type_cfg)
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
-                      config=cpp_cfg)
+                      config=cpp_cfg, policy=shared_policy)
     elif planner_type == "conditioned_jerk":
         cj_cfg = _build_conditioned_jerk_config(type_cfg)
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
@@ -392,7 +402,7 @@ def create_ego_planner(
     elif planner_type in _CONDITIONED_VARIANTS:
         cond_cfg = _build_conditioned_config(type_cfg)
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
-                      config=cond_cfg)
+                      config=cond_cfg, policy=shared_policy)
     else:
         raise ValueError(f"Unknown ego planner type: {planner_type}")
 
@@ -404,6 +414,9 @@ def create_traffic_controller(
     env,
     action_config: ActionConfig,
     ego_agent_idx: int = 0,
+    *,
+    shared_policy: Any = None,
+    shared_smart: Optional[tuple] = None,
 ) -> BasePlanner:
     """Create traffic agent controller from config dict.
 
@@ -411,6 +424,8 @@ def create_traffic_controller(
         config: Full nested config (from load_eval_config)
         env: Drive environment
         action_config: Action space configuration
+        shared_policy: Optional pre-loaded read-only policy module to reuse across maps
+        shared_smart: Optional ``(model, motion_codebook_data, map_codebook)`` tuple to reuse
 
     Returns:
         Initialized planner instance for traffic agents
@@ -434,7 +449,7 @@ def create_traffic_controller(
     elif traffic_type == "ppo":
         ppo_cfg = _build_ppo_config(type_cfg)
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
-                      config=ppo_cfg)
+                      config=ppo_cfg, policy=shared_policy)
     elif traffic_type == "idm":
         other_indices = [i for i in range(env.num_agents) if i != ego_agent_idx]
         horizon = int(type_cfg.get("horizon", 40))
@@ -450,18 +465,26 @@ def create_traffic_controller(
                       action_lb=ac_lb, action_ub=ac_ub)
     elif traffic_type == "smart":
         smart_cfg = _build_smart_config(type_cfg)
-        planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
-                      config=smart_cfg)
+        if shared_smart is not None:
+            s_model, s_motion_cb, s_map_cb = shared_smart
+            planner = cls(
+                env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
+                config=smart_cfg, model=s_model,
+                motion_codebook_data=s_motion_cb, map_codebook=s_map_cb,
+            )
+        else:
+            planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
+                          config=smart_cfg)
     elif traffic_type == "world_model":
         wm_cfg = _build_world_model_config(type_cfg)
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
-                      config=wm_cfg)
+                      config=wm_cfg, policy=shared_policy)
     elif traffic_type == "expert":
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub)
     elif traffic_type == "conditioned_paper":
         cpp_cfg = _build_conditioned_paper_config(type_cfg)
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
-                      config=cpp_cfg)
+                      config=cpp_cfg, policy=shared_policy)
     elif traffic_type == "conditioned_jerk":
         cj_cfg = _build_conditioned_jerk_config(type_cfg)
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
@@ -469,7 +492,7 @@ def create_traffic_controller(
     elif traffic_type in _CONDITIONED_VARIANTS:
         cond_cfg = _build_conditioned_config(type_cfg)
         planner = cls(env=env, agent_idx=ego_agent_idx, action_lb=ac_lb, action_ub=ac_ub,
-                      config=cond_cfg)
+                      config=cond_cfg, policy=shared_policy)
     else:
         raise ValueError(f"Unknown traffic controller type: {traffic_type}")
 

@@ -22,8 +22,6 @@ Usage:
 """
 
 import os
-import sys
-import math
 import argparse
 import logging
 import time
@@ -652,12 +650,20 @@ def train(args):
         optimizer, T_max=args.epochs * len(dataloader)
     )
 
-    # Experiment tracking (Trackio)
-    if args.wandb:
-        import trackio
+    # Experiment tracking (local-only Trackio)
+    use_trackio = bool(getattr(args, "trackio", False) or getattr(args, "wandb", False))
+    trackio_mod = None
+    if use_trackio:
+        from pufferlib.tracking import init_trackio_local
+
         arch = "bc-lstm" if args.lstm else "bc-mlp"
-        trackio.init(project="pufferlib", name=f"{arch}-{args.run_name}" if args.run_name else arch,
-                     config=vars(args))
+        trackio_mod, _, _ = init_trackio_local(
+            project="pufferlib",
+            name=f"{arch}-{args.run_name}" if args.run_name else arch,
+            config=vars(args),
+            trackio_dir=getattr(args, "trackio_dir", None),
+            fallback_dir=Path(args.save_dir) / "trackio",
+        )
 
     print(f"Training: {sum(p.numel() for p in model.parameters())} parameters")
     print(f"  {len(dataset)} samples, {len(dataloader)} batches/epoch")
@@ -677,14 +683,13 @@ def train(args):
             min_ade = results.get("min_ade", 0)
             print(f"  WOSAC baseline: meta_score={meta_score:.4f}  ade={ade:.4f}  "
                   f"min_ade={min_ade:.4f}")
-            if args.wandb:
-                import trackio
-                trackio.log({
+            if trackio_mod is not None:
+                trackio_mod.log({
                     "epoch": 0,
                     "eval/wosac_realism_meta_score": meta_score,
                     "eval/wosac_ade": ade,
                     "eval/wosac_min_ade": min_ade,
-                })
+                }, step=0)
         except Exception as e:
             print(f"  WOSAC baseline evaluation failed: {e}")
 
@@ -780,25 +785,34 @@ def train(args):
         print(f"Epoch {epoch+1}/{args.epochs}  loss={avg_loss:.4f}  "
               f"acc={avg_acc:.3f}  lr={lr:.6f}  time={elapsed:.1f}s")
 
-        if args.wandb:
-            import trackio
-            trackio.log({
+        if trackio_mod is not None:
+            trackio_mod.log({
                 "epoch": epoch + 1,
                 "bc/loss": avg_loss,
                 "bc/accuracy": avg_acc,
                 "bc/learning_rate": lr,
-            })
+            }, step=epoch + 1)
 
-        # Save checkpoint
+        from pufferlib.checkpoints import save_safetensors_shared
+
+        # Save checkpoint (Safetensors with shared-tensor alias handling)
         if avg_loss < best_loss:
             best_loss = avg_loss
-            ckpt_path = save_dir / "bc_best.pt"
-            torch.save(model.state_dict(), ckpt_path)
+            ckpt_path = save_dir / "bc_best.safetensors"
+            save_safetensors_shared(
+                model.state_dict(),
+                ckpt_path,
+                metadata={"epoch": epoch + 1, "loss": float(avg_loss)},
+            )
             print(f"  Saved best model to {ckpt_path}")
 
         if (epoch + 1) % args.save_interval == 0:
-            ckpt_path = save_dir / f"bc_epoch_{epoch+1:04d}.pt"
-            torch.save(model.state_dict(), ckpt_path)
+            ckpt_path = save_dir / f"bc_epoch_{epoch+1:04d}.safetensors"
+            save_safetensors_shared(
+                model.state_dict(),
+                ckpt_path,
+                metadata={"epoch": epoch + 1, "loss": float(avg_loss)},
+            )
 
         # WOSAC evaluation
         if wosac_eval is not None and (epoch + 1) % args.eval_interval == 0:
@@ -814,20 +828,28 @@ def train(args):
                 min_ade = results.get("min_ade", 0)
                 print(f"  WOSAC: meta_score={meta_score:.4f}  ade={ade:.4f}  "
                       f"min_ade={min_ade:.4f}  time={eval_elapsed:.1f}s")
-                if args.wandb:
-                    import trackio
-                    trackio.log({
+                if trackio_mod is not None:
+                    trackio_mod.log({
                         "epoch": epoch + 1,
                         "eval/wosac_realism_meta_score": meta_score,
                         "eval/wosac_ade": ade,
                         "eval/wosac_min_ade": min_ade,
-                    })
+                    }, step=epoch + 1)
             except Exception as e:
                 print(f"  WOSAC evaluation failed: {e}")
 
     # Save final
-    torch.save(model.state_dict(), save_dir / "bc_final.pt")
+    from pufferlib.checkpoints import save_safetensors_shared
+
+    save_safetensors_shared(
+        model.state_dict(),
+        save_dir / "bc_final.safetensors",
+        metadata={"epoch": args.epochs, "best_loss": float(best_loss)},
+    )
     print(f"Training complete. Best loss: {best_loss:.4f}")
+
+    if trackio_mod is not None:
+        trackio_mod.finish()
 
     if wosac_eval is not None:
         wosac_eval[0].close()
@@ -872,7 +894,9 @@ def main():
     tr.add_argument("--eval-data-root", type=str, default=None, help="Data root for WOSAC eval (default: same as --data-root)")
     tr.add_argument("--eval-split", type=str, default="training", help="Split for WOSAC eval dataset")
     tr.add_argument("--wosac-num-rollouts", type=int, default=32, help="Number of rollouts per WOSAC scenario")
-    tr.add_argument("--wandb", action="store_true")
+    tr.add_argument("--trackio", action="store_true", help="Enable local Trackio logging")
+    tr.add_argument("--trackio-dir", type=str, default=None, help="Local directory for Trackio storage")
+    tr.add_argument("--wandb", action="store_true", help="Deprecated alias for --trackio")
     tr.add_argument("--run-name", type=str, default=None)
 
     args = parser.parse_args()

@@ -81,20 +81,54 @@ def load_motion_codebook(path: str | None = None) -> dict:
     return data
 
 
+def _refresh_codebook_handle(codebook: np.ndarray) -> int:
+    """Re-prepare a codebook handle in C++ if it was evicted from g_motion_kd_prepared."""
+    cb_raw = np.ascontiguousarray(codebook)
+    digest = hashlib.blake2b(cb_raw.view(np.uint8), digest_size=16).digest()
+    key = (cb_raw.shape, cb_raw.dtype.str, digest)
+    _CODEBOOK_BLAS_CACHE.pop(key, None)
+    _CODEBOOK_RO_ID_CACHE.pop(id(codebook), None)
+    return _get_codebook_blas_views(codebook)[5]
+
+
 def _get_codebook_blas_views(
     codebook: np.ndarray,
+    *,
+    prepare: bool = True,
+    ensure_live: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, torch.Tensor, torch.Tensor, int]:
     """Cache float64 views, torch tensors & C++ KD-tree handle of codebook (K, 4, 2) keyed by content digest."""
-    if not codebook.flags.writeable and codebook.flags.c_contiguous:
+    is_ro_contig = not codebook.flags.writeable and codebook.flags.c_contiguous
+    if is_ro_contig:
         ro = _CODEBOOK_RO_ID_CACHE.get(id(codebook))
         if ro is not None and ro[0] is codebook:
-            return ro[1]
+            entry = ro[1]
+            if not ensure_live and (not prepare or entry[5] > 0 or entry[0].shape[0] == 0):
+                return entry
+            if entry[0].shape[0] > 0:
+                prep_op, _, _, _ = _get_motion_cpp_ops()
+                if prep_op is not None:
+                    live_h = int(prep_op(entry[3], entry[4]))
+                    if live_h != entry[5]:
+                        entry = (entry[0], entry[1], entry[2], entry[3], entry[4], live_h)
+                        _CODEBOOK_RO_ID_CACHE[id(codebook)] = (codebook, entry)
+                        cb_raw_u = np.ascontiguousarray(codebook)
+                        d_u = hashlib.blake2b(cb_raw_u.view(np.uint8), digest_size=16).digest()
+                        _CODEBOOK_BLAS_CACHE[(cb_raw_u.shape, cb_raw_u.dtype.str, d_u)] = entry
+            return entry
     cb_raw = np.ascontiguousarray(codebook)
     digest = hashlib.blake2b(cb_raw.view(np.uint8), digest_size=16).digest()
     key = (cb_raw.shape, cb_raw.dtype.str, digest)
     entry = _CODEBOOK_BLAS_CACHE.get(key)
     if entry is not None:
-        if not codebook.flags.writeable and codebook.flags.c_contiguous:
+        if (ensure_live or (prepare and entry[5] <= 0)) and entry[0].shape[0] > 0:
+            prep_op, _, _, _ = _get_motion_cpp_ops()
+            if prep_op is not None:
+                live_h = int(prep_op(entry[3], entry[4]))
+                if live_h != entry[5]:
+                    entry = (entry[0], entry[1], entry[2], entry[3], entry[4], live_h)
+                    _CODEBOOK_BLAS_CACHE[key] = entry
+        if is_ro_contig:
             if len(_CODEBOOK_RO_ID_CACHE) >= _CODEBOOK_BLAS_CACHE_MAX:
                 _CODEBOOK_RO_ID_CACHE.pop(next(iter(_CODEBOOK_RO_ID_CACHE)))
             _CODEBOOK_RO_ID_CACHE[id(codebook)] = (codebook, entry)
@@ -107,7 +141,7 @@ def _get_codebook_blas_views(
     cb_t = torch.from_numpy(cb)
     cb_sum_t = torch.from_numpy(cb_sum)
     cb_handle = -1
-    if cb.shape[0] > 0:
+    if (prepare or ensure_live) and cb.shape[0] > 0:
         prep_op, _, _, _ = _get_motion_cpp_ops()
         if prep_op is not None:
             cb_handle = int(prep_op(cb_t, cb_sum_t))
@@ -115,7 +149,7 @@ def _get_codebook_blas_views(
         _CODEBOOK_BLAS_CACHE.pop(next(iter(_CODEBOOK_BLAS_CACHE)))
     val = (cb, cb_sum_T, cb_sum_sq, cb_t, cb_sum_t, cb_handle)
     _CODEBOOK_BLAS_CACHE[key] = val
-    if not codebook.flags.writeable and codebook.flags.c_contiguous:
+    if is_ro_contig:
         if len(_CODEBOOK_RO_ID_CACHE) >= _CODEBOOK_BLAS_CACHE_MAX:
             _CODEBOOK_RO_ID_CACHE.pop(next(iter(_CODEBOOK_RO_ID_CACHE)))
         _CODEBOOK_RO_ID_CACHE[id(codebook)] = (codebook, val)
@@ -163,7 +197,9 @@ def match_tokens(
     and exact vector-triangle-inequality candidate pruning (100% exact vs full 4-corner L2).
     """
     N, T, _ = positions.shape
-    cb, cb_sum_T, cb_sum_sq, cb_t, cb_sum_t, cb_handle = _get_codebook_blas_views(codebook)
+    cb, cb_sum_T, cb_sum_sq, cb_t, cb_sum_t, cb_handle = _get_codebook_blas_views(
+        codebook, prepare=not codebook.flags.writeable
+    )
 
     # Fused C++ per-step matcher with NumPy cos/sin for 100% bit-exact parity and zero loop allocations
     if positions.dtype == np.float32 and headings.dtype == np.float32:
@@ -410,25 +446,60 @@ def compute_token_data(
                 for step_idx in range(num_tokens):
                     np.cos(prev_heading, out=cos_f32)
                     np.sin(prev_heading, out=sin_f32)
-                    _match_multi_upd(
-                        cur_x_t,
-                        cur_y_t,
-                        cos_cur_t,
-                        sin_cur_t,
-                        prev_pos_t,
-                        prev_head_t,
-                        cos_t,
-                        sin_t,
-                        valid_prev_t,
-                        at_t,
-                        h_veh,
-                        h_ped,
-                        h_cyc,
-                        token_idx,
-                        token_pos,
-                        token_heading,
-                        step_idx,
-                    )
+                    try:
+                        _match_multi_upd(
+                            cur_x_t,
+                            cur_y_t,
+                            cos_cur_t,
+                            sin_cur_t,
+                            prev_pos_t,
+                            prev_head_t,
+                            cos_t,
+                            sin_t,
+                            valid_prev_t,
+                            at_t,
+                            h_veh,
+                            h_ped,
+                            h_cyc,
+                            token_idx,
+                            token_pos,
+                            token_heading,
+                            step_idx,
+                        )
+                    except RuntimeError as exc:
+                        if "prepared handles" not in str(exc):
+                            raise
+                        if has_multi_type:
+                            all_codebooks = load_motion_codebook()
+                            cb_map = all_codebooks.get("_ro_token", all_codebooks["token"])
+                            h_veh = _refresh_codebook_handle(cb_map["veh"])
+                            h_ped = _refresh_codebook_handle(cb_map["ped"])
+                            h_cyc = _refresh_codebook_handle(cb_map["cyc"])
+                        else:
+                            cb_src = codebook
+                            if cb_src is None:
+                                all_codebooks = load_motion_codebook()
+                                cb_src = all_codebooks.get("_ro_token", all_codebooks["token"])["veh"]
+                            h_veh = h_ped = h_cyc = _refresh_codebook_handle(cb_src)
+                        _match_multi_upd(
+                            cur_x_t,
+                            cur_y_t,
+                            cos_cur_t,
+                            sin_cur_t,
+                            prev_pos_t,
+                            prev_head_t,
+                            cos_t,
+                            sin_t,
+                            valid_prev_t,
+                            at_t,
+                            h_veh,
+                            h_ped,
+                            h_cyc,
+                            token_idx,
+                            token_pos,
+                            token_heading,
+                            step_idx,
+                        )
             if center_pos is not None:
                 center_op = getattr(torch.ops.pufferlib, "center_positions_inplace_cpu", None)
                 if center_op is not None:
@@ -450,13 +521,13 @@ def compute_token_data(
         all_codebooks = load_motion_codebook()
         cb_map = all_codebooks.get("_ro_token", all_codebooks["token"])
         type_to_key = {0: "veh", 1: "ped", 2: "cyc"}
-        T_tokens = (positions.shape[1] - shift) // shift + 1
+        T_tokens = (positions.shape[1] - 1) // shift
 
         token_idx_all = torch.zeros(N, T_tokens, dtype=torch.long)
         token_contour_all = torch.zeros(N, T_tokens, 4, 2)
 
         for t_idx, t_key in type_to_key.items():
-            mask = agent_types == t_idx
+            mask = (agent_types <= 0) if t_idx == 0 else (agent_types == t_idx)
             if not np.any(mask):
                 continue
             cb = cb_map[t_key]

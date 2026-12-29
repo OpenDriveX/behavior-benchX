@@ -69,6 +69,7 @@ def build_trajectory(
         acceleration, steering, vehicle_length,
         num_steps=num_steps, dt=dt,
         constant_velocity_after=num_steps if brake_to_stop else 1,
+        stop_at_zero=brake_to_stop,
     )
 
     # Convert to nuPlan EgoState list

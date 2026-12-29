@@ -94,6 +94,8 @@ def make_puffer(
 def make_puffergrid(
     render_mode="raylib", vision_range=5, num_envs=4096, num_maps=1000, max_map_size=9, report_interval=128, buf=None
 ):
+    from .grid.grid import PufferGrid
+
     return PufferGrid(render_mode, vision_range, num_envs, num_maps, max_map_size, report_interval, buf)
 
 

@@ -26,6 +26,25 @@ import numpy as np
 STOPPED_SPEED_THRESHOLD = 0.05  # m/s (matching nuPlan/PDM)
 ROAD_LANE_TYPE = 4
 
+_LANE_C_OPS_LOADED = False
+_C_CHECK_DIVIDER = None
+_C_NEAREST_HEADING = None
+
+
+def _get_lane_c_ops():
+    global _LANE_C_OPS_LOADED, _C_CHECK_DIVIDER, _C_NEAREST_HEADING
+    if not _LANE_C_OPS_LOADED:
+        _LANE_C_OPS_LOADED = True
+        try:
+            from pufferlib.ocean.drive import binding as _drive_binding
+
+            _C_CHECK_DIVIDER = getattr(_drive_binding, "check_ego_crossed_lane_divider", None)
+            _C_NEAREST_HEADING = getattr(_drive_binding, "nearest_lane_heading", None)
+        except Exception:
+            _C_CHECK_DIVIDER = None
+            _C_NEAREST_HEADING = None
+    return _C_CHECK_DIVIDER, _C_NEAREST_HEADING
+
 
 class CollisionType(IntEnum):
     """Collision types matching nuPlan's CollisionType enum."""
@@ -210,12 +229,22 @@ def _min_point_to_polyline_dist_sq_np(px: float, py: float, xs: np.ndarray, ys: 
 def min_point_to_polyline_dist(px, py, traj_x, traj_y):
     """Minimum distance from a point to a polyline."""
     n = min(len(traj_x), len(traj_y))
-    if n < 2:
+    if n == 0 or not (math.isfinite(px) and math.isfinite(py)):
         return float("inf")
+    if n == 1:
+        d = math.hypot(px - float(traj_x[0]), py - float(traj_y[0]))
+        return d if math.isfinite(d) else float("inf")
     if n == 2:
-        return math.sqrt(_point_to_segment_dist_sq(px, py, traj_x[0], traj_y[0], traj_x[1], traj_y[1]))
-    xs = np.asarray(traj_x[:n], dtype=np.float64)
-    ys = np.asarray(traj_y[:n], dtype=np.float64)
+        ax, ay, bx, by = float(traj_x[0]), float(traj_y[0]), float(traj_x[1]), float(traj_y[1])
+        if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(bx) and math.isfinite(by)):
+            return float("inf")
+        return math.sqrt(_point_to_segment_dist_sq(px, py, ax, ay, bx, by))
+    xs = np.asarray(traj_x, dtype=np.float64)
+    ys = np.asarray(traj_y, dtype=np.float64)
+    if xs.size != n:
+        xs = xs[:n]
+    if ys.size != n:
+        ys = ys[:n]
     return math.sqrt(_min_point_to_polyline_dist_sq_np(px, py, xs, ys))
 
 
@@ -263,6 +292,14 @@ def ego_crossed_lane_divider(
     """
     if not ego_positions:
         return False
+    c_check, _ = _get_lane_c_ops()
+    if c_check is not None:
+        try:
+            res = c_check(ego_positions, float(ego_width), entities, float(lane_half_width))
+            if res is not None:
+                return bool(res)
+        except (TypeError, ValueError):
+            pass
     # Precompute ego query envelope to skip distant lanes before numpy conversion
     threshold = ego_width / 2.0 + lane_half_width
     ex_min = min(p[0] for p in ego_positions) - threshold
@@ -277,13 +314,15 @@ def ego_crossed_lane_divider(
             continue
         traj_x = e.get("traj_x")
         traj_y = e.get("traj_y")
-        if not traj_x or not traj_y:
+        if traj_x is None or traj_y is None or len(traj_x) < 2 or len(traj_y) < 2:
             continue
         n = min(len(traj_x), len(traj_y))
-        if n < 2:
-            continue
-        xs = np.asarray(traj_x[:n], dtype=np.float64)
-        ys = np.asarray(traj_y[:n], dtype=np.float64)
+        xs = np.asarray(traj_x, dtype=np.float64)
+        ys = np.asarray(traj_y, dtype=np.float64)
+        if xs.size != n:
+            xs = xs[:n]
+        if ys.size != n:
+            ys = ys[:n]
         minx = float(xs.min())
         maxx = float(xs.max())
         if maxx < ex_min or minx > ex_max:
@@ -311,6 +350,14 @@ def _nearest_lane_heading(
     Returns the direction (in radians) of the closest lane segment,
     or None if no lanes are found.
     """
+    _, c_nearest = _get_lane_c_ops()
+    if c_nearest is not None:
+        try:
+            res = c_nearest(float(x), float(y), entities)
+            if not isinstance(res, tuple):
+                return res
+        except (TypeError, ValueError):
+            pass
     best_dist_sq = float("inf")
     best_heading = None
 
@@ -319,13 +366,15 @@ def _nearest_lane_heading(
             continue
         traj_x = e.get("traj_x")
         traj_y = e.get("traj_y")
-        if not traj_x or not traj_y:
+        if traj_x is None or traj_y is None or len(traj_x) < 2 or len(traj_y) < 2:
             continue
         n = min(len(traj_x), len(traj_y))
-        if n < 2:
-            continue
-        xs = np.asarray(traj_x[:n], dtype=np.float64)
-        ys = np.asarray(traj_y[:n], dtype=np.float64)
+        xs = np.asarray(traj_x, dtype=np.float64)
+        ys = np.asarray(traj_y, dtype=np.float64)
+        if xs.size != n:
+            xs = xs[:n]
+        if ys.size != n:
+            ys = ys[:n]
         if best_dist_sq < float("inf"):
             dx_box = max(float(xs.min()) - x, 0.0, x - float(xs.max()))
             dy_box = max(float(ys.min()) - y, 0.0, y - float(ys.max()))
@@ -482,13 +531,12 @@ def is_at_fault(
             return False
         positions = ego_position_history or [(ego["x"], ego["y"])]
         if entities is not None:
-            if not ego_crossed_lane_divider(positions, ego.get("width", 2.0), entities):
-                return False
-            # Ego overlaps multiple lanes — additionally require actual lateral
-            # drift to distinguish real lane changes from simply being near a
-            # lane boundary (common in curves or narrow roads).
+            # Check O(N_hist) lateral drift first to skip scanning hundreds of road
+            # lanes whenever ego did not drift laterally (exact boolean AND matching upstream).
             ego_heading = ego.get("heading", 0.0)
             if not ego_has_lateral_drift(positions, ego_heading, threshold=0.3):
+                return False
+            if not ego_crossed_lane_divider(positions, ego.get("width", 2.0), entities):
                 return False
             return True
 
@@ -527,14 +575,15 @@ def find_colliding_entity(
 
     candidate_indices = list(active_indices or []) + list(static_indices or [])
 
+    ego_id = ego.get("id")
     for idx in candidate_indices:
-        if idx >= len(entities):
+        if idx < 0 or idx >= len(entities):
             continue
         e = entities[idx]
         if e.get("removed", 0) or e.get("x", -10000) < -9000:
             continue
-        # Skip ego itself
-        if abs(e["x"] - ego["x"]) < 0.01 and abs(e["y"] - ego["y"]) < 0.01:
+        # Skip ego itself by object identity or unique entity ID (do not skip distinct overlapping cars)
+        if e is ego or (ego_id is not None and e.get("id") == ego_id):
             continue
 
         ex = e["x"] + e.get("vx", 0) * dt

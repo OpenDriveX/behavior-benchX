@@ -1,16 +1,8 @@
-import sys
 import os
 import json
 import numpy as np
 import random
-from lxml import etree
-import pyxodr
-from pyxodr.road_objects.road import Road
-from pyxodr.road_objects.lane import Lane, ConnectionPosition, LaneOrientation, TrafficOrientation
-from pyxodr.road_objects.junction import Junction
-from pyxodr.road_objects.lane_section import LaneSection
 from pyxodr.road_objects.network import RoadNetwork
-from shapely.geometry import Polygon
 from enum import IntEnum
 import argparse
 
@@ -123,25 +115,16 @@ def create_lane_link_elements(road_network, roads, road_link_map):
         lane_sections = road_obj.lane_sections
 
         is_road_junction = False if road_obj.road_xml.attrib["junction"] == "-1" else True
-        pred_lane_section_ids = {}
-        for predecessor_xml in road_obj.road_xml.find("link").findall("predecessor"):
-            if predecessor_xml.attrib["elementType"] == "road":
-                pred_road_id = predecessor_xml.attrib["elementId"]
-                if predecessor_xml.attrib["contactPoint"] == "start":
-                    pred_lane_section_ids[pred_road_id] = 0
-                else:
-                    pred_road = get_road(road_network, pred_road_id)
-                    pred_lane_section_ids[pred_road_id] = len(pred_road.lane_sections) - 1
+        def _collect_section_ids(tag: str) -> dict:
+            out = {}
+            for elem in road_obj.road_xml.find("link").findall(tag):
+                if elem.attrib["elementType"] == "road":
+                    rid = elem.attrib["elementId"]
+                    out[rid] = 0 if elem.attrib["contactPoint"] == "start" else len(get_road(road_network, rid).lane_sections) - 1
+            return out
 
-        succ_lane_section_ids = {}
-        for successor_xml in road_obj.road_xml.find("link").findall("successor"):
-            if successor_xml.attrib["elementType"] == "road":
-                succ_road_id = successor_xml.attrib["elementId"]
-                if successor_xml.attrib["contactPoint"] == "start":
-                    succ_lane_section_ids[succ_road_id] = 0
-                else:
-                    succ_road = get_road(road_network, succ_road_id)
-                    succ_lane_section_ids[succ_road_id] = len(succ_road.lane_sections) - 1
+        pred_lane_section_ids = _collect_section_ids("predecessor")
+        succ_lane_section_ids = _collect_section_ids("successor")
 
         road_link_object = RoadLinkObject(
             road_id=road_obj.id,
@@ -150,149 +133,44 @@ def create_lane_link_elements(road_network, roads, road_link_map):
         )
 
         for lane_section in lane_sections:
-            road_edges = []
-            road_lines = []
-            lanes = []
-            # sidwalks = []
+            road_edges, road_lines, lanes = [], [], []
 
-            left_immediate_driveable = False
-            right_immediate_driveable = False
-
-            # Left Lanes
-            add_lane_data = False
-            add_edge_data = False
-            previous_lane = None
-            for i, left_lane in enumerate(lane_section.left_lanes):
-                if left_lane.type == "driving":  # We only deal with driving lanes
-                    if i == 0:
-                        left_immediate_driveable = True
-
-                    if add_lane_data:
-                        road_line_data = get_lane_data(previous_lane, "BOUNDARY")
-                        road_line_data = road_line_data[::40]
-                        road_lines.append(road_line_data)
-                        waypoints = get_lane_data(previous_lane, "CENTERLINE")
-                        lanes.append(waypoints)
-                        road_link_object.lane_links_map[(str(previous_lane.id), lane_section.lane_section_ordinal)] = (
-                            LaneLinkObject(
-                                lane_id=previous_lane.id,
-                                lane_section_index=lane_section.lane_section_ordinal,
-                                road_id=road_obj.id,
-                                lane=previous_lane,
-                                lane_centerpoints=waypoints,
-                                forward_dir=is_forward_dir(previous_lane),
-                                is_junction=is_road_junction,
-                            )
-                        )
-                    # Add outer edge as road edge
-                    elif add_edge_data:
-                        road_edges.append(get_lane_data(previous_lane, "BOUNDARY"))
-                    add_lane_data = True
-                    add_edge_data = False
-                else:
-                    # Add inner lane as road edge
-                    if add_lane_data and i != 0:
-                        waypoints = get_lane_data(previous_lane, "CENTERLINE")
-                        lanes.append(waypoints)
-                        road_link_object.lane_links_map[(str(previous_lane.id), lane_section.lane_section_ordinal)] = (
-                            LaneLinkObject(
-                                lane_id=previous_lane.id,
-                                lane_section_index=lane_section.lane_section_ordinal,
-                                road_id=road_obj.id,
-                                lane=previous_lane,
-                                lane_centerpoints=waypoints,
-                                forward_dir=is_forward_dir(previous_lane),
-                                is_junction=is_road_junction,
-                            )
-                        )
-                        road_edges.append(get_lane_data(previous_lane, "BOUNDARY"))
-                    add_edge_data = True
-                    add_lane_data = False
-                previous_lane = left_lane
-
-            if add_lane_data:
-                waypoints = get_lane_data(previous_lane, "CENTERLINE")
+            def _record_lane(pl):
+                waypoints = get_lane_data(pl, "CENTERLINE")
                 lanes.append(waypoints)
-                road_link_object.lane_links_map[(str(previous_lane.id), lane_section.lane_section_ordinal)] = (
-                    LaneLinkObject(
-                        lane_id=previous_lane.id,
-                        lane_section_index=lane_section.lane_section_ordinal,
-                        road_id=road_obj.id,
-                        lane=previous_lane,
-                        lane_centerpoints=waypoints,
-                        forward_dir=is_forward_dir(previous_lane),
-                        is_junction=is_road_junction,
-                    )
+                road_link_object.lane_links_map[(str(pl.id), lane_section.lane_section_ordinal)] = LaneLinkObject(
+                    lane_id=pl.id,
+                    lane_section_index=lane_section.lane_section_ordinal,
+                    road_id=road_obj.id,
+                    lane=pl,
+                    lane_centerpoints=waypoints,
+                    forward_dir=is_forward_dir(pl),
+                    is_junction=is_road_junction,
                 )
-                road_edges.append(get_lane_data(previous_lane, "BOUNDARY"))
 
-            # Right Lanes
-            add_lane_data = False
-            add_edge_data = False
-            previous_lane = None
-            for i, right_lane in enumerate(lane_section.right_lanes):
-                if right_lane.type == "driving":
-                    if i == 0:
-                        right_immediate_driveable = True
-
-                    if add_lane_data:
-                        road_line_data = get_lane_data(previous_lane, "BOUNDARY")
-                        road_line_data = road_line_data[::40]
-                        road_lines.append(road_line_data)
-                        waypoints = get_lane_data(previous_lane, "CENTERLINE")
-                        lanes.append(waypoints)
-                        road_link_object.lane_links_map[(str(previous_lane.id), lane_section.lane_section_ordinal)] = (
-                            LaneLinkObject(
-                                lane_id=previous_lane.id,
-                                lane_section_index=lane_section.lane_section_ordinal,
-                                road_id=road_obj.id,
-                                lane=previous_lane,
-                                lane_centerpoints=waypoints,
-                                forward_dir=is_forward_dir(previous_lane),
-                                is_junction=is_road_junction,
-                            )
-                        )
-                    # Add outer edge as road edge
-                    elif add_edge_data:
-                        road_edges.append(get_lane_data(previous_lane, "BOUNDARY"))
-                    add_lane_data = True
-                    add_edge_data = False
-                else:
-                    # Add inner lane as road edge
-                    if add_lane_data and i != 0:
-                        waypoints = get_lane_data(previous_lane, "CENTERLINE")
-                        lanes.append(waypoints)
-                        road_link_object.lane_links_map[(str(previous_lane.id), lane_section.lane_section_ordinal)] = (
-                            LaneLinkObject(
-                                lane_id=previous_lane.id,
-                                lane_section_index=lane_section.lane_section_ordinal,
-                                road_id=road_obj.id,
-                                lane=previous_lane,
-                                lane_centerpoints=waypoints,
-                                forward_dir=is_forward_dir(previous_lane),
-                                is_junction=is_road_junction,
-                            )
-                        )
-                        road_edges.append(get_lane_data(previous_lane, "BOUNDARY"))
-                    add_edge_data = True
-                    add_lane_data = False
-                previous_lane = right_lane
-
-            if add_lane_data:
-                waypoints = get_lane_data(previous_lane, "CENTERLINE")
-                lanes.append(waypoints)
-                road_link_object.lane_links_map[(str(previous_lane.id), lane_section.lane_section_ordinal)] = (
-                    LaneLinkObject(
-                        lane_id=previous_lane.id,
-                        lane_section_index=lane_section.lane_section_ordinal,
-                        road_id=road_obj.id,
-                        lane=previous_lane,
-                        lane_centerpoints=waypoints,
-                        forward_dir=is_forward_dir(previous_lane),
-                        is_junction=is_road_junction,
-                    )
-                )
-                road_edges.append(get_lane_data(previous_lane, "BOUNDARY"))
+            for side_lanes in (lane_section.left_lanes, lane_section.right_lanes):
+                add_lane_data = False
+                add_edge_data = False
+                previous_lane = None
+                for i, lane in enumerate(side_lanes):
+                    if lane.type == "driving":
+                        if add_lane_data:
+                            road_lines.append(get_lane_data(previous_lane, "BOUNDARY")[::40])
+                            _record_lane(previous_lane)
+                        elif add_edge_data:
+                            road_edges.append(get_lane_data(previous_lane, "BOUNDARY"))
+                        add_lane_data = True
+                        add_edge_data = False
+                    else:
+                        if add_lane_data and i != 0:
+                            _record_lane(previous_lane)
+                            road_edges.append(get_lane_data(previous_lane, "BOUNDARY"))
+                        add_edge_data = True
+                        add_lane_data = False
+                    previous_lane = lane
+                if add_lane_data:
+                    _record_lane(previous_lane)
+                    road_edges.append(get_lane_data(previous_lane, "BOUNDARY"))
 
             road_link_map[road_obj.id] = road_link_object
 
@@ -319,109 +197,48 @@ def create_successor_predecessor_elements(road_network, roads, road_link_map):
 
             link_xml = lane.lane_xml.find("link")
 
-            successor_is_junction = True
-            if link_xml is not None and link_xml.findall("successor") != []:
-                successor_is_junction = False
-                # Process Successor Links
-                for successor in link_xml.findall("successor"):
-                    successor_id = successor.get("id")
-
-                    if lane_link_obj.lane_section_index + 1 < len(lane_sections):
-                        # Lane link in next lane section
-                        lane_link_obj.successor_lanes.append(
-                            road_link_object.lane_links_map[(successor_id, lane_link_obj.lane_section_index + 1)]
-                        )
-                    else:
-                        # Lane link in successor roads
-                        for road_succ in road_obj.road_xml.find("link").findall("successor"):
-                            if road_succ.attrib["elementType"] == "road":
-                                succ_road_id = road_succ.attrib["elementId"]
-                                succ_road = road_link_map[succ_road_id]
-                                succ_lane_section_index = road_link_object.succ_lane_section_ids[succ_road_id]
-                                lane_link_obj.successor_lanes.append(
-                                    succ_road.lane_links_map[(successor_id, succ_lane_section_index)]
+            for tag, attr, step, sec_map, is_succ in (
+                ("successor", "successor_lanes", 1, road_link_object.succ_lane_section_ids, True),
+                ("predecessor", "predecessor_lanes", -1, road_link_object.pred_lane_section_ids, False),
+            ):
+                target_list = getattr(lane_link_obj, attr)
+                links = link_xml.findall(tag) if link_xml is not None else []
+                if links:
+                    for ln in links:
+                        ln_id = ln.get("id")
+                        nxt_sec = lane_link_obj.lane_section_index + step
+                        if 0 <= nxt_sec < len(lane_sections):
+                            target_list.append(road_link_object.lane_links_map[(ln_id, nxt_sec)])
+                        else:
+                            for road_elem in road_obj.road_xml.find("link").findall(tag):
+                                if road_elem.attrib["elementType"] == "road":
+                                    other_id = road_elem.attrib["elementId"]
+                                    other_road = road_link_map[other_id]
+                                    target_list.append(other_road.lane_links_map[(ln_id, sec_map[other_id])])
+                else:
+                    for road_elem in road_obj.road_xml.find("link").findall(tag):
+                        if road_elem.attrib["elementType"] == "junction":
+                            junction = get_junction(road_network, road_elem.attrib["elementId"])
+                            connected_lanes = junction.get_lane_junction_lanes(str(lane.id), road_id=road_obj.id)
+                            if not connected_lanes and (lane_link_obj.forward_dir if is_succ else not lane_link_obj.forward_dir):
+                                stopping_points += 1
+                                if not is_succ:
+                                    print(
+                                        f"Non junction road: {road_obj.id}, lane_section: {lane_link_obj.lane_section_index}, lane: {lane_link_obj.lane.id} has no junction or road links, it is a starting lane"
+                                    )
+                            for conn_lane in connected_lanes:
+                                other_obj = get_road(road_network, conn_lane["road_id"])
+                                other_road = road_link_map[conn_lane["road_id"]]
+                                sec_idx = conn_lane["lane_section_index"]
+                                if sec_idx == -1:
+                                    sec_idx = len(other_obj.lane_sections) - 1
+                                target_list.append(other_road.lane_links_map[(str(conn_lane["lane_id"]), sec_idx)])
+                        elif (lane_link_obj.forward_dir if is_succ else not lane_link_obj.forward_dir):
+                            stopping_points += 1
+                            if not is_succ:
+                                print(
+                                    f"Non junction road: {road_obj.id}, lane_section: {lane_link_obj.lane_section_index}, lane: {lane_link_obj.lane.id} has no junction or road links, it is a starting lane"
                                 )
-                            else:
-                                # Junction case
-                                successor_is_junction = True
-            elif successor_is_junction:
-                # Handle junction case
-                for successor in road_obj.road_xml.find("link").findall("successor"):
-                    if successor.attrib["elementType"] == "junction":
-                        junction_id = successor.attrib["elementId"]
-                        junction = get_junction(road_network, junction_id)
-                        connected_lanes = junction.get_lane_junction_lanes(str(lane.id), road_id=road_obj.id)
-                        if len(connected_lanes) == 0 and lane_link_obj.forward_dir:
-                            stopping_points += 1
-                        for conn_lane in connected_lanes:
-                            succ_road_obj = get_road(road_network, conn_lane["road_id"])
-                            succ_road = road_link_map[conn_lane["road_id"]]
-                            succ_lane_section_index = conn_lane["lane_section_index"]
-                            if succ_lane_section_index == -1:
-                                succ_lane_section_index = len(succ_road_obj.lane_sections) - 1
-                            succ_lane_id = conn_lane["lane_id"]
-                            lane_link_obj.successor_lanes.append(
-                                succ_road.lane_links_map[(str(succ_lane_id), succ_lane_section_index)]
-                            )
-                    else:
-                        if lane_link_obj.forward_dir:
-                            # Stopping point
-                            stopping_points += 1
-
-            predecessor_is_junction = True
-            if link_xml is not None and link_xml.findall("predecessor") != []:
-                predecessor_is_junction = False
-                # Process Predecessor Links
-                for predecessor in link_xml.findall("predecessor"):
-                    predecessor_id = predecessor.get("id")
-
-                    if lane_link_obj.lane_section_index - 1 >= 0:
-                        # Lane link in previous lane section
-                        lane_link_obj.predecessor_lanes.append(
-                            road_link_object.lane_links_map[(predecessor_id, lane_link_obj.lane_section_index - 1)]
-                        )
-                    else:
-                        # Lane link in predecessor roads
-                        for road_pred in road_obj.road_xml.find("link").findall("predecessor"):
-                            if road_pred.attrib["elementType"] == "road":
-                                pred_id = road_pred.attrib["elementId"]
-                                pred_road = road_link_map[pred_id]
-                                pred_lane_section_index = road_link_object.pred_lane_section_ids[pred_id]
-                                lane_link_obj.predecessor_lanes.append(
-                                    pred_road.lane_links_map[(predecessor_id, pred_lane_section_index)]
-                                )
-                            else:
-                                # Junction case
-                                predecessor_is_junction = True
-            elif predecessor_is_junction:
-                # Handle junction case
-                for predecessor in road_obj.road_xml.find("link").findall("predecessor"):
-                    if predecessor.attrib["elementType"] == "junction":
-                        junction_id = predecessor.attrib["elementId"]
-                        junction = get_junction(road_network, junction_id)
-                        connected_lanes = junction.get_lane_junction_lanes(lane_id=str(lane.id), road_id=road_obj.id)
-                        if len(connected_lanes) == 0 and not lane_link_obj.forward_dir:
-                            stopping_points += 1
-                            print(
-                                f"Non junction road: {road_obj.id}, lane_section: {lane_link_obj.lane_section_index}, lane: {lane_link_obj.lane.id} has no junction or road links, it is a starting lane"
-                            )
-                        for conn_lane in connected_lanes:
-                            pred_road_obj = get_road(road_network, conn_lane["road_id"])
-                            pred_road = road_link_map[conn_lane["road_id"]]
-                            pred_lane_section_index = conn_lane["lane_section_index"]
-                            if pred_lane_section_index == -1:
-                                pred_lane_section_index = len(pred_road_obj.lane_sections) - 1
-                            pred_lane_id = conn_lane["lane_id"]
-                            lane_link_obj.predecessor_lanes.append(
-                                pred_road.lane_links_map[(str(pred_lane_id), pred_lane_section_index)]
-                            )
-                    else:
-                        if not lane_link_obj.forward_dir:
-                            # Stopping case
-                            stopping_points += 1
-                            print(
-                                f"Non junction road: {road_obj.id}, lane_section: {lane_link_obj.lane_section_index}, lane: {lane_link_obj.lane.id} has no junction or road links, it is a starting lane"
-                            )
 
     print(f"Road network has {stopping_points} stopping points (lanes with no predecessors or successors).")
 
@@ -677,7 +494,7 @@ def generate_traj_data(
                 while len(waypoints_list) < num_timestamps + 1:
                     waypoints_list.append(
                         {
-                            "position": waypoint.tolist() if hasattr(waypoint, "tolist") else list(waypoint),
+                            "position": list(waypoints_list[-1]["position"]),
                             "velocity": {"x": 0.0, "y": 0.0},
                             "heading": 0.0 if len(waypoints_list) == 0 else waypoints_list[-1]["heading"],
                             "lane_id": current_lane_link.lane_id,

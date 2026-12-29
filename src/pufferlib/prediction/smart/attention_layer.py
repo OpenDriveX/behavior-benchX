@@ -24,6 +24,37 @@ def _get_cpu_edge_attn_op():
     return _CPU_EDGE_ATTN_OP
 
 
+def _assert_projections_merged(layer: "AttentionLayer", *, context: str) -> None:
+    """Hard anti-drift guard preventing unmerged PEFT/LoRA adapters from dropping ΔW in packed eval."""
+    projections = (
+        ("to_q", layer.to_q),
+        ("to_k", layer.to_k),
+        ("to_v", layer.to_v),
+        ("to_s", layer.to_s),
+        ("to_g", layer.to_g),
+        ("to_out", layer.to_out),
+        ("ff_mlp.0", layer.ff_mlp[0]),
+        ("ff_mlp.3", layer.ff_mlp[3]),
+    )
+    if layer.has_pos_emb:
+        projections = projections + (("to_k_r", layer.to_k_r), ("to_v_r", layer.to_v_r))
+
+    unmerged: list[str] = []
+    for name, mod in projections:
+        if (
+            (hasattr(mod, "lora_A") and hasattr(mod, "lora_B"))
+            or (hasattr(mod, "base_layer") and hasattr(mod, "active_adapters"))
+            or hasattr(mod, "peft_config")
+        ):
+            unmerged.append(name)
+    if unmerged:
+        raise RuntimeError(
+            f"Unmerged PEFT/LoRA adapter detected on AttentionLayer ({', '.join(unmerged)}) "
+            f"in {context}. Call merge_and_unload() before fused C++/CUDA evaluation to prevent "
+            "silently dropping 100% of LoRA ΔW."
+        )
+
+
 class AttentionLayer(nn.Module):
 
     def __init__(self,
@@ -71,6 +102,8 @@ class AttentionLayer(nn.Module):
 
     def _pack_cpu_r_weights(self):
         """Pack contiguous (pr_w, pr_b, w_krvr_t, b_krvr) on demand for CPU eval fused edge attention."""
+        if type(self.to_k_r) is not nn.Linear or type(self.to_v_r) is not nn.Linear:
+            _assert_projections_merged(self, context="AttentionLayer._pack_cpu_r_weights()")
         with torch.no_grad():
             hd = self.num_heads * self.head_dim
             zeros_hd = self.to_v_r.bias.new_zeros((hd,))
@@ -96,6 +129,18 @@ class AttentionLayer(nn.Module):
         - ``"temporal"``: builds ``w_qkvgs``/``b_qkvgs`` and ``w_qgs``/``b_qgs`` (slices ``w_kv``/``b_kv`` zero-copy).
         - ``"all"``: builds all projections (default, backwards compatible).
         """
+        if (
+            type(self.to_q) is not nn.Linear
+            or type(self.to_k) is not nn.Linear
+            or type(self.to_v) is not nn.Linear
+            or type(self.to_s) is not nn.Linear
+            or type(self.to_g) is not nn.Linear
+            or type(self.to_out) is not nn.Linear
+            or type(self.ff_mlp[0]) is not nn.Linear
+            or type(self.ff_mlp[3]) is not nn.Linear
+            or (self.has_pos_emb and (type(self.to_k_r) is not nn.Linear or type(self.to_v_r) is not nn.Linear))
+        ):
+            _assert_projections_merged(self, context="AttentionLayer.pack_eval_weights()")
         with torch.no_grad():
             hd = self.num_heads * self.head_dim
             if zeros_hd is None:
@@ -104,33 +149,24 @@ class AttentionLayer(nn.Module):
             w_g1 = self.to_g.weight[:, :hd].contiguous()
             w_g2 = self.to_g.weight[:, hd:].contiguous()
 
-            if mode == "self":
+            if mode == "cross":
+                w_qkvgs = b_qkvgs = empty
+                w_kv = torch.cat((self.to_k.weight, self.to_v.weight), dim=0).contiguous()
+                b_kv = torch.cat((zeros_hd, self.to_v.bias), dim=0).contiguous()
+            else:
                 w_qkvgs = torch.cat(
                     (self.to_q.weight, self.to_k.weight, self.to_v.weight, w_g2, self.to_s.weight), dim=0
                 ).contiguous()
                 b_qkvgs = torch.cat(
                     (self.to_q.bias, zeros_hd, self.to_v.bias, self.to_g.bias, self.to_s.bias), dim=0
                 ).contiguous()
-                w_qgs = b_qgs = empty
                 w_kv = w_qkvgs.narrow(0, hd, 2 * hd)
                 b_kv = b_qkvgs.narrow(0, hd, 2 * hd)
-            elif mode == "cross":
-                w_qgs = torch.cat((self.to_q.weight, w_g2, self.to_s.weight), dim=0).contiguous()
-                b_qgs = torch.cat((self.to_q.bias, self.to_g.bias, self.to_s.bias), dim=0).contiguous()
-                w_kv = torch.cat((self.to_k.weight, self.to_v.weight), dim=0).contiguous()
-                b_kv = torch.cat((zeros_hd, self.to_v.bias), dim=0).contiguous()
-                w_qkvgs = b_qkvgs = empty
+            if mode == "self":
+                w_qgs = b_qgs = empty
             else:
                 w_qgs = torch.cat((self.to_q.weight, w_g2, self.to_s.weight), dim=0).contiguous()
                 b_qgs = torch.cat((self.to_q.bias, self.to_g.bias, self.to_s.bias), dim=0).contiguous()
-                w_qkvgs = torch.cat(
-                    (self.to_q.weight, self.to_k.weight, self.to_v.weight, w_g2, self.to_s.weight), dim=0
-                ).contiguous()
-                b_qkvgs = torch.cat(
-                    (self.to_q.bias, zeros_hd, self.to_v.bias, self.to_g.bias, self.to_s.bias), dim=0
-                ).contiguous()
-                w_kv = w_qkvgs.narrow(0, hd, 2 * hd)
-                b_kv = b_qkvgs.narrow(0, hd, 2 * hd)
 
             if self.has_pos_emb:
                 pr_w = self.attn_prenorm_r.weight.contiguous()
@@ -210,6 +246,7 @@ class AttentionLayer(nn.Module):
             and not torch.is_grad_enabled()
             and x_dst.device.type == "cpu"
             and x_dst.dtype == torch.float32
+            and (not self.has_pos_emb or (type(self.to_k_r) is nn.Linear and type(self.to_v_r) is nn.Linear))
             and _get_cpu_edge_attn_op() is not None
         )
         if not use_cpu_fast and self.has_pos_emb and r is not None and r.shape[0] > 0:

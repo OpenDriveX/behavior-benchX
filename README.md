@@ -14,14 +14,15 @@
 </p>
 
 <p align="center">
-  <img alt="behavior-benchX full 2,000-map closed-loop speed comparison" src="docs/assets/benchmark.png" width="680">
+  <img alt="behavior-benchX full 2,000-map closed-loop speed comparison" src="docs/assets/benchmark.png" width="680"><br>
+  <sub>Full 2,000 maps (interactive1k + random1k, exclusive RTX 4090 / 48-core CPU · 0.00 discrete &amp; reward diff) · <a href="benchmarks/README.md">Full methodology, tuned baselines, SMART/WOSAC &amp; external models &rarr; benchmarks/README.md</a></sub>
 </p>
 
 ## BehaviorBenchX: Accelerated Autonomous Driving Behavior Benchmark
 
 `BehaviorBenchX` is a drop-in fork of [`boschresearch/behavior-bench`](https://github.com/boschresearch/behavior-bench) and [`Emerge-Lab/PufferDrive`](https://github.com/Emerge-Lab/PufferDrive) for closed-loop planning, WOSAC distributional realism, SMART trajectory prediction, and RL training.
 
-- **Fast**: [up to 204x faster closed-loop evaluation](benchmarks/README.md), accelerated WOSAC realism scoring, and faster SMART prediction
+- **Fast**: [up to 970x faster GPU closed-loop evaluation](benchmarks/README.md) (`133-173x` over 48-core CPU upstream), accelerated WOSAC realism scoring, and faster SMART prediction
 - **Drop-in compatible**: keeps `import pufferlib` and built-in planners (`PDM`, `SMART`, `PPO`, `IDM`, constant-velocity)
 - **nuPlan support**: runs closed-loop nuPlan evaluation through `nuplan-devkitX`
 

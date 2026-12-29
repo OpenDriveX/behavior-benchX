@@ -133,7 +133,7 @@ def _block_radius_single(
     """Exact radius search between ``y`` (queries) and ``x`` (keys) for one graph."""
     n_x = x.shape[0]
     n_y = y.shape[0]
-    if n_x == 0 or n_y == 0:
+    if n_x == 0 or n_y == 0 or not (r > 0.0):
         empty = torch.empty(0, dtype=torch.long, device=x.device)
         return empty, empty
 
@@ -205,8 +205,9 @@ def _batched_padded_radius(
         xb = x.reshape(num_graphs, max_nx, D)
         yb = y.reshape(num_graphs, max_ny, D)
         mask = _dist_sq_2d_fma(yb, xb) < r_sq
-        if exclude_self and max_nx == max_ny:
-            diag = torch.arange(max_nx, device=device)
+        if exclude_self:
+            n_diag = min(max_nx, max_ny)
+            diag = torch.arange(n_diag, device=device)
             mask[:, diag, diag] = False
         g_idx, ly_idx, lx_idx = torch.nonzero(mask, as_tuple=True)
         row = g_idx * max_ny + ly_idx
@@ -230,8 +231,9 @@ def _batched_padded_radius(
     y_valid = torch.arange(max_ny, device=device).unsqueeze(0) < y_counts.unsqueeze(1)  # (G, max_ny)
     mask &= y_valid.unsqueeze(2) & x_valid.unsqueeze(1)
 
-    if exclude_self and max_nx == max_ny:
-        diag = torch.arange(max_nx, device=device)
+    if exclude_self:
+        n_diag = min(max_nx, max_ny)
+        diag = torch.arange(n_diag, device=device)
         mask[:, diag, diag] = False
 
     g_idx, ly_idx, lx_idx = torch.nonzero(mask, as_tuple=True)
@@ -253,7 +255,7 @@ def _batched_radius_core(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Core exact radius search returning ``(row_in_y, col_in_x)``."""
     device = x.device
-    if x.numel() == 0 or y.numel() == 0:
+    if x.numel() == 0 or y.numel() == 0 or not (r > 0.0):
         empty = torch.empty(0, dtype=torch.long, device=device)
         return empty, empty
 
@@ -348,6 +350,8 @@ def radius(
     ptr_y: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Find for each point in ``y`` all points in ``x`` within distance ``< r``."""
+    if not (r > 0.0):
+        return torch.empty((2, 0), dtype=torch.long, device=x.device)
     if (
         (x.is_cuda or x.device.type == "cpu")
         and x.device == y.device
@@ -394,6 +398,8 @@ def radius_graph(
     """Compute graph edges to all points within distance ``< r``."""
     if flow not in ("source_to_target", "target_to_source"):
         raise ValueError(f"Unsupported flow: {flow}")
+    if not (r > 0.0):
+        return torch.empty((2, 0), dtype=torch.long, device=x.device)
     swap_out = (flow == "source_to_target")
     if (
         (x.is_cuda or x.device.type == "cpu")

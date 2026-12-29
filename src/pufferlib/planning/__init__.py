@@ -3,7 +3,8 @@
 
 """Planning module for trajectory optimization."""
 
-from .base import BasePlanner, PlanResult
+from .base import BasePlanner, BatchPlanner, PlanResult
+from .adapters import ClassicObsView, TorchPolicyBatchPlanner
 from .policy import PPOPlanner, PPOConfig
 from .idm import IDMPlanner
 from .pdm import PDMPlanner, PDMConfig
@@ -11,7 +12,8 @@ from .hybrid import HybridPPOPDMPlanner, HybridConfig
 from .smart import SMARTPlanner, SMARTConfig
 
 __all__ = [
-    "BasePlanner", "PlanResult",
+    "BasePlanner", "BatchPlanner", "PlanResult",
+    "ClassicObsView", "TorchPolicyBatchPlanner",
     "PPOPlanner", "PPOConfig",
     "IDMPlanner",
     "PDMPlanner", "PDMConfig",

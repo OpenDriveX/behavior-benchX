@@ -10,17 +10,15 @@ Uses the C compute_observations() via binding for exact 1:1 observation matching
 with the training environment.
 """
 
-import json
 import logging
 import math
 import os
 import tempfile
-from typing import List, Type
+from typing import Type
 
 import numpy as np
 import torch
 
-from nuplan.common.actor_state.ego_state import EgoState
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.simulation.observation.observation_type import (
@@ -219,23 +217,10 @@ class PufferDrivePlanner(AbstractPlanner):
                 hidden_size=self._hidden_size,
             ).to(self._device)
 
-        # Load weights
-        checkpoint = torch.load(
-            self._weights_path, map_location=self._device, weights_only=False
-        )
-        if "model_state_dict" in checkpoint:
-            state_dict = checkpoint["model_state_dict"]
-        elif "state_dict" in checkpoint:
-            state_dict = checkpoint["state_dict"]
-        else:
-            state_dict = checkpoint
+        # Load weights (Safetensors with legacy .pt fallback)
+        from pufferlib.checkpoints import load_weights_state_dict
 
-        # Remove prefixes from DataParallel etc.
-        cleaned = {}
-        for k, v in state_dict.items():
-            key = k.removeprefix("module.")
-            cleaned[key] = v
-
+        cleaned = load_weights_state_dict(self._weights_path, device=self._device)
         result = self._policy.load_state_dict(cleaned, strict=False)
         if result.missing_keys:
             log.warning("Missing keys: %s", result.missing_keys)
@@ -274,7 +259,31 @@ class PufferDrivePlanner(AbstractPlanner):
         dx = ego_state.center.x - self._goal_x
         dy = ego_state.center.y - self._goal_y
         dist_to_goal = math.sqrt(dx * dx + dy * dy)
-        speed = abs(ego_state.dynamic_car_state.center_velocity_2d.x)
+        vx_body = ego_state.dynamic_car_state.center_velocity_2d.x
+        speed = abs(vx_body)
+
+        # Build agents array and refresh observations even after goal is reached so
+        # downstream uncertainty ensembles never read stale _obs_buf states.
+        agents = self._tracked_objects_to_array(tracked_objects)
+        ego_vx, ego_vy = self._body_to_global_velocity(
+            ego_state.dynamic_car_state.center_velocity_2d.x,
+            ego_state.dynamic_car_state.center_velocity_2d.y,
+            ego_state.center.heading,
+        )
+        if getattr(self, "_c_env_handle", None) is not None:
+            binding.compute_obs_external(
+                self._c_env_handle,
+                ego_state.center.x,
+                ego_state.center.y,
+                ego_state.center.heading,
+                ego_vx,
+                ego_vy,
+                ego_state.car_footprint.width,
+                ego_state.car_footprint.length,
+                self._goal_x,
+                self._goal_y,
+                agents,
+            )
 
         if dist_to_goal < 2.0:
             self._goal_reached = True
@@ -287,40 +296,16 @@ class PufferDrivePlanner(AbstractPlanner):
                     num_steps=self._trajectory_steps,
                     dt=self._trajectory_dt,
                 )
-            # Brake to stop immediately (1 step)
-            brake_accel = -speed / self._trajectory_dt
+            # Brake toward zero using signed body velocity (handles forward and reverse)
+            brake_accel = -vx_body / self._trajectory_dt
             return build_trajectory(
                 ego_state,
                 brake_accel,
                 self._last_steering,
                 num_steps=self._trajectory_steps,
                 dt=self._trajectory_dt,
+                brake_to_stop=True,
             )
-
-        # Build agents array from tracked objects [N, 7]: x, y, heading, vx, vy, width, length
-        agents = self._tracked_objects_to_array(tracked_objects)
-
-        # Convert ego velocity from body frame to global frame
-        ego_vx, ego_vy = self._body_to_global_velocity(
-            ego_state.dynamic_car_state.center_velocity_2d.x,
-            ego_state.dynamic_car_state.center_velocity_2d.y,
-            ego_state.center.heading,
-        )
-
-        # Compute observations via C (updates self._obs_buf in-place)
-        binding.compute_obs_external(
-            self._c_env_handle,
-            ego_state.center.x,
-            ego_state.center.y,
-            ego_state.center.heading,
-            ego_vx,
-            ego_vy,
-            ego_state.car_footprint.width,
-            ego_state.car_footprint.length,
-            self._goal_x,
-            self._goal_y,
-            agents,
-        )
 
         obs_tensor = torch.from_numpy(self._obs_buf).float().unsqueeze(0).to(self._device)
 

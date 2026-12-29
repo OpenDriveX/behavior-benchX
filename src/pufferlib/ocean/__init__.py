@@ -1,13 +1,11 @@
+import importlib.util
+
 from .environment import *
 
-try:
-    import torch
-except ImportError:
-    pass
-else:
-    from .torch import Policy
+if importlib.util.find_spec("torch") is not None:
+    from .torch import Policy as Policy
 
     try:
-        from .torch import Recurrent
-    except:
+        from .torch import Recurrent as Recurrent
+    except Exception:
         Recurrent = None
